@@ -653,50 +653,57 @@ JXL_INLINE PredictionResult PredictTreeWPNEC(Properties *p, size_t w,
       wp_state, /*predictions=*/nullptr);
 }
 
+template <bool use_wp = true>
 inline PredictionResult PredictLearn(Properties *p, size_t w,
                                      const pixel_type *JXL_RESTRICT pp,
                                      const ptrdiff_t onerow, const int x,
                                      const int y, Predictor predictor,
                                      const Channel &references,
                                      weighted::State *wp_state) {
-  return detail::Predict<detail::kForceComputeProperties | detail::kUseWP>(
+  return detail::Predict<detail::kForceComputeProperties |
+                         (use_wp ? detail::kUseWP : 0)>(
       p, w, pp, onerow, x, y, predictor, /*lookup=*/nullptr, &references,
       wp_state, /*predictions=*/nullptr);
 }
 
+template <bool use_wp = true>
 inline void PredictLearnAll(Properties *p, size_t w,
                             const pixel_type *JXL_RESTRICT pp,
                             const ptrdiff_t onerow, const int x, const int y,
                             const Channel &references,
                             weighted::State *wp_state,
                             pixel_type_w *predictions) {
-  detail::Predict<detail::kForceComputeProperties | detail::kUseWP |
-                  detail::kAllPredictions>(
+  detail::Predict<detail::kForceComputeProperties |
+                  (use_wp ? detail::kUseWP : 0) | detail::kAllPredictions>(
       p, w, pp, onerow, x, y, Predictor::Zero,
       /*lookup=*/nullptr, &references, wp_state, predictions);
 }
+
+template <bool use_wp = true>
 inline PredictionResult PredictLearnNEC(Properties *p, size_t w,
                                         const pixel_type *JXL_RESTRICT pp,
                                         const ptrdiff_t onerow, const int x,
                                         const int y, Predictor predictor,
                                         const Channel &references,
                                         weighted::State *wp_state) {
-  return detail::Predict<detail::kForceComputeProperties | detail::kUseWP |
-                         detail::kNoEdgeCases>(
+  return detail::Predict<detail::kForceComputeProperties |
+                         (use_wp ? detail::kUseWP : 0) | detail::kNoEdgeCases>(
       p, w, pp, onerow, x, y, predictor, /*lookup=*/nullptr, &references,
       wp_state, /*predictions=*/nullptr);
 }
 
+template <bool use_wp = true>
 inline void PredictLearnAllNEC(Properties *p, size_t w,
                                const pixel_type *JXL_RESTRICT pp,
                                const ptrdiff_t onerow, const int x, const int y,
                                const Channel &references,
                                weighted::State *wp_state,
                                pixel_type_w *predictions) {
-  detail::Predict<detail::kForceComputeProperties | detail::kUseWP |
-                  detail::kAllPredictions | detail::kNoEdgeCases>(
-      p, w, pp, onerow, x, y, Predictor::Zero,
-      /*lookup=*/nullptr, &references, wp_state, predictions);
+  detail::Predict<detail::kForceComputeProperties |
+                  (use_wp ? detail::kUseWP : 0) | detail::kAllPredictions |
+                  detail::kNoEdgeCases>(p, w, pp, onerow, x, y, Predictor::Zero,
+                                        /*lookup=*/nullptr, &references,
+                                        wp_state, predictions);
 }
 
 inline void PredictAllNoWP(size_t w, const pixel_type *JXL_RESTRICT pp,

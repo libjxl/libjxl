@@ -48,6 +48,7 @@
 #include "lib/jxl/image_metadata.h"
 #include "lib/jxl/image_ops.h"
 #include "lib/jxl/image_test_utils.h"
+#include "lib/jxl/modular/encoding/context_predict.h"
 #include "lib/jxl/modular/encoding/enc_encoding.h"
 #include "lib/jxl/modular/encoding/encoding.h"
 #include "lib/jxl/modular/modular_image.h"
@@ -291,6 +292,26 @@ TEST(ModularTest, RoundtripLossy16) {
                           *JxlGetDefaultCms(),
                           /*distmap=*/nullptr),
       1.8);
+}
+
+TEST(ModularTest, GradientPredictorCanSplitOnWeightedError) {
+  constexpr size_t kSize = 64;
+  JXL_TEST_ASSIGN_OR_DIE(Image image,
+                         Image::Create(test::MemoryManager(), kSize, kSize,
+                                       /*bitdepth=*/8, /*nb_chans=*/1));
+  Rng rng(0);
+  for (size_t y = 0; y < kSize; ++y) {
+    for (size_t x = 0; x < kSize; ++x) {
+      // Flat and noisy regions give the predictor different error histories.
+      image.channel[0].Row(y)[x] = x < kSize / 2 ? 0 : rng.UniformU(0, 255);
+    }
+  }
+  ModularOptions options;
+  options.predictor = Predictor::Gradient;
+  options.splitting_heuristics_properties = {kWPProp};
+  JXL_TEST_ASSIGN_OR_DIE(Tree tree, LearnTree(&image, &options, 0, 1));
+  ASSERT_FALSE(tree.empty());
+  EXPECT_EQ(tree[0].property, static_cast<int>(kWPProp));
 }
 
 TEST(ModularTest, RoundtripExtraProperties) {
