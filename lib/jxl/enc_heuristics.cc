@@ -924,6 +924,11 @@ Status ComputeARHeuristics(const FrameHeader& frame_header,
       epf_steps_lut[epf_steps[i]] = i;
     }
   }
+  // Small scans and thin strips do too little work per pool dispatch.
+  const bool parallel_errors =
+      pool && pool->runner() && frame_dim.xsize_blocks >= 8 &&
+      frame_dim.ysize_blocks >= 4 &&
+      frame_dim.xsize_blocks * frame_dim.ysize_blocks >= 1536;
   std::array<ImageF, kNumEPFVals> error_images;
   for (uint8_t val : epf_steps) {
     FillPlane(val, &epf_sharpness, Rect(epf_sharpness));
@@ -933,12 +938,20 @@ Status ComputeARHeuristics(const FrameHeader& frame_header,
     JXL_ASSIGN_OR_RETURN(error_images[val],
                          ImageF::Create(memory_manager, frame_dim.xsize_blocks,
                                         frame_dim.ysize_blocks));
-    for (size_t by = 0; by < frame_dim.ysize_blocks; by++) {
+    auto compute_row = [&](size_t by, size_t /*thread*/) {
       float* error_row = error_images[val].Row(by);
       for (size_t bx = 0; bx < frame_dim.xsize_blocks; bx++) {
         error_row[bx] = ComputeBlockL2Distance(
             orig_opsin, decoded, initial_quant_masking1x1, by, bx);
       }
+      return true;
+    };
+    if (parallel_errors) {
+      JXL_RETURN_IF_ERROR(RunOnPool(pool, 0, frame_dim.ysize_blocks,
+                                    ThreadPool::NoInit, compute_row,
+                                    "AR block errors"));
+    } else {
+      for (size_t by = 0; by < frame_dim.ysize_blocks; ++by) compute_row(by, 0);
     }
   }
   std::vector<std::vector<size_t>> histo(9, std::vector<size_t>(kNumEPFVals));
