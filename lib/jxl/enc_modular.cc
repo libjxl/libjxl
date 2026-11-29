@@ -435,7 +435,9 @@ Status try_palettes(Image& gi, int& max_bitdepth, int& maxval,
     for (size_t i = did_palette; i < nb_channels + did_palette; i++) {
       int32_t min;
       int32_t max;
-      compute_minmax(gi.channel[gi.nb_meta_channels + i], &min, &max);
+      const Channel& ch = gi.channel[gi.nb_meta_channels + i];
+      if (ch.w == 0 || ch.h == 0) continue;
+      compute_minmax(ch, &min, &max);
       int64_t colors = static_cast<int64_t>(max) - min + 1;
       JXL_DEBUG_V(10, "Channel %" PRIuS ": range=%i..%i", i, min, max);
       Transform maybe_palette_1(TransformId::kPalette);
@@ -445,9 +447,13 @@ Status try_palettes(Image& gi, int& max_bitdepth, int& maxval,
       // actually occur, it is probably worth it to do a compaction
       // (but only if the channel palette is less than 6% the size of the
       // image itself)
-      maybe_palette_1.nb_colors =
-          std::min(static_cast<int>(nb_pixels / 16),
-                   static_cast<int>(channel_colors_percent / 100. * colors));
+      const double max_channel_colors =
+          (channel_colors_percent / 100.0) * static_cast<double>(colors);
+      const int64_t capped_colors = static_cast<int64_t>(
+          std::min<double>(static_cast<double>(nb_pixels / 16),
+                           std::max<double>(0.0, max_channel_colors)));
+      maybe_palette_1.nb_colors = static_cast<uint32_t>(std::min<int64_t>(
+          capped_colors, std::numeric_limits<int32_t>::max()));
       JXL_ASSIGN_OR_RETURN(
           bool did_ch_palette,
           maybe_do_transform(gi, maybe_palette_1, cparams_, weighted::Header(),
