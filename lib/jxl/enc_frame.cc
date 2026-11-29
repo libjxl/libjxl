@@ -76,6 +76,7 @@
 #include "lib/jxl/jpeg/enc_jpeg_data.h"
 #include "lib/jxl/jpeg/jpeg_data.h"
 #include "lib/jxl/loop_filter.h"
+#include "lib/jxl/memory_manager_internal.h"
 #include "lib/jxl/modular/options.h"
 #include "lib/jxl/noise.h"
 #include "lib/jxl/padded_bytes.h"
@@ -988,22 +989,45 @@ Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
   // JPEG DC is from -1024 to 1023.
   std::vector<size_t> dc_counts;
   dc_counts.resize(2048);
-  size_t total_dc[3] = {};
+  const bool enough_blocks =
+      ysize_blocks != 0 &&
+      xsize_blocks >= size_t{1} + (size_t{8192} - 1) / ysize_blocks;
+  const bool parallelize_groups = pool != nullptr &&
+                                  pool->runner() != nullptr &&
+                                  frame_dim.num_groups >= 4 && enough_blocks;
+  using ThreadHistogram = std::array<size_t, 2048>;
   for (size_t c : {1, 0, 2}) {
     if (jpeg_data.components.size() == 1 && c != 1) {
       for (auto& coeff : enc_state->coeffs) {
         coeff->ZeroFillPlane(c);
       }
       ZeroFillImage(&dc.Plane(c));
-      // Ensure no division by 0.
-      total_dc[c] = 1;
       continue;
     }
     size_t hshift = frame_header.chroma_subsampling.HShift(c);
     size_t vshift = frame_header.chroma_subsampling.VShift(c);
     ImageSB& map = (c == 0 ? shared.cmap.ytox_map : shared.cmap.ytob_map);
-    for (size_t group_index = 0; group_index < frame_dim.num_groups;
-         group_index++) {
+    AlignedArray<ThreadHistogram> thread_dc_counts;
+    size_t num_thread_histograms = 0;
+    bool use_group_index_for_counts = false;
+    auto initialize_group_counts = [&](size_t num_threads) -> Status {
+      if (c == 1 && parallelize_groups) {
+        use_group_index_for_counts = num_threads > frame_dim.num_groups;
+        num_thread_histograms =
+            std::min(num_threads, static_cast<size_t>(frame_dim.num_groups));
+        JXL_ASSIGN_OR_RETURN(thread_dc_counts,
+                             AlignedArray<ThreadHistogram>::Create(
+                                 memory_manager, num_thread_histograms));
+      }
+      return true;
+    };
+    auto process_group = [&](uint32_t group_index, size_t thread) -> Status {
+      size_t* group_dc_counts = c == 1 ? dc_counts.data() : nullptr;
+      if (c == 1 && parallelize_groups) {
+        const size_t histogram_index =
+            use_group_index_for_counts ? group_index : thread;
+        group_dc_counts = thread_dc_counts[histogram_index].data();
+      }
       const size_t gx = group_index % frame_dim.xsize_groups;
       const size_t gy = group_index / frame_dim.xsize_groups;
       int32_t* coeffs[kMaxNumPasses];
@@ -1030,9 +1054,8 @@ Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
             idc = inputjpeg[base] + 1024 / qt_dc[c];
           }
           if (c == 1) {
-            dc_counts[std::min<uint32_t>(idc + 1024, 2047)]++;
+            group_dc_counts[std::min<uint32_t>(idc + 1024, 2047)]++;
           }
-          total_dc[c]++;
           fdc[bx >> hshift] = idc * dcquantization_r[c];
           if (c == 1 || !enc_state->cparams.force_cfl_jpeg_recompression ||
               !frame_header.chroma_subsampling.Is444()) {
@@ -1072,6 +1095,26 @@ Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
           }
         }
       }
+      return true;
+    };
+    if (parallelize_groups) {
+      JXL_RETURN_IF_ERROR(RunOnPool(pool, 0, frame_dim.num_groups,
+                                    initialize_group_counts, process_group,
+                                    "JPEG group transcode"));
+    } else {
+      JXL_RETURN_IF_ERROR(initialize_group_counts(1));
+      for (uint32_t group_index = 0; group_index < frame_dim.num_groups;
+           ++group_index) {
+        JXL_RETURN_IF_ERROR(process_group(group_index, 0));
+      }
+    }
+    if (c == 1 && parallelize_groups) {
+      for (size_t i = 0; i < num_thread_histograms; ++i) {
+        const auto& thread_counts = thread_dc_counts[i];
+        for (size_t bin = 0; bin < dc_counts.size(); ++bin) {
+          dc_counts[bin] += thread_counts[bin];
+        }
+      }
     }
   }
 
@@ -1082,19 +1125,21 @@ Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
     dct[i].clear();
   }
   // use more contexts for larger and higher quality images
-  int num_thresholds = CeilLog2Nonzero(total_dc[1]) -
+  const size_t total_dc =
+      std::accumulate(dc_counts.begin(), dc_counts.end(), size_t{0});
+  int num_thresholds = CeilLog2Nonzero(total_dc) -
                        CeilLog2Nonzero(static_cast<unsigned>(
                            qt[1] + qt[2] + qt[3] + qt[4] + qt[5])) -
                        7;
   // up to 8 buckets, based on luma only
   num_thresholds = jxl::Clamp1(num_thresholds, 1, 7);
   size_t cumsum = 0;
-  size_t cut = total_dc[1] / (num_thresholds + 1);
+  size_t cut = total_dc / (num_thresholds + 1);
   for (int j = 0; j < 2048; j++) {
     cumsum += dc_counts[j];
     if (cumsum > cut) {
       dct[1].push_back(j - 1025);
-      cut = total_dc[1] * (dct[1].size() + 1) / (num_thresholds + 1);
+      cut = total_dc * (dct[1].size() + 1) / (num_thresholds + 1);
     }
   }
   num_dc_ctxs = dct[1].size() + 1;

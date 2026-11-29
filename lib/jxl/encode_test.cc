@@ -12,6 +12,7 @@
 #include <jxl/encode.h>
 #include <jxl/encode_cxx.h>
 #include <jxl/memory_manager.h>
+#include <jxl/parallel_runner.h>
 #include <jxl/types.h>
 
 #include <cstddef>
@@ -967,6 +968,18 @@ JXL_TRANSCODE_JPEG_TEST(EncodeTest, JPEGReconstructionTest) {
   const std::vector<uint8_t> orig = jxl::test::ReadTestData(jpeg_path);
 
   JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+  // A runner may use a high worker ID even for a short range of groups.
+  auto run_on_last_worker = [](void*, void* opaque, JxlParallelRunInit init,
+                               JxlParallelRunFunction run, uint32_t begin,
+                               uint32_t end) -> JxlParallelRetCode {
+    constexpr size_t kWorkers = 64;
+    const auto status = init(opaque, kWorkers);
+    if (status != JXL_PARALLEL_RET_SUCCESS) return status;
+    for (uint32_t i = begin; i < end; ++i) run(opaque, i, kWorkers - 1);
+    return JXL_PARALLEL_RET_SUCCESS;
+  };
+  ASSERT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetParallelRunner(
+                                 enc.get(), run_on_last_worker, nullptr));
   JxlEncoderFrameSettings* frame_settings =
       JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
   ASSERT_NE(nullptr, frame_settings);
@@ -990,17 +1003,16 @@ JXL_TRANSCODE_JPEG_TEST(EncodeTest, JPEGReconstructionTest) {
     }
   }
   compressed.resize(next_out - compressed.data());
-  EXPECT_EQ(JXL_ENC_SUCCESS, process_result);
+  ASSERT_EQ(JXL_ENC_SUCCESS, process_result);
 
   jxl::extras::JXLDecompressParams dparams;
   jxl::test::DefaultAcceptedFormats(dparams);
   std::vector<uint8_t> decoded_jpeg_bytes;
   jxl::extras::PackedPixelFile ppf;
-  EXPECT_TRUE(DecodeImageJXL(compressed.data(), compressed.size(), dparams,
+  ASSERT_TRUE(DecodeImageJXL(compressed.data(), compressed.size(), dparams,
                              nullptr, &ppf, &decoded_jpeg_bytes));
 
-  EXPECT_EQ(decoded_jpeg_bytes.size(), orig.size());
-  EXPECT_EQ(0, memcmp(decoded_jpeg_bytes.data(), orig.data(), orig.size()));
+  EXPECT_EQ(decoded_jpeg_bytes, orig);
 }
 
 JXL_TRANSCODE_JPEG_TEST(EncodeTest, ProgressiveJPEGReconstructionTest) {
