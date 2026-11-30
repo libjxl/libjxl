@@ -34,6 +34,7 @@ Status DecodeImageJPG(const Span<const uint8_t> bytes,
 #include <jxl/types.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -49,12 +50,12 @@ namespace extras {
 
 namespace {
 
-constexpr unsigned char kICCSignature[12] = {
+constexpr std::array<unsigned char, 12> kICCSignature = {
     0x49, 0x43, 0x43, 0x5F, 0x50, 0x52, 0x4F, 0x46, 0x49, 0x4C, 0x45, 0x00};
 constexpr int kICCMarker = JPEG_APP0 + 2;
 
-constexpr unsigned char kExifSignature[6] = {0x45, 0x78, 0x69,
-                                             0x66, 0x00, 0x00};
+constexpr std::array<unsigned char, 6> kExifSignature = {0x45, 0x78, 0x69,
+                                                         0x66, 0x00, 0x00};
 constexpr int kExifMarker = JPEG_APP0 + 1;
 
 inline bool IsJPG(const Span<const uint8_t> bytes) {
@@ -76,8 +77,7 @@ bool MarkerIsICC(const jpeg_saved_marker_ptr marker) {
   const Span<const uint8_t> data = MarkerData(marker);
   return marker->marker == kICCMarker &&
          data.size() >= sizeof(kICCSignature) + 2 &&
-         std::equal(std::begin(kICCSignature), std::end(kICCSignature),
-                    data.begin());
+         std::equal(kICCSignature.begin(), kICCSignature.end(), data.begin());
 }
 
 bool MarkerIsExif(const jpeg_saved_marker_ptr marker) {
@@ -85,8 +85,7 @@ bool MarkerIsExif(const jpeg_saved_marker_ptr marker) {
   const Span<const uint8_t> data = MarkerData(marker);
   return marker->marker == kExifMarker &&
          data.size() >= sizeof(kExifSignature) + 2 &&
-         std::equal(std::begin(kExifSignature), std::end(kExifSignature),
-                    data.begin());
+         std::equal(kExifSignature.begin(), kExifSignature.end(), data.begin());
 }
 
 Status ReadICCProfile(jpeg_decompress_struct* const cinfo,
@@ -208,10 +207,10 @@ void MyErrorExit(j_common_ptr cinfo) {
 
 void MyOutputMessage(j_common_ptr cinfo) {
   if (JXL_IS_DEBUG_BUILD) {
-    char buf[JMSG_LENGTH_MAX + 1];
-    (*cinfo->err->format_message)(cinfo, buf);
-    buf[JMSG_LENGTH_MAX] = 0;
-    JXL_WARNING("%s", buf);
+    std::array<char, JMSG_LENGTH_MAX + 1> buf;
+    (*cinfo->err->format_message)(cinfo, buf.data());
+    buf.back() = 0;
+    JXL_WARNING("%s", buf.data());
   }
 }
 
@@ -369,13 +368,17 @@ Status DecodeImageJPG(const Span<const uint8_t> bytes,
                frame.color.stride);
 
     if (cinfo.quantize_colors) {
-      JSAMPLE** colormap = cinfo.colormap;
-      jxl::msan::UnpoisonMemory(reinterpret_cast<void*>(colormap),
-                                cinfo.out_color_components * sizeof(JSAMPLE*));
-      for (int c = 0; c < cinfo.out_color_components; ++c) {
+      JXL_ENSURE(cinfo.colormap != nullptr);
+      JXL_ENSURE(cinfo.actual_number_of_colors >= 0);
+      const Span<const JSAMPROW> colormap(
+          cinfo.colormap, static_cast<size_t>(cinfo.out_color_components));
+      jxl::msan::UnpoisonMemory(reinterpret_cast<const void*>(colormap.data()),
+                                colormap.size() * sizeof(JSAMPLE*));
+      for (size_t c = 0; c < colormap.size(); ++c) {
         jxl::msan::UnpoisonMemory(
             reinterpret_cast<void*>(colormap[c]),
-            cinfo.actual_number_of_colors * sizeof(JSAMPLE));
+            static_cast<size_t>(cinfo.actual_number_of_colors) *
+                sizeof(JSAMPLE));
       }
     }
     if (dparams && dparams->num_colors > 0) {
@@ -388,9 +391,9 @@ Status DecodeImageJPG(const Span<const uint8_t> bytes,
       JXL_ASSIGN_OR_RETURN(
           Span<uint8_t> row_bytes,
           frame_bytes.subspan(frame.color.stride * y, frame.color.stride));
-      JSAMPROW rows[] = {reinterpret_cast<JSAMPLE*>(row_bytes.data())};
-      jpeg_read_scanlines(&cinfo, rows, 1);
-      msan::UnpoisonMemory(rows[0], sizeof(JSAMPLE) * cinfo.output_components *
+      JSAMPROW row_ptr = reinterpret_cast<JSAMPLE*>(row_bytes.data());
+      jpeg_read_scanlines(&cinfo, &row_ptr, 1);
+      msan::UnpoisonMemory(row_ptr, sizeof(JSAMPLE) * cinfo.output_components *
                                         cinfo.image_width);
       if (dparams && dparams->num_colors > 0) {
         JXL_RETURN_IF_ERROR(UnmapColors(
