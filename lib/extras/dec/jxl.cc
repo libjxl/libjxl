@@ -103,10 +103,11 @@ struct BoxProcessor {
   }
   void Flush() {
     if (box_data_ == nullptr) return;
-    size_t remaining = JxlDecoderReleaseBoxBuffer(dec_);
-    size_t bytes_written = avail_out_ - remaining;
-    next_out_ += bytes_written;
-    avail_out_ -= bytes_written;
+    const size_t remaining = JxlDecoderReleaseBoxBuffer(dec_);
+    const size_t bytes_written =
+        (remaining <= avail_out_) ? (avail_out_ - remaining) : 0;
+    next_out_ = nullptr;
+    avail_out_ = 0;
     total_size_ += bytes_written;
   }
 };
@@ -596,8 +597,13 @@ bool DecodeImageJXL(const uint8_t* bytes, size_t bytes_size,
                                  color.pixels_size);
           const Bytes src_span(reinterpret_cast<const uint8_t*>(pixels),
                                copy_size);
-          std::copy(src_span.begin(), src_span.end(),
-                    dst_span.begin() + row_off + col_off);
+          (void)[&]() -> Status {
+            JXL_ASSIGN_OR_RETURN(
+                Span<uint8_t> dst_sub,
+                dst_span.subspan(row_off + col_off, copy_size));
+            std::copy(src_span.begin(), src_span.end(), dst_sub.begin());
+            return true;
+          }();
         };
         if (JXL_DEC_SUCCESS !=
             JxlDecoderSetImageOutCallback(dec, &format, callback, ppf)) {
