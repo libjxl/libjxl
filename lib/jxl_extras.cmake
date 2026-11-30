@@ -28,7 +28,7 @@ endforeach()
 # -Wunsafe-buffer-usage on a single translation unit, Clang only, so the
 # rest of the tree and other compilers are unaffected.
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  set_source_files_properties(extras/dec/pgx.cc
+  set_source_files_properties(extras/dec/pgx.cc extras/dec/pnm.cc
     PROPERTIES COMPILE_OPTIONS
       "-Wunsafe-buffer-usage;-Werror=unsafe-buffer-usage")
 endif()
