@@ -328,6 +328,107 @@ bool do_transform(Image& image, const Transform& tr,
   return did_it;
 }
 
+// Try a second order for a smooth RGB palette. In false-color maps, numeric
+// neighbors can have similar colors even where luminance changes direction.
+Status TryPaletteOrder(Image& image, float original_cost) {
+  const Transform& palette = image.transform.back();
+  if (image.bitdepth != 8 || image.nb_meta_channels != 1 ||
+      image.channel.size() != 2 || palette.begin_c != 0 || palette.num_c != 3 ||
+      palette.lossy_palette || !palette.ordered_palette ||
+      palette.nb_deltas != 0 || palette.nb_colors < 16 ||
+      palette.nb_colors > 256) {
+    return true;
+  }
+  Channel& table = image.channel[0];
+  Channel& indices = image.channel[1];
+  const size_t n = table.w;
+  if (n != palette.nb_colors || table.h != 3 || indices.w < 2 ||
+      indices.h < 2 || uint64_t{indices.w} * indices.h < 2048) {
+    return true;
+  }
+
+  using Color = std::array<int, 3>;
+  std::array<Color, 256> colors;
+  Color sum{};
+  for (size_t i = 0; i < n; ++i) {
+    for (size_t c = 0; c < 3; ++c) {
+      int value = table.Row(c)[i];
+      if (value < 0 || value > 255) return true;
+      sum[c] += value;
+      colors[i][c] = value;
+    }
+  }
+
+  // Start at the point farthest from the centroid. Use the previous
+  // palette order to break ties deterministically.
+  size_t current = 0;
+  int64_t farthest = -1;
+  for (size_t i = 0; i < n; ++i) {
+    int64_t distance = 0;
+    for (size_t c = 0; c < 3; ++c) {
+      const int64_t d = int64_t{colors[i][c]} * static_cast<int>(n) - sum[c];
+      distance += d * d;
+    }
+    if (distance > farthest) {
+      farthest = distance;
+      current = i;
+    }
+  }
+  std::array<bool, 256> used{};
+  std::array<size_t, 256> order;
+  size_t short_edges = 0;
+  for (size_t k = 0; k < n; ++k) {
+    order[k] = current;
+    used[current] = true;
+    int nearest = std::numeric_limits<int>::max();
+    size_t next = current;
+    for (size_t i = 0; i < n; ++i) {
+      if (used[i]) continue;
+      int distance = 0;
+      for (size_t c = 0; c < 3; ++c) {
+        const int d = colors[current][c] - colors[i][c];
+        distance += d * d;
+      }
+      if (distance < nearest) {
+        nearest = distance;
+        next = i;
+      }
+    }
+    short_edges += nearest <= 12 * 12;
+    current = next;
+  }
+  if (short_edges * 4 < (n - 1) * 3) return true;
+
+  std::array<size_t, 256> rank;
+  bool changed = false;
+  for (size_t k = 0; k < n; ++k) {
+    rank[order[k]] = k;
+    changed |= order[k] != k;
+  }
+  if (!changed) return true;
+
+  auto remap = [&](const std::array<size_t, 256>& map) {
+    for (size_t y = 0; y < indices.h; ++y) {
+      pixel_type* row = indices.Row(y);
+      for (size_t x = 0; x < indices.w; ++x) {
+        const size_t index = static_cast<size_t>(row[x]);
+        if (index < n) row[x] = static_cast<pixel_type>(map[index]);
+      }
+    }
+  };
+  for (size_t k = 0; k < n; ++k) {
+    for (size_t c = 0; c < 3; ++c) table.Row(c)[k] = colors[order[k]][c];
+  }
+  remap(rank);
+  JXL_ASSIGN_OR_RETURN(float trial_cost, EstimateCost(image));
+  if (trial_cost < original_cost * 0.92f) return true;
+  remap(order);
+  for (size_t k = 0; k < n; ++k) {
+    for (size_t c = 0; c < 3; ++c) table.Row(c)[k] = colors[k][c];
+  }
+  return true;
+}
+
 StatusOr<bool> maybe_do_transform(Image& image, const Transform& tr,
                                   const CompressParams& cparams,
                                   const weighted::Header& wp_header,
@@ -348,6 +449,10 @@ StatusOr<bool> maybe_do_transform(Image& image, const Transform& tr,
       }
       image.transform.pop_back();
       did_it = false;
+    } else if (tr.id == TransformId::kPalette && cparams.IsLossless() &&
+               cparams.colorspace < 0 && cparams.responsive == JXL_FALSE &&
+               cparams.color_transform == ColorTransform::kNone) {
+      JXL_RETURN_IF_ERROR(TryPaletteOrder(image, cost_after));
     }
   }
   return did_it;
