@@ -1150,6 +1150,27 @@ Status ComputeVarDCTEncodingData(const FrameHeader& frame_header,
                                  AuxOut* aux_out) {
   JXL_ENSURE((rect.xsize() % kBlockDim) == 0 &&
              (rect.ysize() % kBlockDim) == 0);
+  // VarDCT operates in floating-point frequency space and cannot represent
+  // non-finite sample values (e.g. NaN/Inf inputs or nonlinear transfer
+  // functions overflowing float32 on +/-FLT_MAX).
+  auto check_finite = [](const Image3F& image, const Rect& check_rect) {
+    for (size_t c = 0; c < 3; ++c) {
+      for (size_t y = 0; y < check_rect.ysize(); ++y) {
+        const float* row = check_rect.ConstPlaneRow(image, c, y);
+        for (size_t x = 0; x < check_rect.xsize(); ++x) {
+          if (!std::isfinite(row[x])) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  };
+  if (!check_finite(*opsin, Rect(*opsin)) ||
+      (linear != nullptr && !check_finite(*linear, Rect(*linear)))) {
+    return JXL_FAILURE(
+        "Non-finite sample values are not supported in VarDCT mode");
+  }
   JxlMemoryManager* memory_manager = enc_state->memory_manager();
   // Save pre-Gaborish opsin for AR control field heuristics computation.
   Image3F orig_opsin;
