@@ -69,6 +69,7 @@ jobs:
           # NB: token expires on 15 August every year.
           TOKEN: ${{ secrets.PUSH_NEW_HWY_TOKEN }}
           BRANCH: ${{ matrix.branch }}
+        shell: bash
         run: |
           for attempt in 1 2 3; do
             if git push "https://oauth2:${TOKEN%$'\n'}@github.com/libjxl/libjxl.git" "HEAD:refs/heads/${BRANCH}" --force; then
@@ -77,6 +78,7 @@ jobs:
             if [ "${attempt}" -eq 3 ]; then
               exit 1
             fi
-            echo "git push failed (attempt ${attempt}/3), retrying in 5s..."
-            sleep 5
+            delay=$((RANDOM % 51 + 5))
+            echo "git push failed (attempt ${attempt}/3), retrying in ${delay}s..."
+            sleep "${delay}"
           done
