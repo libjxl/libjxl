@@ -341,11 +341,10 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
         pixel_type_w top = (y ? *(r + x - onerow) : left);
         pixel_type_w topleft = (x && y ? *(r + x - 1 - onerow) : left);
         pixel_type_w guess = ClampedGradient(top, left, topleft);
-        uint32_t pos =
-            kPropRangeFast +
-            std::min<pixel_type_w>(
-                std::max<pixel_type_w>(-kPropRangeFast, top + left - topleft),
-                kPropRangeFast - 1);
+        PropertyVal prop = static_cast<PropertyVal>(
+            static_cast<uint32_t>(top + left - topleft));
+        uint32_t pos = kPropRangeFast +
+                       jxl::Clamp1(prop, -kPropRangeFast, kPropRangeFast - 1);
         uint32_t ctx_id = tree_lut->context_lookup[pos];
         pixel_type_w residual = static_cast<pixel_type_w>(r[x]) - guess;
         *tokenp++ = Token(ctx_id, PackSigned(static_cast<int32_t>(residual)));
