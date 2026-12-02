@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <ostream>
 #include <set>
@@ -2526,5 +2527,104 @@ TEST(EncodeTest, StripAlphaSetting) {
     };
     EXPECT_EQ(0u, encode_float(1.0f, 2));
     EXPECT_EQ(1u, encode_float(0.999995f, 2));
+  }
+}
+
+TEST(EncodeTest, RejectInvalidColorEncodingTest) {
+  auto make_encoder = [](uint32_t num_color_channels) {
+    JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+    JxlBasicInfo basic_info;
+    JxlEncoderInitBasicInfo(&basic_info);
+    basic_info.xsize = 4;
+    basic_info.ysize = 4;
+    basic_info.num_color_channels = num_color_channels;
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetBasicInfo(enc.get(), &basic_info));
+    return enc;
+  };
+
+  JxlColorEncoding srgb;
+  JxlColorEncodingSetToSRGB(&srgb, /*is_gray=*/JXL_FALSE);
+
+  // Null pointer.
+  {
+    JxlEncoderPtr enc = make_encoder(3);
+    EXPECT_EQ(JXL_ENC_ERROR, JxlEncoderSetColorEncoding(enc.get(), nullptr));
+    EXPECT_EQ(JXL_ENC_ERR_API_USAGE, JxlEncoderGetError(enc.get()));
+    // Subsequent valid call must still succeed.
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetColorEncoding(enc.get(), &srgb));
+  }
+
+  // JXL_COLOR_SPACE_UNKNOWN without an ICC profile cannot be serialized.
+  {
+    JxlEncoderPtr enc = make_encoder(3);
+    JxlColorEncoding ce = srgb;
+    ce.color_space = JXL_COLOR_SPACE_UNKNOWN;
+    EXPECT_EQ(JXL_ENC_ERROR, JxlEncoderSetColorEncoding(enc.get(), &ce));
+    EXPECT_EQ(JXL_ENC_ERR_API_USAGE, JxlEncoderGetError(enc.get()));
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetColorEncoding(enc.get(), &srgb));
+  }
+
+  // JXL_TRANSFER_FUNCTION_UNKNOWN without an ICC profile cannot be serialized.
+  {
+    JxlEncoderPtr enc = make_encoder(3);
+    JxlColorEncoding ce = srgb;
+    ce.transfer_function = JXL_TRANSFER_FUNCTION_UNKNOWN;
+    EXPECT_EQ(JXL_ENC_ERROR, JxlEncoderSetColorEncoding(enc.get(), &ce));
+    EXPECT_EQ(JXL_ENC_ERR_API_USAGE, JxlEncoderGetError(enc.get()));
+  }
+
+  // NaN gamma.
+  {
+    JxlEncoderPtr enc = make_encoder(3);
+    JxlColorEncoding ce = srgb;
+    ce.transfer_function = JXL_TRANSFER_FUNCTION_GAMMA;
+    ce.gamma = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(JXL_ENC_ERROR, JxlEncoderSetColorEncoding(enc.get(), &ce));
+  }
+
+  // XYB only supports perceptual rendering intent.
+  for (JxlRenderingIntent intent :
+       {JXL_RENDERING_INTENT_RELATIVE, JXL_RENDERING_INTENT_SATURATION,
+        JXL_RENDERING_INTENT_ABSOLUTE}) {
+    JxlEncoderPtr enc = make_encoder(3);
+    JxlColorEncoding ce = srgb;
+    ce.color_space = JXL_COLOR_SPACE_XYB;
+    ce.rendering_intent = intent;
+    EXPECT_EQ(JXL_ENC_ERROR, JxlEncoderSetColorEncoding(enc.get(), &ce));
+    EXPECT_EQ(JXL_ENC_ERR_API_USAGE, JxlEncoderGetError(enc.get()));
+  }
+
+  // XYB with perceptual intent must succeed (even when producing output).
+  {
+    JxlEncoderPtr enc = make_encoder(3);
+    JxlColorEncoding ce = srgb;
+    ce.color_space = JXL_COLOR_SPACE_XYB;
+    ce.rendering_intent = JXL_RENDERING_INTENT_PERCEPTUAL;
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetColorEncoding(enc.get(), &ce));
+    JxlEncoderFrameSettings* fs =
+        JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+    JxlPixelFormat fmt = {3, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
+    std::vector<uint8_t> pixels(4 * 4 * 3, 128);
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderAddImageFrame(fs, &fmt, pixels.data(), pixels.size()));
+    JxlEncoderCloseInput(enc.get());
+    std::vector<uint8_t> out(64);
+    uint8_t* next_out = out.data();
+    size_t avail_out = out.size();
+    ProcessEncoder(enc.get(), out, next_out, avail_out);
+  }
+
+  // Degenerate custom primaries (zero determinant -> cannot create ICC).
+  {
+    JxlEncoderPtr enc = make_encoder(3);
+    JxlColorEncoding ce = srgb;
+    ce.primaries = JXL_PRIMARIES_CUSTOM;
+    ce.primaries_red_xy[0] = 0.5;
+    ce.primaries_red_xy[1] = 0.5;
+    ce.primaries_green_xy[0] = 0.5;
+    ce.primaries_green_xy[1] = 0.5;
+    ce.primaries_blue_xy[0] = 0.5;
+    ce.primaries_blue_xy[1] = 0.5;
+    EXPECT_EQ(JXL_ENC_ERROR, JxlEncoderSetColorEncoding(enc.get(), &ce));
   }
 }
