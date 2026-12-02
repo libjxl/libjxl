@@ -2528,3 +2528,58 @@ TEST(EncodeTest, StripAlphaSetting) {
     EXPECT_EQ(1u, encode_float(0.999995f, 2));
   }
 }
+
+TEST(EncodeTest, RejectInvalidFloatExponentBitsTest) {
+  auto try_basic_info = [](uint32_t bits_per_sample,
+                           uint32_t exponent_bits_per_sample) {
+    JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+    JxlBasicInfo basic_info;
+    JxlEncoderInitBasicInfo(&basic_info);
+    basic_info.xsize = 4;
+    basic_info.ysize = 4;
+    basic_info.bits_per_sample = bits_per_sample;
+    basic_info.exponent_bits_per_sample = exponent_bits_per_sample;
+    JxlEncoderStatus status = JxlEncoderSetBasicInfo(enc.get(), &basic_info);
+    if (status != JXL_ENC_SUCCESS) {
+      EXPECT_EQ(JXL_ENC_ERR_API_USAGE, JxlEncoderGetError(enc.get()));
+    }
+    return status;
+  };
+
+  // Floating-point exponent bits must be in [2, 8] per ISO/IEC 18181-1.
+  EXPECT_EQ(JXL_ENC_ERROR, try_basic_info(4, 1));
+  EXPECT_EQ(JXL_ENC_ERROR, try_basic_info(16, 1));
+  EXPECT_EQ(JXL_ENC_ERROR, try_basic_info(25, 1));
+  EXPECT_EQ(JXL_ENC_ERROR, try_basic_info(16, 9));
+  EXPECT_EQ(JXL_ENC_SUCCESS, try_basic_info(5, 2));
+  EXPECT_EQ(JXL_ENC_SUCCESS, try_basic_info(16, 5));
+  EXPECT_EQ(JXL_ENC_SUCCESS, try_basic_info(32, 8));
+
+  // Extra channels (including alpha) use the same validation.
+  JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+  JxlBasicInfo basic_info;
+  JxlEncoderInitBasicInfo(&basic_info);
+  basic_info.xsize = 4;
+  basic_info.ysize = 4;
+  basic_info.num_extra_channels = 1;
+  basic_info.alpha_bits = 16;
+  basic_info.alpha_exponent_bits = 1;
+  EXPECT_EQ(JXL_ENC_ERROR, JxlEncoderSetBasicInfo(enc.get(), &basic_info));
+
+  JxlEncoderReset(enc.get());
+  JxlEncoderInitBasicInfo(&basic_info);
+  basic_info.xsize = 4;
+  basic_info.ysize = 4;
+  basic_info.num_extra_channels = 1;
+  EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetBasicInfo(enc.get(), &basic_info));
+  JxlExtraChannelInfo extra_info;
+  JxlEncoderInitExtraChannelInfo(JXL_CHANNEL_ALPHA, &extra_info);
+  extra_info.bits_per_sample = 16;
+  extra_info.exponent_bits_per_sample = 1;
+  EXPECT_EQ(JXL_ENC_ERROR,
+            JxlEncoderSetExtraChannelInfo(enc.get(), 0, &extra_info));
+  extra_info.exponent_bits_per_sample = 2;
+  extra_info.bits_per_sample = 5;
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderSetExtraChannelInfo(enc.get(), 0, &extra_info));
+}
