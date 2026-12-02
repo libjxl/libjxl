@@ -325,11 +325,10 @@ Status DecodeModularChannelMAANS(BitReader *br, ANSSymbolReader *reader,
         pixel_type_w top = (y ? *(r + x - onerow) : left);
         pixel_type_w topleft = (x && y ? *(r + x - 1 - onerow) : left);
         int32_t guess = ClampedGradient(top, left, topleft);
-        uint32_t pos =
-            kPropRangeFast +
-            std::min<pixel_type_w>(
-                std::max<pixel_type_w>(-kPropRangeFast, top + left - topleft),
-                kPropRangeFast - 1);
+        PropertyVal prop = static_cast<PropertyVal>(
+            static_cast<uint32_t>(top + left - topleft));
+        uint32_t pos = kPropRangeFast +
+                       jxl::Clamp1(prop, -kPropRangeFast, kPropRangeFast - 1);
         uint32_t ctx_id = tree_lut.context_lookup[pos];
         uint64_t v =
             reader->ReadHybridUintClusteredMaybeInlined<uses_lz77>(ctx_id, br);

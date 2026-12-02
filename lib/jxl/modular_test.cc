@@ -775,5 +775,94 @@ TEST(ModularTest, RoundtripLosslessFloat32MixedSign) {
   }
 }
 
+TEST(ModularTest, GradientFastPathProperty9Wrap) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  constexpr size_t kWidth = 4;
+  constexpr size_t kHeight = 4;
+  JXL_TEST_ASSIGN_OR_DIE(Image img,
+                         Image::Create(memory_manager, kWidth, kHeight, 32, 1));
+  // Fill positive 32-bit samples such that at (1, 1):
+  //   topleft = 0, top = 0x40000000 (2.0f), left = 0x40000000 (2.0f)
+  // so top + left - topleft = +0x80000000 in int64_t, which wraps to
+  // INT32_MIN (-0x80000000) when stored in PropertyVal (int32_t).
+  // Differences (r[x] - guess) stay within int32_t.
+  for (size_t y = 0; y < kHeight; ++y) {
+    pixel_type* row = img.channel[0].Row(y);
+    for (size_t x = 0; x < kWidth; ++x) {
+      row[x] = ((x + y) & 1) ? 0x40000000 : 0;
+    }
+  }
+  // Gradient-only MA tree splitting solely on property 9 (kGradientProp =
+  // left + top - topleft) at splitval 0, which qualifies for `is_gradient_only`
+  // LUT fast path in both encoder and decoder.
+  Tree tree;
+  tree.push_back(PropertyDecisionNode::Split(
+      /*p=*/9, /*split_val=*/0, /*lchild=*/1, /*rchild=*/2));
+  tree.push_back(PropertyDecisionNode::Leaf(Predictor::Gradient, /*offset=*/0,
+                                            /*multiplier=*/1));
+  tree.back().lchild = 0;
+  tree.push_back(PropertyDecisionNode::Leaf(Predictor::Gradient, /*offset=*/0,
+                                            /*multiplier=*/1));
+  tree.back().lchild = 1;
+
+  // Verify encoder fast path emits the exact same contexts as the slow path.
+  ModularOptions fast_opts;
+  fast_opts.skip_encoder_fast_path = false;
+  ModularOptions slow_opts;
+  slow_opts.skip_encoder_fast_path = true;
+
+  GroupHeader fast_header, slow_header;
+  std::vector<Token> fast_tokens, slow_tokens;
+  size_t fast_width = 0, slow_width = 0;
+  ASSERT_TRUE(ModularCompress(img, fast_opts, /*group_id=*/0, tree, fast_header,
+                              fast_tokens, &fast_width));
+  ASSERT_TRUE(ModularCompress(img, slow_opts, /*group_id=*/0, tree, slow_header,
+                              slow_tokens, &slow_width));
+  ASSERT_EQ(fast_tokens.size(), slow_tokens.size());
+  for (size_t i = 0; i < fast_tokens.size(); ++i) {
+    EXPECT_EQ(fast_tokens[i].context, slow_tokens[i].context) << "i=" << i;
+    EXPECT_EQ(fast_tokens[i].value, slow_tokens[i].value) << "i=" << i;
+  }
+
+  // Verify encoder slow-path bitstream decodes identically via the decoder's
+  // is_gradient_only fast path.
+  constexpr size_t kSize = 32;
+  JXL_TEST_ASSIGN_OR_DIE(Image big,
+                         Image::Create(memory_manager, kSize, kSize, 32, 1));
+  for (size_t y = 0; y < kSize; ++y) {
+    pixel_type* row = big.channel[0].Row(y);
+    for (size_t x = 0; x < kSize; ++x) {
+      if (y < kSize / 2) {
+        row[x] = ((x + y) & 1) ? 0x40000000 : static_cast<pixel_type>(x * 3);
+      } else {
+        row[x] = static_cast<pixel_type>(0x30000000 + ((x * 17 + y * 31) & 15));
+      }
+    }
+  }
+  ModularOptions roundtrip_opts;
+  roundtrip_opts.predictor = Predictor::Gradient;
+  roundtrip_opts.tree_kind = ModularOptions::TreeKind::kGradientFixedDC;
+  roundtrip_opts.skip_encoder_fast_path = true;
+  BitWriter writer(memory_manager);
+  ASSERT_TRUE(ModularGenericCompress(big, roundtrip_opts, writer));
+  writer.ZeroPadToByte();
+  PaddedBytes bytes = std::move(writer).TakeBytes();
+
+  JXL_TEST_ASSIGN_OR_DIE(Image decoded,
+                         Image::Create(memory_manager, kSize, kSize, 32, 1));
+  BitReader reader(bytes);
+  Status dec_status = ModularGenericDecompress(
+      &reader, decoded, /*header=*/nullptr, /*group_id=*/0, &roundtrip_opts);
+  ASSERT_TRUE(reader.Close());
+  ASSERT_TRUE(dec_status);
+  for (size_t y = 0; y < kSize; ++y) {
+    const pixel_type* expected = big.channel[0].Row(y);
+    const pixel_type* actual = decoded.channel[0].Row(y);
+    for (size_t x = 0; x < kSize; ++x) {
+      ASSERT_EQ(expected[x], actual[x]) << "x=" << x << " y=" << y;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace jxl
