@@ -268,7 +268,6 @@ float EstimateWPCost(const Image& img, size_t i) {
     const ptrdiff_t onerow = ch.plane.PixelsPerRow();
     weighted::State wp_state(wp_header, ch.w, ch.h);
     Properties properties(1);
-    bool unhealthy = false;
     for (size_t y = 0; y < ch.h; y++) {
       const pixel_type* JXL_RESTRICT r = ch.Row(y);
       for (size_t x = 0; x < ch.w; x++) {
@@ -279,7 +278,7 @@ float EstimateWPCost(const Image& img, size_t i) {
         pixel_type_w topright =
             (x + 1 < ch.w && y ? *(r + x + 1 - onerow) : top);
         pixel_type_w toptop = (y > 1 ? *(r + x - onerow - onerow) : top);
-        pixel_type guess = wp_state.Predict</*compute_properties=*/true>(
+        pixel_type_w guess = wp_state.Predict</*compute_properties=*/true>(
             x, y, ch.w, top, left, topright, topleft, toptop, &properties,
             offset);
         size_t ctx = 0;
@@ -291,20 +290,16 @@ float EstimateWPCost(const Image& img, size_t i) {
         } else {
           ctx = kCutoffLookup[p0 + kCutoffLim];
         }
-        pixel_type res;
-        unhealthy |= SubOverflow(r[x], guess, res);
+        pixel_type_w res = static_cast<pixel_type_w>(r[x]) - guess;
         uint32_t token;
         uint32_t nbits;
         uint32_t bits;
-        config.Encode(PackSigned(res), &token, &nbits, &bits);
+        config.Encode(PackSigned(static_cast<pixel_type>(res)), &token, &nbits,
+                      &bits);
         histo[ctx].Add(token);
         extra_bits += nbits;
         wp_state.UpdateErrors(r[x], x, y, ch.w);
       }
-    }
-    if (unhealthy) {
-      // Force this predictor option to be rejected by the cost selector.
-      return std::numeric_limits<float>::max();
     }
     for (auto& h : histo) {
       histo_cost += h.ShannonEntropy();
@@ -445,9 +440,11 @@ Status try_palettes(Image& gi, int& max_bitdepth, int& maxval,
       // actually occur, it is probably worth it to do a compaction
       // (but only if the channel palette is less than 6% the size of the
       // image itself)
-      maybe_palette_1.nb_colors =
-          std::min(static_cast<int>(nb_pixels / 16),
-                   static_cast<int>(channel_colors_percent / 100. * colors));
+      const double max_colors =
+          std::min(static_cast<double>(nb_pixels) / 16.,
+                   channel_colors_percent / 100. * colors);
+      maybe_palette_1.nb_colors = static_cast<uint32_t>(std::min(
+          max_colors, static_cast<double>(std::numeric_limits<int>::max())));
       JXL_ASSIGN_OR_RETURN(
           bool did_ch_palette,
           maybe_do_transform(gi, maybe_palette_1, cparams_, weighted::Header(),
