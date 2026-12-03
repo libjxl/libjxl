@@ -86,7 +86,7 @@
 #define JXL_MAYBE_INLINE JXL_INLINE
 #endif
 
-#if JXL_COMPILER_MSVC
+#if JXL_COMPILER_MSVC && !JXL_COMPILER_CLANG
 // Unsupported, __assume is not the same.
 #define JXL_LIKELY(expr) expr
 #define JXL_UNLIKELY(expr) expr
