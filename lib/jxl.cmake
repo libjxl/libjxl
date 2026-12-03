@@ -14,16 +14,12 @@ list(APPEND JPEGXL_INTERNAL_DEC_SOURCES ${JPEGXL_INTERNAL_DEC_JPEG_SOURCES})
 endif()
 
 if (MSVC)
-  if (CMAKE_BUILD_TYPE IN_LIST "Release;RelWithDebInfo")
-    set(FJXL_COMPILE_FLAGS "/O2")
-  else()
-    set(FJXL_COMPILE_FLAGS "")
-  endif()
+  set(FJXL_COMPILE_OPTIONS "$<$<CONFIG:Release,RelWithDebInfo>:/O2>")
 else()
-  set(FJXL_COMPILE_FLAGS "-O3")
+  set(FJXL_COMPILE_OPTIONS "-O3")
 endif()
 
-set_source_files_properties(jxl/enc_fast_lossless.cc PROPERTIES COMPILE_FLAGS "${FJXL_COMPILE_FLAGS}")
+set_source_files_properties(jxl/enc_fast_lossless.cc PROPERTIES COMPILE_OPTIONS "${FJXL_COMPILE_OPTIONS}")
 
 set(JPEGXL_DEC_INTERNAL_LIBS
   hwy
