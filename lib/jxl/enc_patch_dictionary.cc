@@ -210,6 +210,7 @@ struct PatchColorspaceInfo {
 
   int Quantize(float val, size_t c) {
     float scaled = ScaleForQuantization(val, c);
+    if (std::isnan(scaled)) return 0;
     // Clamping allows values outside of target range (int8_t); caller should
     // deal with out-of-range values.
     scaled = jxl::Clamp1(scaled, -32768.0f, 32767.0f);
