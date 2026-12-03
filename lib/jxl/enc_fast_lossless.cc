@@ -3590,11 +3590,11 @@ void FillRowRGBA16(const unsigned char* rgba, size_t oxs, pixel_t* y,
   }
 }
 
-template <typename Processor, typename BitDepth>
-void ProcessImageArea(const unsigned char* rgba, size_t x0, size_t y0,
-                      size_t xs, size_t yskip, size_t ys, size_t row_stride,
-                      BitDepth bitdepth, size_t nb_chans, bool big_endian,
-                      bool rescale_input, Processor* processors) {
+template <typename Processor, bool rescale_input, typename BitDepth>
+void ProcessImageAreaImpl(const unsigned char* rgba, size_t x0, size_t y0,
+                          size_t xs, size_t yskip, size_t ys, size_t row_stride,
+                          BitDepth bitdepth, size_t nb_chans, bool big_endian,
+                          Processor* processors) {
   constexpr size_t kPadding = 32;
 
   using pixel_t = typename BitDepth::pixel_t;
@@ -3630,103 +3630,45 @@ void ProcessImageArea(const unsigned char* rgba, size_t x0, size_t y0,
     // Pre-fill rows with YCoCg converted pixels.
     if (nb_chans == 1) {
       if (BitDepth::kInputBytes == 1) {
-        if (rescale_input) {
-          FillRowG8</*rescale=*/true>(rgba_row, xs, crow[0], maxval);
-        } else {
-          FillRowG8</*rescale=*/false>(rgba_row, xs, crow[0], maxval);
-        }
+        FillRowG8<rescale_input>(rgba_row, xs, crow[0], maxval);
       } else if (big_endian) {
-        if (rescale_input) {
-          FillRowG16</*big_endian=*/true, /*rescale=*/true>(rgba_row, xs,
-                                                            crow[0], maxval);
-        } else {
-          FillRowG16</*big_endian=*/true, /*rescale=*/false>(rgba_row, xs,
-                                                             crow[0], maxval);
-        }
+        FillRowG16</*big_endian=*/true, rescale_input>(rgba_row, xs, crow[0],
+                                                       maxval);
       } else {
-        if (rescale_input) {
-          FillRowG16</*big_endian=*/false, /*rescale=*/true>(rgba_row, xs,
-                                                             crow[0], maxval);
-        } else {
-          FillRowG16</*big_endian=*/false, /*rescale=*/false>(rgba_row, xs,
-                                                              crow[0], maxval);
-        }
+        FillRowG16</*big_endian=*/false, rescale_input>(rgba_row, xs, crow[0],
+                                                        maxval);
       }
     } else if (nb_chans == 2) {
       if (BitDepth::kInputBytes == 1) {
-        if (rescale_input) {
-          FillRowGA8</*rescale=*/true>(rgba_row, xs, crow[0], crow[1], maxval);
-        } else {
-          FillRowGA8</*rescale=*/false>(rgba_row, xs, crow[0], crow[1], maxval);
-        }
+        FillRowGA8<rescale_input>(rgba_row, xs, crow[0], crow[1], maxval);
       } else if (big_endian) {
-        if (rescale_input) {
-          FillRowGA16</*big_endian=*/true, /*rescale=*/true>(
-              rgba_row, xs, crow[0], crow[1], maxval);
-        } else {
-          FillRowGA16</*big_endian=*/true, /*rescale=*/false>(
-              rgba_row, xs, crow[0], crow[1], maxval);
-        }
+        FillRowGA16</*big_endian=*/true, rescale_input>(rgba_row, xs, crow[0],
+                                                        crow[1], maxval);
       } else {
-        if (rescale_input) {
-          FillRowGA16</*big_endian=*/false, /*rescale=*/true>(
-              rgba_row, xs, crow[0], crow[1], maxval);
-        } else {
-          FillRowGA16</*big_endian=*/false, /*rescale=*/false>(
-              rgba_row, xs, crow[0], crow[1], maxval);
-        }
+        FillRowGA16</*big_endian=*/false, rescale_input>(rgba_row, xs, crow[0],
+                                                         crow[1], maxval);
       }
     } else if (nb_chans == 3) {
       if (BitDepth::kInputBytes == 1) {
-        if (rescale_input) {
-          FillRowRGB8</*rescale=*/true>(rgba_row, xs, crow[0], crow[1], crow[2],
-                                        maxval);
-        } else {
-          FillRowRGB8</*rescale=*/false>(rgba_row, xs, crow[0], crow[1],
-                                         crow[2], maxval);
-        }
+        FillRowRGB8<rescale_input>(rgba_row, xs, crow[0], crow[1], crow[2],
+                                   maxval);
       } else if (big_endian) {
-        if (rescale_input) {
-          FillRowRGB16</*big_endian=*/true, /*rescale=*/true>(
-              rgba_row, xs, crow[0], crow[1], crow[2], maxval);
-        } else {
-          FillRowRGB16</*big_endian=*/true, /*rescale=*/false>(
-              rgba_row, xs, crow[0], crow[1], crow[2], maxval);
-        }
+        FillRowRGB16</*big_endian=*/true, rescale_input>(
+            rgba_row, xs, crow[0], crow[1], crow[2], maxval);
       } else {
-        if (rescale_input) {
-          FillRowRGB16</*big_endian=*/false, /*rescale=*/true>(
-              rgba_row, xs, crow[0], crow[1], crow[2], maxval);
-        } else {
-          FillRowRGB16</*big_endian=*/false, /*rescale=*/false>(
-              rgba_row, xs, crow[0], crow[1], crow[2], maxval);
-        }
+        FillRowRGB16</*big_endian=*/false, rescale_input>(
+            rgba_row, xs, crow[0], crow[1], crow[2], maxval);
       }
     } else {
       if (BitDepth::kInputBytes == 1) {
-        if (rescale_input) {
-          FillRowRGBA8</*rescale=*/true>(rgba_row, xs, crow[0], crow[1],
-                                         crow[2], crow[3], maxval);
-        } else {
-          FillRowRGBA8</*rescale=*/false>(rgba_row, xs, crow[0], crow[1],
-                                          crow[2], crow[3], maxval);
-        }
+        FillRowRGBA8<rescale_input>(rgba_row, xs, crow[0], crow[1], crow[2],
+                                    crow[3], maxval);
       } else if (big_endian) {
-        if (rescale_input) {
-          FillRowRGBA16</*big_endian=*/true, /*rescale=*/true>(
-              rgba_row, xs, crow[0], crow[1], crow[2], crow[3], maxval);
-        } else {
-          FillRowRGBA16</*big_endian=*/true, /*rescale=*/false>(
-              rgba_row, xs, crow[0], crow[1], crow[2], crow[3], maxval);
-        }
+        FillRowRGBA16</*big_endian=*/true, rescale_input>(
+            rgba_row, xs, crow[0], crow[1], crow[2], crow[3], maxval);
       } else {
-        if (rescale_input) {
-          FillRowRGBA16</*big_endian=*/false, /*rescale=*/true>(
-              rgba_row, xs, crow[0], crow[1], crow[2], crow[3], maxval);
-        } else {
-          FillRowRGBA16</*big_endian=*/false, /*rescale=*/false>(
-              rgba_row, xs, crow[0], crow[1], crow[2], crow[3], maxval);
-        }
+        FillRowRGBA16</*big_endian=*/false, rescale_input>(
+            rgba_row, xs, crow[0], crow[1], crow[2], crow[3], maxval);
       }
     }
     // Deal with x == 0.
@@ -3748,6 +3690,22 @@ void ProcessImageArea(const unsigned char* rgba, size_t x0, size_t y0,
   }
   for (size_t c = 0; c < nb_chans; c++) {
     processors[c].Finalize();
+  }
+}
+
+template <typename Processor, typename BitDepth>
+void ProcessImageArea(const unsigned char* rgba, size_t x0, size_t y0,
+                      size_t xs, size_t yskip, size_t ys, size_t row_stride,
+                      BitDepth bitdepth, size_t nb_chans, bool big_endian,
+                      bool rescale_input, Processor* processors) {
+  if (rescale_input) {
+    ProcessImageAreaImpl<Processor, /*rescale_input=*/true>(
+        rgba, x0, y0, xs, yskip, ys, row_stride, bitdepth, nb_chans, big_endian,
+        processors);
+  } else {
+    ProcessImageAreaImpl<Processor, /*rescale_input=*/false>(
+        rgba, x0, y0, xs, yskip, ys, row_stride, bitdepth, nb_chans, big_endian,
+        processors);
   }
 }
 
