@@ -182,7 +182,12 @@ Status OutputEncodingInfo::SetColorEncoding(const ColorEncoding& c_desired) {
   color_encoding = c_desired;
   linear_color_encoding = color_encoding;
   linear_color_encoding.Tf().SetTransferFunction(TransferFunction::kLinear);
-  color_encoding_is_original = orig_color_encoding.SameColorEncoding(c_desired);
+  // An unknown transfer function is resolved during decoding.  Treating it
+  // as the original encoding here skips the conversion that establishes the
+  // requested output transfer function.
+  color_encoding_is_original =
+      orig_color_encoding.SameColorEncoding(c_desired) &&
+      !c_desired.Tf().IsUnknown();
 
   // Compute the opsin inverse matrix and luminances based on primaries and
   // white point.
