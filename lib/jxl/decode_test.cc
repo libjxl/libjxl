@@ -5988,3 +5988,94 @@ TEST(DecodeTest, Non444AdaptiveDCSmoothing) {
                                         pixels.size()));
   EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderProcessInput(dec.get()));
 }
+
+TEST(DecodeTest, RejectZeroChannelOutput) {
+  const size_t xsize = 16;
+  const size_t ysize = 16;
+  const std::vector<uint8_t> gray_pixels =
+      jxl::test::GetSomeTestImage(xsize, ysize, 1, 0);
+  jxl::TestCodestreamParams params;
+  params.preview_mode = jxl::kSmallPreview;
+  const std::vector<uint8_t> gray_data = jxl::CreateTestJXLCodestream(
+      jxl::Bytes(gray_pixels.data(), gray_pixels.size()), xsize, ysize, 1,
+      params);
+
+  const JxlPixelFormat zero_format = {0, JXL_TYPE_FLOAT, JXL_NATIVE_ENDIAN, 0};
+  const JxlPixelFormat valid_gray_format = {1, JXL_TYPE_FLOAT,
+                                            JXL_NATIVE_ENDIAN, 0};
+
+  JxlDecoderPtr dec = JxlDecoderMake(nullptr);
+  EXPECT_EQ(JXL_DEC_SUCCESS,
+            JxlDecoderSubscribeEvents(
+                dec.get(), JXL_DEC_BASIC_INFO | JXL_DEC_PREVIEW_IMAGE |
+                               JXL_DEC_FULL_IMAGE));
+  EXPECT_EQ(JXL_DEC_SUCCESS,
+            JxlDecoderSetInput(dec.get(), gray_data.data(), gray_data.size()));
+  JxlDecoderCloseInput(dec.get());
+
+  EXPECT_EQ(JXL_DEC_BASIC_INFO, JxlDecoderProcessInput(dec.get()));
+  EXPECT_EQ(JXL_DEC_NEED_PREVIEW_OUT_BUFFER, JxlDecoderProcessInput(dec.get()));
+
+  size_t buffer_size = 0;
+  uint8_t dummy = 0;
+  EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderPreviewOutBufferSize(
+                               dec.get(), &zero_format, &buffer_size));
+  EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderSetPreviewOutBuffer(dec.get(), &zero_format,
+                                                         &dummy, sizeof(dummy)));
+
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderPreviewOutBufferSize(
+                                 dec.get(), &valid_gray_format, &buffer_size));
+  std::vector<uint8_t> preview_buf(buffer_size);
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetPreviewOutBuffer(
+                                 dec.get(), &valid_gray_format,
+                                 preview_buf.data(), preview_buf.size()));
+  EXPECT_EQ(JXL_DEC_PREVIEW_IMAGE, JxlDecoderProcessInput(dec.get()));
+
+  EXPECT_EQ(JXL_DEC_NEED_IMAGE_OUT_BUFFER, JxlDecoderProcessInput(dec.get()));
+  EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderImageOutBufferSize(dec.get(), &zero_format,
+                                                        &buffer_size));
+  EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderSetImageOutBuffer(dec.get(), &zero_format,
+                                                       &dummy, sizeof(dummy)));
+  const auto simple_cb = +[](void*, size_t, size_t, size_t, const void*) {};
+  EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderSetImageOutCallback(
+                               dec.get(), &zero_format, simple_cb, nullptr));
+  const auto init_cb = +[](void* opaque, size_t, size_t) { return opaque; };
+  const auto run_cb = +[](void*, size_t, size_t, size_t, size_t, const void*) {
+  };
+  const auto destroy_cb = +[](void*) {};
+  EXPECT_EQ(JXL_DEC_ERROR,
+            JxlDecoderSetMultithreadedImageOutCallback(
+                dec.get(), &zero_format, init_cb, run_cb, destroy_cb, nullptr));
+
+  // Valid 1-channel grayscale output still succeeds.
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderImageOutBufferSize(
+                                 dec.get(), &valid_gray_format, &buffer_size));
+  std::vector<uint8_t> full_buf(buffer_size);
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetImageOutBuffer(
+                                 dec.get(), &valid_gray_format, full_buf.data(),
+                                 full_buf.size()));
+  EXPECT_EQ(JXL_DEC_FULL_IMAGE, JxlDecoderProcessInput(dec.get()));
+
+  // Extra-channel APIs explicitly ignore num_channels and treat it as 1.
+  const std::vector<uint8_t> rgba_pixels =
+      jxl::test::GetSomeTestImage(xsize, ysize, 4, 0);
+  const std::vector<uint8_t> rgba_data = jxl::CreateTestJXLCodestream(
+      jxl::Bytes(rgba_pixels.data(), rgba_pixels.size()), xsize, ysize, 4,
+      jxl::TestCodestreamParams());
+  JxlDecoderReset(dec.get());
+  EXPECT_EQ(JXL_DEC_SUCCESS,
+            JxlDecoderSubscribeEvents(dec.get(),
+                                      JXL_DEC_BASIC_INFO | JXL_DEC_FULL_IMAGE));
+  EXPECT_EQ(JXL_DEC_SUCCESS,
+            JxlDecoderSetInput(dec.get(), rgba_data.data(), rgba_data.size()));
+  JxlDecoderCloseInput(dec.get());
+  EXPECT_EQ(JXL_DEC_BASIC_INFO, JxlDecoderProcessInput(dec.get()));
+  EXPECT_EQ(JXL_DEC_NEED_IMAGE_OUT_BUFFER, JxlDecoderProcessInput(dec.get()));
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderExtraChannelBufferSize(
+                                 dec.get(), &zero_format, &buffer_size, 0));
+  EXPECT_GT(buffer_size, 0u);
+  std::vector<uint8_t> ec_buf(buffer_size);
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetExtraChannelBuffer(
+                                 dec.get(), &zero_format, ec_buf.data(),
+                                 ec_buf.size(), 0));
+}
