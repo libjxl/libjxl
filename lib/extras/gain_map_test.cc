@@ -173,4 +173,33 @@ JXL_GTEST_INSTANTIATE_TEST_SUITE_P(
     });
 
 }  // namespace
+
+namespace {
+
+// JxlGainMapGetBundleSize used to write through a null bundle_size, and
+// JxlGainMapWriteBundle used to memcpy into a null output_buffer: the cursor
+// bound checks only compare sizes, so a null buffer with a non-zero size
+// passed them (JxlGainMapReadBundle rejects a null input_buffer, and both
+// write/read guard their optional bytes_written/bytes_read out-params, so
+// these two entry points were the odd ones out).
+TEST(GainMapTest, NullOutParamsAreRejected) {
+  JxlGainMapBundle bundle;
+  std::memset(&bundle, 0, sizeof(bundle));
+  bundle.has_color_encoding = JXL_FALSE;
+
+  EXPECT_FALSE(JxlGainMapGetBundleSize(&bundle, nullptr));
+  EXPECT_FALSE(JxlGainMapWriteBundle(&bundle, nullptr, 64, nullptr));
+
+  // Sanity: the same empty bundle with real out-parameters still roundtrips.
+  size_t bundle_size = 0;
+  ASSERT_TRUE(JxlGainMapGetBundleSize(&bundle, &bundle_size));
+  ASSERT_EQ(bundle_size, 8u);
+  std::vector<uint8_t> buffer(bundle_size);
+  size_t bytes_written = 0;
+  ASSERT_TRUE(JxlGainMapWriteBundle(&bundle, buffer.data(), buffer.size(),
+                                    &bytes_written));
+  ASSERT_EQ(bytes_written, bundle_size);
+}
+
+}  // namespace
 }  // namespace jxl
