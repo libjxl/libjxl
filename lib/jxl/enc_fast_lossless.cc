@@ -713,6 +713,7 @@ struct JxlFastLosslessFrameState {
   size_t nb_chans;
   size_t bitdepth;
   int big_endian;
+  bool rescale_input;
   int effort;
   bool collided;
   PrefixCode hcode[4];
@@ -1080,6 +1081,9 @@ struct SIMDVec32 {
   FJXL_INLINE SIMDVec32 Add(const SIMDVec32& oth) const {
     return SIMDVec32{_mm512_add_epi32(vec, oth.vec)};
   }
+  FJXL_INLINE SIMDVec32 MulLo(const SIMDVec32& oth) const {
+    return SIMDVec32{_mm512_mullo_epi32(vec, oth.vec)};
+  }
   FJXL_INLINE SIMDVec32 Xor(const SIMDVec32& oth) const {
     return SIMDVec32{_mm512_xor_epi32(vec, oth.vec)};
   }
@@ -1095,6 +1099,10 @@ struct SIMDVec32 {
   template <size_t i>
   FJXL_INLINE SIMDVec32 SignedShiftRight() const {
     return SIMDVec32{_mm512_srai_epi32(vec, i)};
+  }
+  template <size_t i>
+  FJXL_INLINE SIMDVec32 UnsignedShiftRight() const {
+    return SIMDVec32{_mm512_srli_epi32(vec, i)};
   }
 };
 
@@ -1153,6 +1161,9 @@ struct SIMDVec16 {
   FJXL_INLINE SIMDVec16 Add(const SIMDVec16& oth) const {
     return SIMDVec16{_mm512_add_epi16(vec, oth.vec)};
   }
+  FJXL_INLINE SIMDVec16 MulLo(const SIMDVec16& oth) const {
+    return SIMDVec16{_mm512_mullo_epi16(vec, oth.vec)};
+  }
   FJXL_INLINE SIMDVec16 Min(const SIMDVec16& oth) const {
     return SIMDVec16{_mm512_min_epu16(vec, oth.vec)};
   }
@@ -1207,6 +1218,10 @@ struct SIMDVec16 {
   template <size_t i>
   FJXL_INLINE SIMDVec16 SignedShiftRight() const {
     return SIMDVec16{_mm512_srai_epi16(vec, i)};
+  }
+  template <size_t i>
+  FJXL_INLINE SIMDVec16 UnsignedShiftRight() const {
+    return SIMDVec16{_mm512_srli_epi16(vec, i)};
   }
 
   static std::array<SIMDVec16, 1> LoadG8(const unsigned char* data) {
@@ -1517,6 +1532,9 @@ struct SIMDVec32 {
   FJXL_INLINE SIMDVec32 Add(const SIMDVec32& oth) const {
     return SIMDVec32{_mm256_add_epi32(vec, oth.vec)};
   }
+  FJXL_INLINE SIMDVec32 MulLo(const SIMDVec32& oth) const {
+    return SIMDVec32{_mm256_mullo_epi32(vec, oth.vec)};
+  }
   FJXL_INLINE SIMDVec32 Xor(const SIMDVec32& oth) const {
     return SIMDVec32{_mm256_xor_si256(vec, oth.vec)};
   }
@@ -1532,6 +1550,10 @@ struct SIMDVec32 {
   template <size_t i>
   FJXL_INLINE SIMDVec32 SignedShiftRight() const {
     return SIMDVec32{_mm256_srai_epi32(vec, i)};
+  }
+  template <size_t i>
+  FJXL_INLINE SIMDVec32 UnsignedShiftRight() const {
+    return SIMDVec32{_mm256_srli_epi32(vec, i)};
   }
 };
 
@@ -1611,6 +1633,9 @@ struct SIMDVec16 {
   FJXL_INLINE SIMDVec16 Add(const SIMDVec16& oth) const {
     return SIMDVec16{_mm256_add_epi16(vec, oth.vec)};
   }
+  FJXL_INLINE SIMDVec16 MulLo(const SIMDVec16& oth) const {
+    return SIMDVec16{_mm256_mullo_epi16(vec, oth.vec)};
+  }
   FJXL_INLINE SIMDVec16 Min(const SIMDVec16& oth) const {
     return SIMDVec16{_mm256_min_epu16(vec, oth.vec)};
   }
@@ -1670,6 +1695,10 @@ struct SIMDVec16 {
   template <size_t i>
   FJXL_INLINE SIMDVec16 SignedShiftRight() const {
     return SIMDVec16{_mm256_srai_epi16(vec, i)};
+  }
+  template <size_t i>
+  FJXL_INLINE SIMDVec16 UnsignedShiftRight() const {
+    return SIMDVec16{_mm256_srli_epi16(vec, i)};
   }
 
   static std::array<SIMDVec16, 1> LoadG8(const unsigned char* data) {
@@ -2017,6 +2046,9 @@ struct SIMDVec32 {
   FJXL_INLINE SIMDVec32 Add(const SIMDVec32& oth) const {
     return SIMDVec32{vaddq_u32(vec, oth.vec)};
   }
+  FJXL_INLINE SIMDVec32 MulLo(const SIMDVec32& oth) const {
+    return SIMDVec32{vmulq_u32(vec, oth.vec)};
+  }
   FJXL_INLINE SIMDVec32 Xor(const SIMDVec32& oth) const {
     return SIMDVec32{veorq_u32(vec, oth.vec)};
   }
@@ -2034,6 +2066,10 @@ struct SIMDVec32 {
   FJXL_INLINE SIMDVec32 SignedShiftRight() const {
     return SIMDVec32{
         vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(vec), i))};
+  }
+  template <size_t i>
+  FJXL_INLINE SIMDVec32 UnsignedShiftRight() const {
+    return SIMDVec32{vshrq_n_u32(vec, i)};
   }
 };
 
@@ -2082,6 +2118,9 @@ struct SIMDVec16 {
   FJXL_INLINE SIMDVec16 Add(const SIMDVec16& oth) const {
     return SIMDVec16{vaddq_u16(vec, oth.vec)};
   }
+  FJXL_INLINE SIMDVec16 MulLo(const SIMDVec16& oth) const {
+    return SIMDVec16{vmulq_u16(vec, oth.vec)};
+  }
   FJXL_INLINE SIMDVec16 Min(const SIMDVec16& oth) const {
     return SIMDVec16{vminq_u16(vec, oth.vec)};
   }
@@ -2128,6 +2167,10 @@ struct SIMDVec16 {
   FJXL_INLINE SIMDVec16 SignedShiftRight() const {
     return SIMDVec16{
         vreinterpretq_u16_s16(vshrq_n_s16(vreinterpretq_s16_u16(vec), i))};
+  }
+  template <size_t i>
+  FJXL_INLINE SIMDVec16 UnsignedShiftRight() const {
+    return SIMDVec16{vshrq_n_u16(vec, i)};
   }
 
   static std::array<SIMDVec16, 1> LoadG8(const unsigned char* data) {
@@ -3188,7 +3231,33 @@ uint16_t LoadLE16(const unsigned char* ptr) {
 
 uint16_t SwapEndian(uint16_t in) { return (in >> 8) | (in << 8); }
 
+FJXL_INLINE uint16_t Rescale8Scalar(uint16_t x, uint16_t maxval) {
+  uint16_t t = x * maxval + 128;
+  return (t + (t >> 8)) >> 8;
+}
+
+FJXL_INLINE uint16_t Rescale16Scalar(uint16_t x, uint32_t maxval) {
+  uint32_t t = uint32_t{x} * maxval + 32768;
+  return static_cast<uint16_t>((t + (t >> 16)) >> 16);
+}
+
 #ifdef FJXL_GENERIC_SIMD
+FJXL_INLINE SIMDVec16 Rescale8(SIMDVec16 v, SIMDVec16 m, SIMDVec16 half) {
+  SIMDVec16 t = v.MulLo(m).Add(half);
+  return t.Add(t.UnsignedShiftRight<8>()).UnsignedShiftRight<8>();
+}
+
+FJXL_INLINE SIMDVec16 Rescale16(SIMDVec16 v, SIMDVec32 m, SIMDVec32 half) {
+  VecPair<SIMDVec32> up = v.Upcast();
+  SIMDVec32 t_lo = up.low.MulLo(m).Add(half);
+  SIMDVec32 t_hi = up.hi.MulLo(m).Add(half);
+  SIMDVec32 r_lo =
+      t_lo.Add(t_lo.UnsignedShiftRight<16>()).UnsignedShiftRight<16>();
+  SIMDVec32 r_hi =
+      t_hi.Add(t_hi.UnsignedShiftRight<16>()).UnsignedShiftRight<16>();
+  return SIMDVec16::FromTwo32(r_lo, r_hi);
+}
+
 void StorePixels(SIMDVec16 p, int16_t* dest) { p.Store((uint16_t*)dest); }
 
 void StorePixels(SIMDVec16 p, int32_t* dest) {
@@ -3198,28 +3267,52 @@ void StorePixels(SIMDVec16 p, int32_t* dest) {
 }
 #endif
 
-template <typename pixel_t>
-void FillRowG8(const unsigned char* rgba, size_t oxs, pixel_t* luma) {
+template <bool rescale, typename pixel_t>
+void FillRowG8(const unsigned char* rgba, size_t oxs, pixel_t* luma,
+               uint16_t maxval) {
   size_t x = 0;
+  if (rescale && maxval == 1) {
 #ifdef FJXL_GENERIC_SIMD
+    for (; x + SIMDVec16::kLanes <= oxs; x += SIMDVec16::kLanes) {
+      auto rgb = SIMDVec16::LoadG8(rgba + x);
+      StorePixels(rgb[0].UnsignedShiftRight<7>(), luma + x);
+    }
+#endif
+    for (; x < oxs; x++) {
+      luma[x] = rgba[x] >> 7;
+    }
+    return;
+  }
+#ifdef FJXL_GENERIC_SIMD
+  SIMDVec16 m = SIMDVec16::Val(maxval);
+  SIMDVec16 half = SIMDVec16::Val(128);
   for (; x + SIMDVec16::kLanes <= oxs; x += SIMDVec16::kLanes) {
     auto rgb = SIMDVec16::LoadG8(rgba + x);
+    if (rescale) {
+      rgb[0] = Rescale8(rgb[0], m, half);
+    }
     StorePixels(rgb[0], luma + x);
   }
 #endif
   for (; x < oxs; x++) {
-    luma[x] = rgba[x];
+    luma[x] = rescale ? Rescale8Scalar(rgba[x], maxval) : rgba[x];
   }
 }
 
-template <bool big_endian, typename pixel_t>
-void FillRowG16(const unsigned char* rgba, size_t oxs, pixel_t* luma) {
+template <bool big_endian, bool rescale, typename pixel_t>
+void FillRowG16(const unsigned char* rgba, size_t oxs, pixel_t* luma,
+                uint32_t maxval) {
   size_t x = 0;
 #ifdef FJXL_GENERIC_SIMD
+  SIMDVec32 m = SIMDVec32::Val(maxval);
+  SIMDVec32 half = SIMDVec32::Val(32768);
   for (; x + SIMDVec16::kLanes <= oxs; x += SIMDVec16::kLanes) {
     auto rgb = SIMDVec16::LoadG16(rgba + 2 * x);
     if (big_endian) {
       rgb[0].SwapEndian();
+    }
+    if (rescale) {
+      rgb[0] = Rescale16(rgb[0], m, half);
     }
     StorePixels(rgb[0], luma + x);
   }
@@ -3229,37 +3322,58 @@ void FillRowG16(const unsigned char* rgba, size_t oxs, pixel_t* luma) {
     if (big_endian) {
       val = SwapEndian(val);
     }
+    if (rescale) {
+      val = Rescale16Scalar(val, maxval);
+    }
     luma[x] = val;
   }
 }
 
-template <typename pixel_t>
+template <bool rescale, typename pixel_t>
 void FillRowGA8(const unsigned char* rgba, size_t oxs, pixel_t* luma,
-                pixel_t* alpha) {
+                pixel_t* alpha, uint16_t maxval) {
   size_t x = 0;
 #ifdef FJXL_GENERIC_SIMD
+  SIMDVec16 m = SIMDVec16::Val(maxval);
+  SIMDVec16 half = SIMDVec16::Val(128);
   for (; x + SIMDVec16::kLanes <= oxs; x += SIMDVec16::kLanes) {
     auto rgb = SIMDVec16::LoadGA8(rgba + 2 * x);
+    if (rescale) {
+      rgb[0] = Rescale8(rgb[0], m, half);
+      rgb[1] = Rescale8(rgb[1], m, half);
+    }
     StorePixels(rgb[0], luma + x);
     StorePixels(rgb[1], alpha + x);
   }
 #endif
   for (; x < oxs; x++) {
-    luma[x] = rgba[2 * x];
-    alpha[x] = rgba[2 * x + 1];
+    uint16_t l = rgba[2 * x];
+    uint16_t a = rgba[2 * x + 1];
+    if (rescale) {
+      l = Rescale8Scalar(l, maxval);
+      a = Rescale8Scalar(a, maxval);
+    }
+    luma[x] = l;
+    alpha[x] = a;
   }
 }
 
-template <bool big_endian, typename pixel_t>
+template <bool big_endian, bool rescale, typename pixel_t>
 void FillRowGA16(const unsigned char* rgba, size_t oxs, pixel_t* luma,
-                 pixel_t* alpha) {
+                 pixel_t* alpha, uint32_t maxval) {
   size_t x = 0;
 #ifdef FJXL_GENERIC_SIMD
+  SIMDVec32 m = SIMDVec32::Val(maxval);
+  SIMDVec32 half = SIMDVec32::Val(32768);
   for (; x + SIMDVec16::kLanes <= oxs; x += SIMDVec16::kLanes) {
     auto rgb = SIMDVec16::LoadGA16(rgba + 4 * x);
     if (big_endian) {
       rgb[0].SwapEndian();
       rgb[1].SwapEndian();
+    }
+    if (rescale) {
+      rgb[0] = Rescale16(rgb[0], m, half);
+      rgb[1] = Rescale16(rgb[1], m, half);
     }
     StorePixels(rgb[0], luma + x);
     StorePixels(rgb[1], alpha + x);
@@ -3271,6 +3385,10 @@ void FillRowGA16(const unsigned char* rgba, size_t oxs, pixel_t* luma,
     if (big_endian) {
       l = SwapEndian(l);
       a = SwapEndian(a);
+    }
+    if (rescale) {
+      l = Rescale16Scalar(l, maxval);
+      a = Rescale16Scalar(a, maxval);
     }
     luma[x] = l;
     alpha[x] = a;
@@ -3320,13 +3438,20 @@ void StoreYCoCg(SIMDVec16 r, SIMDVec16 g, SIMDVec16 b, int32_t* y, int32_t* co,
 }
 #endif
 
-template <typename pixel_t>
+template <bool rescale, typename pixel_t>
 void FillRowRGB8(const unsigned char* rgba, size_t oxs, pixel_t* y, pixel_t* co,
-                 pixel_t* cg) {
+                 pixel_t* cg, uint16_t maxval) {
   size_t x = 0;
 #ifdef FJXL_GENERIC_SIMD
+  SIMDVec16 m = SIMDVec16::Val(maxval);
+  SIMDVec16 half = SIMDVec16::Val(128);
   for (; x + SIMDVec16::kLanes <= oxs; x += SIMDVec16::kLanes) {
     auto rgb = SIMDVec16::LoadRGB8(rgba + 3 * x);
+    if (rescale) {
+      rgb[0] = Rescale8(rgb[0], m, half);
+      rgb[1] = Rescale8(rgb[1], m, half);
+      rgb[2] = Rescale8(rgb[2], m, half);
+    }
     StoreYCoCg(rgb[0], rgb[1], rgb[2], y + x, co + x, cg + x);
   }
 #endif
@@ -3334,21 +3459,33 @@ void FillRowRGB8(const unsigned char* rgba, size_t oxs, pixel_t* y, pixel_t* co,
     uint16_t r = rgba[3 * x];
     uint16_t g = rgba[3 * x + 1];
     uint16_t b = rgba[3 * x + 2];
+    if (rescale) {
+      r = Rescale8Scalar(r, maxval);
+      g = Rescale8Scalar(g, maxval);
+      b = Rescale8Scalar(b, maxval);
+    }
     StoreYCoCg<pixel_t>(r, g, b, y + x, co + x, cg + x);
   }
 }
 
-template <bool big_endian, typename pixel_t>
+template <bool big_endian, bool rescale, typename pixel_t>
 void FillRowRGB16(const unsigned char* rgba, size_t oxs, pixel_t* y,
-                  pixel_t* co, pixel_t* cg) {
+                  pixel_t* co, pixel_t* cg, uint32_t maxval) {
   size_t x = 0;
 #ifdef FJXL_GENERIC_SIMD
+  SIMDVec32 m = SIMDVec32::Val(maxval);
+  SIMDVec32 half = SIMDVec32::Val(32768);
   for (; x + SIMDVec16::kLanes <= oxs; x += SIMDVec16::kLanes) {
     auto rgb = SIMDVec16::LoadRGB16(rgba + 6 * x);
     if (big_endian) {
       rgb[0].SwapEndian();
       rgb[1].SwapEndian();
       rgb[2].SwapEndian();
+    }
+    if (rescale) {
+      rgb[0] = Rescale16(rgb[0], m, half);
+      rgb[1] = Rescale16(rgb[1], m, half);
+      rgb[2] = Rescale16(rgb[2], m, half);
     }
     StoreYCoCg(rgb[0], rgb[1], rgb[2], y + x, co + x, cg + x);
   }
@@ -3362,17 +3499,30 @@ void FillRowRGB16(const unsigned char* rgba, size_t oxs, pixel_t* y,
       g = SwapEndian(g);
       b = SwapEndian(b);
     }
+    if (rescale) {
+      r = Rescale16Scalar(r, maxval);
+      g = Rescale16Scalar(g, maxval);
+      b = Rescale16Scalar(b, maxval);
+    }
     StoreYCoCg<pixel_t>(r, g, b, y + x, co + x, cg + x);
   }
 }
 
-template <typename pixel_t>
+template <bool rescale, typename pixel_t>
 void FillRowRGBA8(const unsigned char* rgba, size_t oxs, pixel_t* y,
-                  pixel_t* co, pixel_t* cg, pixel_t* alpha) {
+                  pixel_t* co, pixel_t* cg, pixel_t* alpha, uint16_t maxval) {
   size_t x = 0;
 #ifdef FJXL_GENERIC_SIMD
+  SIMDVec16 m = SIMDVec16::Val(maxval);
+  SIMDVec16 half = SIMDVec16::Val(128);
   for (; x + SIMDVec16::kLanes <= oxs; x += SIMDVec16::kLanes) {
     auto rgb = SIMDVec16::LoadRGBA8(rgba + 4 * x);
+    if (rescale) {
+      rgb[0] = Rescale8(rgb[0], m, half);
+      rgb[1] = Rescale8(rgb[1], m, half);
+      rgb[2] = Rescale8(rgb[2], m, half);
+      rgb[3] = Rescale8(rgb[3], m, half);
+    }
     StoreYCoCg(rgb[0], rgb[1], rgb[2], y + x, co + x, cg + x);
     StorePixels(rgb[3], alpha + x);
   }
@@ -3382,16 +3532,24 @@ void FillRowRGBA8(const unsigned char* rgba, size_t oxs, pixel_t* y,
     uint16_t g = rgba[4 * x + 1];
     uint16_t b = rgba[4 * x + 2];
     uint16_t a = rgba[4 * x + 3];
+    if (rescale) {
+      r = Rescale8Scalar(r, maxval);
+      g = Rescale8Scalar(g, maxval);
+      b = Rescale8Scalar(b, maxval);
+      a = Rescale8Scalar(a, maxval);
+    }
     StoreYCoCg<pixel_t>(r, g, b, y + x, co + x, cg + x);
     alpha[x] = a;
   }
 }
 
-template <bool big_endian, typename pixel_t>
+template <bool big_endian, bool rescale, typename pixel_t>
 void FillRowRGBA16(const unsigned char* rgba, size_t oxs, pixel_t* y,
-                   pixel_t* co, pixel_t* cg, pixel_t* alpha) {
+                   pixel_t* co, pixel_t* cg, pixel_t* alpha, uint32_t maxval) {
   size_t x = 0;
 #ifdef FJXL_GENERIC_SIMD
+  SIMDVec32 m = SIMDVec32::Val(maxval);
+  SIMDVec32 half = SIMDVec32::Val(32768);
   for (; x + SIMDVec16::kLanes <= oxs; x += SIMDVec16::kLanes) {
     auto rgb = SIMDVec16::LoadRGBA16(rgba + 8 * x);
     if (big_endian) {
@@ -3399,6 +3557,12 @@ void FillRowRGBA16(const unsigned char* rgba, size_t oxs, pixel_t* y,
       rgb[1].SwapEndian();
       rgb[2].SwapEndian();
       rgb[3].SwapEndian();
+    }
+    if (rescale) {
+      rgb[0] = Rescale16(rgb[0], m, half);
+      rgb[1] = Rescale16(rgb[1], m, half);
+      rgb[2] = Rescale16(rgb[2], m, half);
+      rgb[3] = Rescale16(rgb[3], m, half);
     }
     StoreYCoCg(rgb[0], rgb[1], rgb[2], y + x, co + x, cg + x);
     StorePixels(rgb[3], alpha + x);
@@ -3415,19 +3579,26 @@ void FillRowRGBA16(const unsigned char* rgba, size_t oxs, pixel_t* y,
       b = SwapEndian(b);
       a = SwapEndian(a);
     }
+    if (rescale) {
+      r = Rescale16Scalar(r, maxval);
+      g = Rescale16Scalar(g, maxval);
+      b = Rescale16Scalar(b, maxval);
+      a = Rescale16Scalar(a, maxval);
+    }
     StoreYCoCg<pixel_t>(r, g, b, y + x, co + x, cg + x);
     alpha[x] = a;
   }
 }
 
-template <typename Processor, typename BitDepth>
-void ProcessImageArea(const unsigned char* rgba, size_t x0, size_t y0,
-                      size_t xs, size_t yskip, size_t ys, size_t row_stride,
-                      BitDepth bitdepth, size_t nb_chans, bool big_endian,
-                      Processor* processors) {
+template <typename Processor, bool rescale_input, typename BitDepth>
+void ProcessImageAreaImpl(const unsigned char* rgba, size_t x0, size_t y0,
+                          size_t xs, size_t yskip, size_t ys, size_t row_stride,
+                          BitDepth bitdepth, size_t nb_chans, bool big_endian,
+                          Processor* processors) {
   constexpr size_t kPadding = 32;
 
   using pixel_t = typename BitDepth::pixel_t;
+  const uint32_t maxval = (1u << bitdepth.bitdepth) - 1;
 
   constexpr size_t kAlign = 64;
   constexpr size_t kAlignPixels = kAlign / sizeof(pixel_t);
@@ -3459,39 +3630,45 @@ void ProcessImageArea(const unsigned char* rgba, size_t x0, size_t y0,
     // Pre-fill rows with YCoCg converted pixels.
     if (nb_chans == 1) {
       if (BitDepth::kInputBytes == 1) {
-        FillRowG8(rgba_row, xs, crow[0]);
+        FillRowG8<rescale_input>(rgba_row, xs, crow[0], maxval);
       } else if (big_endian) {
-        FillRowG16</*big_endian=*/true>(rgba_row, xs, crow[0]);
+        FillRowG16</*big_endian=*/true, rescale_input>(rgba_row, xs, crow[0],
+                                                       maxval);
       } else {
-        FillRowG16</*big_endian=*/false>(rgba_row, xs, crow[0]);
+        FillRowG16</*big_endian=*/false, rescale_input>(rgba_row, xs, crow[0],
+                                                        maxval);
       }
     } else if (nb_chans == 2) {
       if (BitDepth::kInputBytes == 1) {
-        FillRowGA8(rgba_row, xs, crow[0], crow[1]);
+        FillRowGA8<rescale_input>(rgba_row, xs, crow[0], crow[1], maxval);
       } else if (big_endian) {
-        FillRowGA16</*big_endian=*/true>(rgba_row, xs, crow[0], crow[1]);
+        FillRowGA16</*big_endian=*/true, rescale_input>(rgba_row, xs, crow[0],
+                                                        crow[1], maxval);
       } else {
-        FillRowGA16</*big_endian=*/false>(rgba_row, xs, crow[0], crow[1]);
+        FillRowGA16</*big_endian=*/false, rescale_input>(rgba_row, xs, crow[0],
+                                                         crow[1], maxval);
       }
     } else if (nb_chans == 3) {
       if (BitDepth::kInputBytes == 1) {
-        FillRowRGB8(rgba_row, xs, crow[0], crow[1], crow[2]);
+        FillRowRGB8<rescale_input>(rgba_row, xs, crow[0], crow[1], crow[2],
+                                   maxval);
       } else if (big_endian) {
-        FillRowRGB16</*big_endian=*/true>(rgba_row, xs, crow[0], crow[1],
-                                          crow[2]);
+        FillRowRGB16</*big_endian=*/true, rescale_input>(
+            rgba_row, xs, crow[0], crow[1], crow[2], maxval);
       } else {
-        FillRowRGB16</*big_endian=*/false>(rgba_row, xs, crow[0], crow[1],
-                                           crow[2]);
+        FillRowRGB16</*big_endian=*/false, rescale_input>(
+            rgba_row, xs, crow[0], crow[1], crow[2], maxval);
       }
     } else {
       if (BitDepth::kInputBytes == 1) {
-        FillRowRGBA8(rgba_row, xs, crow[0], crow[1], crow[2], crow[3]);
+        FillRowRGBA8<rescale_input>(rgba_row, xs, crow[0], crow[1], crow[2],
+                                    crow[3], maxval);
       } else if (big_endian) {
-        FillRowRGBA16</*big_endian=*/true>(rgba_row, xs, crow[0], crow[1],
-                                           crow[2], crow[3]);
+        FillRowRGBA16</*big_endian=*/true, rescale_input>(
+            rgba_row, xs, crow[0], crow[1], crow[2], crow[3], maxval);
       } else {
-        FillRowRGBA16</*big_endian=*/false>(rgba_row, xs, crow[0], crow[1],
-                                            crow[2], crow[3]);
+        FillRowRGBA16</*big_endian=*/false, rescale_input>(
+            rgba_row, xs, crow[0], crow[1], crow[2], crow[3], maxval);
       }
     }
     // Deal with x == 0.
@@ -3516,11 +3693,27 @@ void ProcessImageArea(const unsigned char* rgba, size_t x0, size_t y0,
   }
 }
 
+template <typename Processor, typename BitDepth>
+void ProcessImageArea(const unsigned char* rgba, size_t x0, size_t y0,
+                      size_t xs, size_t yskip, size_t ys, size_t row_stride,
+                      BitDepth bitdepth, size_t nb_chans, bool big_endian,
+                      bool rescale_input, Processor* processors) {
+  if (rescale_input) {
+    ProcessImageAreaImpl<Processor, /*rescale_input=*/true>(
+        rgba, x0, y0, xs, yskip, ys, row_stride, bitdepth, nb_chans, big_endian,
+        processors);
+  } else {
+    ProcessImageAreaImpl<Processor, /*rescale_input=*/false>(
+        rgba, x0, y0, xs, yskip, ys, row_stride, bitdepth, nb_chans, big_endian,
+        processors);
+  }
+}
+
 template <typename BitDepth>
 bool WriteACSection(const unsigned char* rgba, size_t x0, size_t y0, size_t xs,
                     size_t ys, size_t row_stride, bool is_single_group,
                     BitDepth bitdepth, size_t nb_chans, bool big_endian,
-                    const PrefixCode code[4],
+                    bool rescale_input, const PrefixCode code[4],
                     std::array<BitWriter, 4>& output) {
   for (size_t i = 0; i < nb_chans; i++) {
     if (is_single_group && i == 0) continue;
@@ -3547,7 +3740,7 @@ bool WriteACSection(const unsigned char* rgba, size_t x0, size_t y0, size_t xs,
   }
   ProcessImageArea<ChannelRowProcessor<ChunkEncoder<BitDepth>, BitDepth>>(
       rgba, x0, y0, xs, 0, ys, row_stride, bitdepth, nb_chans, big_endian,
-      row_encoders);
+      rescale_input, row_encoders);
   return true;
 }
 
@@ -3650,7 +3843,8 @@ void CollectSamples(const unsigned char* rgba, size_t x0, size_t y0, size_t xs,
                     uint64_t raw_counts[4][kNumRawSymbols],
                     uint64_t lz77_counts[4][kNumLZ77], bool is_single_group,
                     bool palette, BitDepth bitdepth, size_t nb_chans,
-                    bool big_endian, const int16_t* lookup) {
+                    bool big_endian, bool rescale_input,
+                    const int16_t* lookup) {
   if (palette) {
     ChunkSampleCollector<UpTo8Bits> sample_collectors[4];
     ChannelRowProcessor<ChunkSampleCollector<UpTo8Bits>, UpTo8Bits>
@@ -3676,7 +3870,7 @@ void CollectSamples(const unsigned char* rgba, size_t x0, size_t y0, size_t xs,
     ProcessImageArea<
         ChannelRowProcessor<ChunkSampleCollector<BitDepth>, BitDepth>>(
         rgba, x0, y0, xs, 1, 1 + row_count, row_stride, bitdepth, nb_chans,
-        big_endian, row_sample_collectors);
+        big_endian, rescale_input, row_sample_collectors);
   }
 }
 
@@ -3797,7 +3991,8 @@ template <typename BitDepth>
 JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
                                      size_t width, size_t height,
                                      BitDepth bitdepth, size_t nb_chans,
-                                     bool big_endian, int effort, int oneshot) {
+                                     bool big_endian, bool rescale_input,
+                                     int effort, int oneshot) {
   assert(width != 0);
   assert(height != 0);
 
@@ -3913,7 +4108,7 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
     int x_max = xs / kChunkSize * kChunkSize;
     CollectSamples(rgba, 0, y_begin_group, x_max, stride, y_count, raw_counts,
                    lz77_counts, onegroup, !collided, bitdepth, nb_chans,
-                   big_endian, lookup.data());
+                   big_endian, rescale_input, lookup.data());
     input.release_buffer(input.opaque, buffer);
     return true;
   };
@@ -4000,6 +4195,7 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
   frame_state->nb_chans = nb_chans;
   frame_state->bitdepth = bitdepth.bitdepth;
   frame_state->big_endian = big_endian;
+  frame_state->rescale_input = rescale_input;
   frame_state->effort = effort;
   frame_state->collided = collided;
   frame_state->lookup = lookup;
@@ -4102,7 +4298,7 @@ jxl::Status LLProcess(JxlFastLosslessFrameState* frame_state, bool is_last,
       if (frame_state->collided) {
         ok = WriteACSection(rgba, 0, 0, xs, ys, stride, onegroup, bitdepth,
                             frame_state->nb_chans, frame_state->big_endian,
-                            frame_state->hcode, gd);
+                            frame_state->rescale_input, frame_state->hcode, gd);
       } else {
         ok = WriteACSectionPalette(
             rgba, 0, 0, xs, ys, stride, onegroup, frame_state->hcode,
@@ -4172,25 +4368,25 @@ jxl::Status LLProcess(JxlFastLosslessFrameState* frame_state, bool is_last,
 
 JxlFastLosslessFrameState* JxlFastLosslessPrepareImpl(
     JxlChunkedFrameInputSource input, size_t width, size_t height,
-    size_t nb_chans, size_t bitdepth, bool big_endian, int effort,
-    int oneshot) {
+    size_t nb_chans, size_t bitdepth, bool big_endian, bool rescale_input,
+    int effort, int oneshot) {
   assert(bitdepth > 0);
   assert(nb_chans <= 4);
   assert(nb_chans != 0);
   if (bitdepth <= 8) {
     return LLPrepare(input, width, height, UpTo8Bits(bitdepth), nb_chans,
-                     big_endian, effort, oneshot);
+                     big_endian, rescale_input, effort, oneshot);
   }
   if (bitdepth <= 13) {
     return LLPrepare(input, width, height, From9To13Bits(bitdepth), nb_chans,
-                     big_endian, effort, oneshot);
+                     big_endian, rescale_input, effort, oneshot);
   }
   if (bitdepth == 14) {
     return LLPrepare(input, width, height, Exactly14Bits(bitdepth), nb_chans,
-                     big_endian, effort, oneshot);
+                     big_endian, rescale_input, effort, oneshot);
   }
   return LLPrepare(input, width, height, MoreThan14Bits(bitdepth), nb_chans,
-                   big_endian, effort, oneshot);
+                   big_endian, rescale_input, effort, oneshot);
 }
 
 jxl::Status JxlFastLosslessProcessFrameImpl(
@@ -4335,7 +4531,7 @@ size_t JxlFastLosslessEncode(const unsigned char* rgba, size_t width,
   FJxlFrameInput input(rgba, row_stride, nb_chans, bitdepth);
   auto* frame_state = JxlFastLosslessPrepareFrame(
       input.GetInputSource(), width, height, nb_chans, bitdepth, big_endian,
-      effort, /*oneshot=*/true);
+      /*rescale_input=*/false, effort, /*oneshot=*/true);
   if (!frame_state) return 0;
   if (!JxlFastLosslessProcessFrame(frame_state, /*is_last=*/true, runner_opaque,
                                    runner, nullptr)) {
@@ -4365,27 +4561,30 @@ size_t JxlFastLosslessEncode(const unsigned char* rgba, size_t width,
 
 JxlFastLosslessFrameState* JxlFastLosslessPrepareFrame(
     JxlChunkedFrameInputSource input, size_t width, size_t height,
-    size_t nb_chans, size_t bitdepth, bool big_endian, int effort,
-    int oneshot) {
+    size_t nb_chans, size_t bitdepth, bool big_endian, bool rescale_input,
+    int effort, int oneshot) {
 #if FJXL_ENABLE_AVX512
   if (HasCpuFeature(CpuFeature::kAVX512CD) &&
       HasCpuFeature(CpuFeature::kVBMI) &&
       HasCpuFeature(CpuFeature::kAVX512BW) &&
       HasCpuFeature(CpuFeature::kAVX512F) &&
       HasCpuFeature(CpuFeature::kAVX512VL)) {
-    return AVX512::JxlFastLosslessPrepareImpl(
-        input, width, height, nb_chans, bitdepth, big_endian, effort, oneshot);
+    return AVX512::JxlFastLosslessPrepareImpl(input, width, height, nb_chans,
+                                              bitdepth, big_endian,
+                                              rescale_input, effort, oneshot);
   }
 #endif
 #if FJXL_ENABLE_AVX2
   if (HasCpuFeature(CpuFeature::kAVX2)) {
-    return AVX2::JxlFastLosslessPrepareImpl(
-        input, width, height, nb_chans, bitdepth, big_endian, effort, oneshot);
+    return AVX2::JxlFastLosslessPrepareImpl(input, width, height, nb_chans,
+                                            bitdepth, big_endian, rescale_input,
+                                            effort, oneshot);
   }
 #endif
 
   return default_implementation::JxlFastLosslessPrepareImpl(
-      input, width, height, nb_chans, bitdepth, big_endian, effort, oneshot);
+      input, width, height, nb_chans, bitdepth, big_endian, rescale_input,
+      effort, oneshot);
 }
 
 bool JxlFastLosslessProcessFrame(
