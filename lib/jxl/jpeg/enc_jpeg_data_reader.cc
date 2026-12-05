@@ -535,7 +535,7 @@ Status DecodeDCTBlock(const HuffmanTableEntry* dc_huff,
                       const HuffmanTableEntry* ac_huff, int Ss, int Se, int Al,
                       int* eobrun, bool* reset_state, int* num_zero_runs,
                       BitReaderState* br, JPEGData* jpg, coeff_t* last_dc_coeff,
-                      coeff_t* coeffs) {
+                      coeff_t* coeffs, uint8_t* last_nonzero) {
   // Nowadays multiplication is even faster than variable shift.
   int Am = 1 << Al;
   bool eobrun_allowed = Ss > 0;
@@ -589,6 +589,9 @@ Status DecodeDCTBlock(const HuffmanTableEntry* dc_huff,
       int bits = br->ReadBits(s);
       int coeff = HuffExtend(bits, s);
       coeffs[kJPEGNaturalOrder[k]] = coeff * Am;
+      if (last_nonzero != nullptr) {
+        *last_nonzero = std::max(*last_nonzero, static_cast<uint8_t>(k));
+      }
       *num_zero_runs = 0;
     } else if (r == 15) {
       k += 15;
@@ -615,7 +618,7 @@ Status DecodeDCTBlock(const HuffmanTableEntry* dc_huff,
 
 Status RefineDCTBlock(const HuffmanTableEntry* ac_huff, int Ss, int Se, int Al,
                       int* eobrun, bool* reset_state, BitReaderState* br,
-                      JPEGData* jpg, coeff_t* coeffs) {
+                      JPEGData* jpg, coeff_t* coeffs, uint8_t* last_nonzero) {
   // Nowadays multiplication is even faster than variable shift.
   int Am = 1 << Al;
   bool eobrun_allowed = Ss > 0;
@@ -695,6 +698,7 @@ Status RefineDCTBlock(const HuffmanTableEntry* ac_huff, int Ss, int Se, int Al,
                              Se);
         }
         coeffs[kJPEGNaturalOrder[k]] = s;
+        *last_nonzero = std::max(*last_nonzero, static_cast<uint8_t>(k));
       }
     }
   }
@@ -702,7 +706,9 @@ Status RefineDCTBlock(const HuffmanTableEntry* ac_huff, int Ss, int Se, int Al,
     return JXL_FAILURE("Extra zero run before end-of-block.");
   }
   if (*eobrun > 0) {
-    for (; k <= Se; k++) {
+    // Coefficients only become nonzero, so EOB refinement stops at this bound.
+    const int last_k = *last_nonzero;
+    for (; k <= Se && k <= last_k; k++) {
       coeff_t thiscoef = coeffs[kJPEGNaturalOrder[k]];
       if (thiscoef != 0) {
         if (br->ReadBits(1)) {
@@ -746,7 +752,9 @@ Status ProcessScan(const uint8_t* data, const size_t len,
                    const std::vector<HuffmanTableEntry>& dc_huff_lut,
                    const std::vector<HuffmanTableEntry>& ac_huff_lut,
                    uint16_t scan_progression[kMaxComponents][kDCTBlockSize],
-                   bool is_progressive, size_t* pos, JPEGData* jpg) {
+                   bool is_progressive,
+                   std::vector<uint8_t> last_nonzeros[kMaxComponents],
+                   size_t* pos, JPEGData* jpg) {
   JXL_RETURN_IF_ERROR(ProcessSOS(data, len, pos, jpg));
   JPEGScanInfo* scan_info = &jpg->scan_info.back();
   bool is_interleaved = (scan_info->num_components > 1);
@@ -808,6 +816,13 @@ Status ProcessScan(const uint8_t* data, const size_t len,
       c.coeffs.resize(num_coeffs);
     }
   }
+  if (is_progressive && Se > 0) {
+    for (size_t i = 0; i < scan_info->num_components; ++i) {
+      const size_t comp_idx = scan_info->components[i].comp_idx;
+      const JPEGComponent& c = jpg->components[comp_idx];
+      last_nonzeros[comp_idx].resize(c.coeffs.size() / kDCTBlockSize);
+    }
+  }
 
   for (int mcu_y = 0; mcu_y < MCU_rows; ++mcu_y) {
     for (int mcu_x = 0; mcu_x < MCUs_per_row; ++mcu_x) {
@@ -847,14 +862,19 @@ Status ProcessScan(const uint8_t* data, const size_t len,
             bool reset_state = false;
             int num_zero_runs = 0;
             coeff_t* coeffs = &c->coeffs[block_idx * kDCTBlockSize];
+            uint8_t* last_nonzero =
+                is_progressive && Se > 0
+                    ? &last_nonzeros[si->comp_idx][block_idx]
+                    : nullptr;
             if (Ah == 0) {
-              JXL_RETURN_IF_ERROR(
-                  DecodeDCTBlock(dc_lut, ac_lut, Ss, Se, Al, &eobrun,
-                                 &reset_state, &num_zero_runs, &br, jpg,
-                                 &last_dc_coeff[si->comp_idx], coeffs));
+              JXL_RETURN_IF_ERROR(DecodeDCTBlock(
+                  dc_lut, ac_lut, Ss, Se, Al, &eobrun, &reset_state,
+                  &num_zero_runs, &br, jpg, &last_dc_coeff[si->comp_idx],
+                  coeffs, last_nonzero));
             } else {
-              JXL_RETURN_IF_ERROR(RefineDCTBlock(
-                  ac_lut, Ss, Se, Al, &eobrun, &reset_state, &br, jpg, coeffs));
+              JXL_RETURN_IF_ERROR(RefineDCTBlock(ac_lut, Ss, Se, Al, &eobrun,
+                                                 &reset_state, &br, jpg, coeffs,
+                                                 last_nonzero));
             }
             if (reset_state) {
               scan_info->reset_points.emplace_back(block_scan_index);
@@ -941,6 +961,9 @@ Status ReadJpeg(const uint8_t* data, const size_t len, JpegReadMode mode,
   bool found_sos = false;
   bool found_dri = false;
   uint16_t scan_progression[kMaxComponents][kDCTBlockSize] = {{0}};
+  // Highest nonzero AC zigzag index per block, retained across progressive
+  // scans.
+  std::vector<uint8_t> last_nonzeros[kMaxComponents];
 
   jpg->padding_bits.resize(0);
   bool is_progressive = false;  // default
@@ -985,7 +1008,7 @@ Status ReadJpeg(const uint8_t* data, const size_t len, JpegReadMode mode,
         if (mode == JpegReadMode::kReadAll) {
           JXL_RETURN_IF_ERROR(ProcessScan(data, len, dc_huff_lut, ac_huff_lut,
                                           scan_progression, is_progressive,
-                                          &pos, jpg));
+                                          last_nonzeros, &pos, jpg));
         }
         found_sos = true;
         break;
