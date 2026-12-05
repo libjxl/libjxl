@@ -134,6 +134,25 @@ TEST(CodecPGXTest, RejectsInputShorterThanSignature) {
   }
 }
 
+TEST(CodecPGXTest, AcceptsCrLfAndLittleEndian) {
+  std::string pgx = "PG LM + 8 2 2\r\nabcd";
+  PackedPixelFile ppf;
+  EXPECT_TRUE(DecodeImagePGX(MakeSpan(pgx.c_str()), ColorHints(), &ppf));
+  ASSERT_EQ(ppf.frames.size(), 1u);
+  const auto* px =
+      reinterpret_cast<const uint8_t*>(ppf.frames[0].color.pixels());
+  EXPECT_EQ(px[0], 'a');
+  EXPECT_EQ(px[3], 'd');
+}
+
+TEST(CodecPGXTest, RejectsTruncatedHeaderAndPayload) {
+  PackedPixelFile ppf;
+  for (const char* bad : {"PG", "PG ", "PG M", "PG ML", "PG ML ", "PG ML +",
+                          "PG ML + 8 2 2\r", "PG ML + 8 2 2\nabc"}) {
+    EXPECT_FALSE(DecodeImagePGX(MakeSpan(bad), ColorHints(), &ppf)) << bad;
+  }
+}
+
 }  // namespace
 }  // namespace extras
 }  // namespace jxl
