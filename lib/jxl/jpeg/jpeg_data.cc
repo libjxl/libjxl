@@ -485,15 +485,17 @@ Status SetJPEGDataFromICC(const std::vector<uint8_t>& icc,
                          jpeg_data->app_data[i].size());
     }
     size_t len = jpeg_data->app_data[i].size() - 17;
-    if (icc_pos + len > icc.size()) {
+    if (len > icc.size() - icc_pos) {
       return JXL_FAILURE(
           "ICC length is less than APP markers: requested %" PRIuS
           " more bytes, "
           "%" PRIuS " available",
           len, icc.size() - icc_pos);
     }
-    memcpy(&jpeg_data->app_data[i][17], icc.data() + icc_pos, len);
-    icc_pos += len;
+    if (len > 0) {
+      memcpy(jpeg_data->app_data[i].data() + 17, icc.data() + icc_pos, len);
+      icc_pos += len;
+    }
   }
   if (icc_pos != icc.size() && icc_pos != 0) {
     return JXL_FAILURE("ICC length is more than APP markers");
