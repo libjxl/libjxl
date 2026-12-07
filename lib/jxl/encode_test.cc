@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <ostream>
 #include <set>
@@ -2527,4 +2528,204 @@ TEST(EncodeTest, StripAlphaSetting) {
     EXPECT_EQ(0u, encode_float(1.0f, 2));
     EXPECT_EQ(1u, encode_float(0.999995f, 2));
   }
+}
+
+TEST(EncodeTest, RejectInvalidColorEncodingTest) {
+  auto make_encoder = [](uint32_t num_color_channels) {
+    JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+    JxlBasicInfo basic_info;
+    JxlEncoderInitBasicInfo(&basic_info);
+    basic_info.xsize = 4;
+    basic_info.ysize = 4;
+    basic_info.num_color_channels = num_color_channels;
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetBasicInfo(enc.get(), &basic_info));
+    return enc;
+  };
+
+  JxlColorEncoding srgb;
+  JxlColorEncodingSetToSRGB(&srgb, /*is_gray=*/JXL_FALSE);
+
+  // Null pointer.
+  {
+    JxlEncoderPtr enc = make_encoder(3);
+    EXPECT_EQ(JXL_ENC_ERROR, JxlEncoderSetColorEncoding(enc.get(), nullptr));
+    EXPECT_EQ(JXL_ENC_ERR_API_USAGE, JxlEncoderGetError(enc.get()));
+    // Subsequent valid call must still succeed.
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetColorEncoding(enc.get(), &srgb));
+  }
+
+  // JXL_COLOR_SPACE_UNKNOWN without an ICC profile cannot be serialized.
+  {
+    JxlEncoderPtr enc = make_encoder(3);
+    JxlColorEncoding ce = srgb;
+    ce.color_space = JXL_COLOR_SPACE_UNKNOWN;
+    EXPECT_EQ(JXL_ENC_ERROR, JxlEncoderSetColorEncoding(enc.get(), &ce));
+    EXPECT_EQ(JXL_ENC_ERR_API_USAGE, JxlEncoderGetError(enc.get()));
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetColorEncoding(enc.get(), &srgb));
+  }
+
+  // JXL_TRANSFER_FUNCTION_UNKNOWN without an ICC profile cannot be serialized.
+  {
+    JxlEncoderPtr enc = make_encoder(3);
+    JxlColorEncoding ce = srgb;
+    ce.transfer_function = JXL_TRANSFER_FUNCTION_UNKNOWN;
+    EXPECT_EQ(JXL_ENC_ERROR, JxlEncoderSetColorEncoding(enc.get(), &ce));
+    EXPECT_EQ(JXL_ENC_ERR_API_USAGE, JxlEncoderGetError(enc.get()));
+  }
+
+  // NaN gamma.
+  {
+    JxlEncoderPtr enc = make_encoder(3);
+    JxlColorEncoding ce = srgb;
+    ce.transfer_function = JXL_TRANSFER_FUNCTION_GAMMA;
+    ce.gamma = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(JXL_ENC_ERROR, JxlEncoderSetColorEncoding(enc.get(), &ce));
+  }
+
+  // XYB only supports perceptual rendering intent.
+  for (JxlRenderingIntent intent :
+       {JXL_RENDERING_INTENT_RELATIVE, JXL_RENDERING_INTENT_SATURATION,
+        JXL_RENDERING_INTENT_ABSOLUTE}) {
+    JxlEncoderPtr enc = make_encoder(3);
+    JxlColorEncoding ce = srgb;
+    ce.color_space = JXL_COLOR_SPACE_XYB;
+    ce.rendering_intent = intent;
+    EXPECT_EQ(JXL_ENC_ERROR, JxlEncoderSetColorEncoding(enc.get(), &ce));
+    EXPECT_EQ(JXL_ENC_ERR_API_USAGE, JxlEncoderGetError(enc.get()));
+  }
+
+  // XYB with perceptual intent must succeed (even when producing output).
+  {
+    JxlEncoderPtr enc = make_encoder(3);
+    JxlColorEncoding ce = srgb;
+    ce.color_space = JXL_COLOR_SPACE_XYB;
+    ce.rendering_intent = JXL_RENDERING_INTENT_PERCEPTUAL;
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetColorEncoding(enc.get(), &ce));
+    JxlEncoderFrameSettings* fs =
+        JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+    JxlPixelFormat fmt = {3, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
+    std::vector<uint8_t> pixels(4 * 4 * 3, 128);
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderAddImageFrame(fs, &fmt, pixels.data(), pixels.size()));
+    JxlEncoderCloseInput(enc.get());
+    std::vector<uint8_t> out(64);
+    uint8_t* next_out = out.data();
+    size_t avail_out = out.size();
+    ProcessEncoder(enc.get(), out, next_out, avail_out);
+  }
+
+  // Degenerate custom primaries (zero determinant -> cannot create ICC).
+  {
+    JxlEncoderPtr enc = make_encoder(3);
+    JxlColorEncoding ce = srgb;
+    ce.primaries = JXL_PRIMARIES_CUSTOM;
+    ce.primaries_red_xy[0] = 0.5;
+    ce.primaries_red_xy[1] = 0.5;
+    ce.primaries_green_xy[0] = 0.5;
+    ce.primaries_green_xy[1] = 0.5;
+    ce.primaries_blue_xy[0] = 0.5;
+    ce.primaries_blue_xy[1] = 0.5;
+    EXPECT_EQ(JXL_ENC_ERROR, JxlEncoderSetColorEncoding(enc.get(), &ce));
+  }
+}
+
+TEST(EncodeTest, LossyVarDCTExtremeFloat32Test) {
+  constexpr size_t kSize = 32;
+  const float kMax = std::numeric_limits<float>::max();
+  const float kInf = std::numeric_limits<float>::infinity();
+  const float kNan = std::numeric_limits<float>::quiet_NaN();
+  const float kDenorm = std::numeric_limits<float>::denorm_min();
+
+  auto try_encode = [&](JxlColorSpace cs, JxlTransferFunction tf,
+                        const std::vector<float>& pixels, bool lossless,
+                        int patches, int effort) -> JxlEncoderStatus {
+    JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+    JxlBasicInfo info;
+    JxlEncoderInitBasicInfo(&info);
+    info.xsize = kSize;
+    info.ysize = kSize;
+    info.bits_per_sample = 32;
+    info.exponent_bits_per_sample = 8;
+    info.num_color_channels = (cs == JXL_COLOR_SPACE_GRAY) ? 1 : 3;
+    info.uses_original_profile = TO_JXL_BOOL(lossless);
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetBasicInfo(enc.get(), &info));
+
+    JxlColorEncoding ce = {};
+    ce.color_space = cs;
+    ce.white_point = JXL_WHITE_POINT_D65;
+    ce.primaries = JXL_PRIMARIES_SRGB;
+    ce.transfer_function = tf;
+    ce.gamma = 0.45;
+    ce.rendering_intent = JXL_RENDERING_INTENT_PERCEPTUAL;
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetColorEncoding(enc.get(), &ce));
+
+    JxlEncoderFrameSettings* fs =
+        JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderSetFrameLossless(fs, TO_JXL_BOOL(lossless)));
+    if (!lossless) {
+      EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetFrameDistance(fs, 1.0f));
+    }
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderFrameSettingsSetOption(
+                                   fs, JXL_ENC_FRAME_SETTING_EFFORT, effort));
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderFrameSettingsSetOption(
+                                   fs, JXL_ENC_FRAME_SETTING_PATCHES, patches));
+    JxlPixelFormat fmt = {info.num_color_channels, JXL_TYPE_FLOAT,
+                          JXL_NATIVE_ENDIAN, 0};
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderAddImageFrame(fs, &fmt, pixels.data(),
+                                      pixels.size() * sizeof(float)));
+    JxlEncoderCloseInput(enc.get());
+    std::vector<uint8_t> out(4096);
+    for (;;) {
+      uint8_t* next_out = out.data();
+      size_t avail_out = out.size();
+      JxlEncoderStatus st =
+          JxlEncoderProcessOutput(enc.get(), &next_out, &avail_out);
+      if (st != JXL_ENC_NEED_MORE_OUTPUT) return st;
+    }
+  };
+
+  // Mixed extreme finite float32 patterns triggering nonlinear transfer
+  // function overflow to Inf/NaN in ToXYB() and RatioOfDerivatives overflow.
+  const float kPattern[] = {0.0f, -0.0f, kDenorm, -kDenorm, 0.5f, -0.5f,
+                            1.0f, -1.0f, 1e15f,   -1e15f,   kMax, -kMax};
+  constexpr size_t kPatternLen = sizeof(kPattern) / sizeof(kPattern[0]);
+  std::vector<float> extreme_rgb(kSize * kSize * 3);
+  for (size_t i = 0; i < extreme_rgb.size(); ++i) {
+    extreme_rgb[i] = kPattern[i % kPatternLen];
+  }
+  for (JxlTransferFunction tf :
+       {JXL_TRANSFER_FUNCTION_LINEAR, JXL_TRANSFER_FUNCTION_SRGB,
+        JXL_TRANSFER_FUNCTION_709, JXL_TRANSFER_FUNCTION_PQ,
+        JXL_TRANSFER_FUNCTION_HLG, JXL_TRANSFER_FUNCTION_DCI,
+        JXL_TRANSFER_FUNCTION_GAMMA}) {
+    EXPECT_EQ(JXL_ENC_ERROR,
+              try_encode(JXL_COLOR_SPACE_RGB, tf, extreme_rgb,
+                         /*lossless=*/false, /*patches=*/1, /*effort=*/7));
+  }
+
+  // Non-finite linear inputs (NaN / +/-Inf) fail cleanly in lossy VarDCT
+  // across buffering/effort levels without UBSan crashes or debug aborts.
+  std::vector<float> nonfinite_rgb(kSize * kSize * 3, 0.5f);
+  nonfinite_rgb[0] = kNan;
+  nonfinite_rgb[3] = kInf;
+  nonfinite_rgb[6] = -kInf;
+  for (int effort : {1, 3, 7}) {
+    EXPECT_EQ(
+        JXL_ENC_ERROR,
+        try_encode(JXL_COLOR_SPACE_RGB, JXL_TRANSFER_FUNCTION_LINEAR,
+                   nonfinite_rgb, /*lossless=*/false, /*patches=*/1, effort));
+  }
+
+  // Lossless modular must still accept positive extreme/non-finite float32
+  // samples with patches enabled (exercises PatchColorspaceInfo::Quantize).
+  std::vector<float> lossless_pos(kSize * kSize * 3, 0.5f);
+  lossless_pos[0] = kNan;
+  lossless_pos[3] = kInf;
+  lossless_pos[6] = kMax;
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            try_encode(JXL_COLOR_SPACE_RGB, JXL_TRANSFER_FUNCTION_LINEAR,
+                       lossless_pos, /*lossless=*/true, /*patches=*/1,
+                       /*effort=*/7));
 }

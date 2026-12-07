@@ -55,7 +55,8 @@ struct FuzzSpec {
   uint32_t ysize;
   bool grayscale;
   bool alpha;
-  uint8_t bit_depth;  // 1 - 16
+  bool is_float32;
+  uint8_t bit_depth;  // 1 - 16 for uint, 32 for float32
 
   struct IntOptionSpec {
     JxlEncoderFrameSettingId flag;
@@ -134,7 +135,8 @@ struct FuzzSpec {
     spec.ysize = uint32_t{u16()} + 1;
     spec.grayscale = b1();
     spec.alpha = b1();
-    spec.bit_depth = u8() % 16 + 1;
+    spec.is_float32 = b1();
+    spec.bit_depth = spec.is_float32 ? 32 : (u8() % 16 + 1);
     // constants chosen so to cover the entire 0.01 - 25 range.
     bool lossless = ((u8() % 2) == 1);
     spec.distance = lossless ? 0.0 : 0.01 + 0.00038132 * u16();
@@ -165,6 +167,7 @@ struct FuzzSpec {
     Check(spec.float_options[3].flag == JXL_ENC_FRAME_SETTING_PHOTON_NOISE);
     bool use_photon_noise = (spec.float_options[3].value != -1);
     uint64_t max_size = kBaseMaxSize;
+    if (spec.is_float32) max_size /= 2;
     if (modular && slow_predictor) max_size /= 2;
     if (use_noise || use_photon_noise) max_size /= 1.75;
     if (sizeof(size_t) == 4) max_size /= 1.5;
@@ -237,12 +240,14 @@ bool Encode(const FuzzSpec& spec, TrackingMemoryManager& memory_manager,
   basic_info.xsize = spec.xsize;
   basic_info.ysize = spec.ysize;
   basic_info.bits_per_sample = spec.bit_depth;
+  basic_info.exponent_bits_per_sample = spec.is_float32 ? 8 : 0;
   bool lossless = (spec.distance == 0.0f);
   basic_info.uses_original_profile = TO_JXL_BOOL(lossless);
   uint32_t nchan = basic_info.num_color_channels;
   if (spec.alpha) {
     nchan += 1;
     basic_info.alpha_bits = spec.bit_depth;
+    basic_info.alpha_exponent_bits = spec.is_float32 ? 8 : 0;
     basic_info.num_extra_channels = 1;
   }
   Check(JxlEncoderSetBasicInfo(enc, &basic_info) == JXL_ENC_SUCCESS);
@@ -251,6 +256,7 @@ bool Encode(const FuzzSpec& spec, TrackingMemoryManager& memory_manager,
     memset(&info, 0, sizeof(info));
     info.type = JxlExtraChannelType::JXL_CHANNEL_ALPHA;
     info.bits_per_sample = spec.bit_depth;
+    info.exponent_bits_per_sample = spec.is_float32 ? 8 : 0;
     JxlEncoderSetExtraChannelInfo(enc, 0, &info);
   }
   JxlColorEncoding color_encoding;
@@ -271,21 +277,44 @@ bool Encode(const FuzzSpec& spec, TrackingMemoryManager& memory_manager,
   // TODO(szabadka) Add more frame header options.
   Check(JxlEncoderSetFrameHeader(frame_settings, &frame_header) ==
         JXL_ENC_SUCCESS);
-  JxlPixelFormat pixelformat = {nchan, JXL_TYPE_UINT16, JXL_LITTLE_ENDIAN, 0};
-  std::vector<uint16_t> pixels(spec.xsize * static_cast<uint64_t>(spec.ysize) *
-                               nchan);
-  for (size_t y = 0; y < spec.ysize; y++) {
-    for (size_t x = 0; x < spec.xsize; x++) {
-      for (size_t c = 0; c < nchan; c++) {
-        // TODO(eustas): make it less regular for tiles except (0, 0)
-        pixels[(y * spec.xsize + x) * nchan + c] =
-            spec.pixel_data[c][y % 64][x % 64];
+  JxlEncoderStatus status = JXL_ENC_ERROR;
+  if (spec.is_float32) {
+    JxlPixelFormat pixelformat = {nchan, JXL_TYPE_FLOAT, JXL_NATIVE_ENDIAN, 0};
+    std::vector<float> pixels(spec.xsize * static_cast<uint64_t>(spec.ysize) *
+                              nchan);
+    for (size_t y = 0; y < spec.ysize; y++) {
+      for (size_t x = 0; x < spec.xsize; x++) {
+        for (size_t c = 0; c < nchan; c++) {
+          uint16_t raw = spec.pixel_data[c][y % 64][x % 64];
+          // Map uint16 to signed floats so neighboring samples can flip signs
+          // (including -0.0f when raw == 0x8000).
+          float val = (raw == 0x8000u)
+                          ? -0.0f
+                          : (static_cast<int32_t>(raw) - 32768) / 1024.0f;
+          pixels[(y * spec.xsize + x) * nchan + c] = val;
+        }
       }
     }
+    status =
+        JxlEncoderAddImageFrame(frame_settings, &pixelformat, pixels.data(),
+                                pixels.size() * sizeof(float));
+  } else {
+    JxlPixelFormat pixelformat = {nchan, JXL_TYPE_UINT16, JXL_LITTLE_ENDIAN, 0};
+    std::vector<uint16_t> pixels(spec.xsize *
+                                 static_cast<uint64_t>(spec.ysize) * nchan);
+    for (size_t y = 0; y < spec.ysize; y++) {
+      for (size_t x = 0; x < spec.xsize; x++) {
+        for (size_t c = 0; c < nchan; c++) {
+          // TODO(eustas): make it less regular for tiles except (0, 0)
+          pixels[(y * spec.xsize + x) * nchan + c] =
+              spec.pixel_data[c][y % 64][x % 64];
+        }
+      }
+    }
+    status =
+        JxlEncoderAddImageFrame(frame_settings, &pixelformat, pixels.data(),
+                                pixels.size() * sizeof(uint16_t));
   }
-  JxlEncoderStatus status =
-      JxlEncoderAddImageFrame(frame_settings, &pixelformat, pixels.data(),
-                              pixels.size() * sizeof(uint16_t));
   // TODO(eustas): update when API will provide OOM status.
   if (memory_manager.seen_oom) {
     // Actually, that is fine.
@@ -398,6 +427,28 @@ void Run(const FuzzSpec& spec) {
   std::array<float, 10> kThreshold = {0.00f,   0.05f,   0.05f,   0.05f, 0.05f,
                                       0.0625f, 0.0625f, 0.0625f, 0.10f, 0.10f};
   float threshold = kThreshold[effort];
+
+  Check(spec.int_options[2].flag == JXL_ENC_FRAME_SETTING_NOISE);
+  Check(spec.int_options[3].flag == JXL_ENC_FRAME_SETTING_DOTS);
+  Check(spec.int_options[4].flag == JXL_ENC_FRAME_SETTING_PATCHES);
+  Check(spec.int_options[7].flag == JXL_ENC_FRAME_SETTING_MODULAR);
+  Check(spec.int_options[8].flag == JXL_ENC_FRAME_SETTING_KEEP_INVISIBLE);
+  Check(spec.int_options[14].flag == JXL_ENC_FRAME_SETTING_LOSSY_PALETTE);
+  Check(spec.int_options[15].flag == JXL_ENC_FRAME_SETTING_COLOR_TRANSFORM);
+  Check(spec.float_options[3].flag == JXL_ENC_FRAME_SETTING_PHOTON_NOISE);
+  const bool lossless_modular_none =
+      spec.distance == 0.0f && spec.int_options[7].value == 1 &&
+      spec.int_options[15].value == 1 && spec.int_options[14].value != 1 &&
+      spec.int_options[2].value != 1 && spec.int_options[3].value != 1 &&
+      spec.int_options[4].value != 1 &&
+      (!spec.alpha || spec.int_options[8].value != 0) &&
+      spec.float_options[3].value == -1;
+  if (spec.is_float32 && lossless_modular_none) {
+    // Compare raw float bits so out-of-[0, 1] and signed-zero mismatches are
+    // not masked by the Clamp1(..., 0.0f, 1.0f) below.
+    Check(memcmp(dec_default.data(), dec_streaming.data(),
+                 dec_default.size() * sizeof(float)) == 0);
+  }
 
   int outlier_count = 0;
   for (size_t i = 0; i < dec_default.size(); ++i) {

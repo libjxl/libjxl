@@ -534,7 +534,7 @@ cmd_coverage_report() {
   LLVM_COV=$("${CC:-clang}" -print-prog-name=llvm-cov)
   local real_build_dir=$(realpath "${BUILD_DIR}")
   local gcovr_args=(
-    -r "${real_build_dir}"
+    -r "${MYDIR}"
     --gcov-executable "${LLVM_COV} gcov"
     --gcov-ignore-parse-errors suspicious_hits.warn_once_per_file
     # Only print coverage information for the libjxl directories. The rest
@@ -551,10 +551,11 @@ cmd_coverage_report() {
   (
    cd "${real_build_dir}"
     gcovr "${gcovr_args[@]}" --html --html-details \
-      --output="${real_build_dir}/coverage.html"
-    gcovr "${gcovr_args[@]}" --print-summary |
+      --output="${real_build_dir}/coverage.html" -- "${real_build_dir}"
+    gcovr "${gcovr_args[@]}" --print-summary -- "${real_build_dir}" |
       tee "${real_build_dir}/coverage.txt"
-    gcovr "${gcovr_args[@]}" --xml --output="${real_build_dir}/coverage.xml"
+    gcovr "${gcovr_args[@]}" --xml --output="${real_build_dir}/coverage.xml" \
+      -- "${real_build_dir}"
   )
 }
 
