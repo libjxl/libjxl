@@ -130,6 +130,10 @@ struct PassesDecoderState {
   // Keep track of the transform types used.
   std::atomic<uint32_t> used_acs{0};
 
+  // True when decoding into a synthetic JPEGData (no `jbrd` box), which
+  // enforces strict DCT-lossless JPEG invariants across all sections.
+  bool is_synthetic_jpeg = false;
+
   // Storage for coefficients if in "accumulate" mode.
   std::unique_ptr<ACImage> coefficients = make_unique<ACImageT<int32_t>>();
 
@@ -170,6 +174,7 @@ struct PassesDecoderState {
     undo_orientation = Orientation::kIdentity;
 
     used_acs = 0;
+    is_synthetic_jpeg = false;
 
     upsampler8x = GetUpsamplingStage(memory_manager,
                                      shared->metadata->transform_data, 0, 3);

@@ -139,7 +139,8 @@ void UpdateBitDepth(JxlBitDepth bit_depth, JxlDataType data_type, T* info) {
 bool DecodeImageJXL(const uint8_t* bytes, size_t bytes_size,
                     const JXLDecompressParams& dparams, size_t* decoded_bytes,
                     PackedPixelFile* ppf, std::vector<uint8_t>* jpeg_bytes,
-                    const SizeConstraints* constraints) {
+                    const SizeConstraints* constraints,
+                    bool* jpeg_reconstruction_is_exact) {
   JxlSignature sig = JxlSignatureCheck(bytes, bytes_size);
   // silently return false if this is not a JXL file
   if (sig == JXL_SIG_INVALID) return false;
@@ -173,6 +174,7 @@ bool DecodeImageJXL(const uint8_t* bytes, size_t bytes_size,
   }
 
   bool can_reconstruct_jpeg = false;
+  bool is_exact_jpeg = false;
   std::vector<uint8_t> jpeg_data_chunk;
   if (jpeg_bytes != nullptr) {
     // This bound is very likely to be enough to hold the entire
@@ -195,6 +197,9 @@ bool DecodeImageJXL(const uint8_t* bytes, size_t bytes_size,
   }
   if (jpeg_bytes != nullptr) {
     events |= JXL_DEC_JPEG_RECONSTRUCTION;
+    if (dparams.allow_jpeg_dct_reconstruction) {
+      events |= JXL_DEC_JPEG_DCT_RECONSTRUCTION;
+    }
   } else {
     events |= (JXL_DEC_COLOR_ENCODING | JXL_DEC_FRAME | JXL_DEC_PREVIEW_IMAGE |
                JXL_DEC_BOX);
@@ -250,6 +255,12 @@ bool DecodeImageJXL(const uint8_t* bytes, size_t bytes_size,
   for (;;) {
     JxlDecoderStatus status = JxlDecoderProcessInput(dec);
     if (status == JXL_DEC_ERROR) {
+      if (jpeg_bytes != nullptr && can_reconstruct_jpeg && !is_exact_jpeg) {
+        // Synthesizing a JPEG failed because a later section of the codestream
+        // is incompatible with lossless DCT-domain JPEG extraction. Return
+        // false quietly so callers can fall back to decoding pixels.
+        return false;
+      }
       fprintf(stderr, "Failed to decode image\n");
       return false;
     } else if (status == JXL_DEC_NEED_MORE_INPUT) {
@@ -300,8 +311,10 @@ bool DecodeImageJXL(const uint8_t* bytes, size_t bytes_size,
       if (!boxes.AddMoreOutput()) {
         return false;
       }
-    } else if (status == JXL_DEC_JPEG_RECONSTRUCTION) {
+    } else if (status == JXL_DEC_JPEG_RECONSTRUCTION ||
+               status == JXL_DEC_JPEG_DCT_RECONSTRUCTION) {
       can_reconstruct_jpeg = true;
+      is_exact_jpeg = (status == JXL_DEC_JPEG_RECONSTRUCTION);
       // Decoding to JPEG.
       if (JXL_DEC_SUCCESS != JxlDecoderSetJPEGBuffer(dec,
                                                      jpeg_data_chunk.data(),
@@ -669,6 +682,9 @@ bool DecodeImageJXL(const uint8_t* bytes, size_t bytes_size,
   }
   if (jpeg_bytes != nullptr) {
     if (!can_reconstruct_jpeg) return false;
+    if (jpeg_reconstruction_is_exact != nullptr) {
+      *jpeg_reconstruction_is_exact = is_exact_jpeg;
+    }
     size_t used_jpeg_output =
         jpeg_data_chunk.size() - JxlDecoderReleaseJPEGBuffer(dec);
     jpeg_bytes->insert(jpeg_bytes->end(), jpeg_data_chunk.data(),

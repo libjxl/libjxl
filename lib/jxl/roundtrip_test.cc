@@ -21,7 +21,12 @@
 #include <utility>
 #include <vector>
 
+#include "lib/extras/dec/color_hints.h"
+#include "lib/extras/dec/jpg.h"
+#include "lib/extras/dec/jxl.h"
+#include "lib/extras/packed_image.h"
 #include "lib/jxl/base/common.h"
+#include "lib/jxl/base/exif.h"
 #include "lib/jxl/base/span.h"
 #include "lib/jxl/butteraugli/butteraugli.h"
 #include "lib/jxl/cms/color_encoding_cms.h"
@@ -32,6 +37,10 @@
 #include "lib/jxl/image.h"
 #include "lib/jxl/image_ops.h"
 #include "lib/jxl/image_test_utils.h"
+#include "lib/jxl/jpeg/dec_jpeg_data_writer.h"
+#include "lib/jxl/jpeg/enc_jpeg_data.h"
+#include "lib/jxl/jpeg/enc_jpeg_data_reader.h"
+#include "lib/jxl/jpeg/jpeg_data.h"
 #include "lib/jxl/test_memory_manager.h"
 #include "lib/jxl/test_utils.h"
 #include "lib/jxl/testing.h"
@@ -1169,4 +1178,423 @@ JXL_TRANSCODE_JPEG_TEST(RoundtripTest,
   used = reconstructed_buffer.size() - JxlDecoderReleaseJPEGBuffer(dec.get());
   ASSERT_EQ(used, kJPEGSize);
   EXPECT_EQ(0, memcmp(reconstructed_buffer.data(), kJPEGBytes, used));
+}
+
+namespace {
+
+std::vector<uint8_t> EncodeJPEGWithoutReconstructionMetadata(
+    const std::vector<uint8_t>& orig_jpeg, bool keep_exif = true,
+    bool keep_xmp = true) {
+  JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+  JxlEncoderFrameSettings* frame_settings =
+      JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+  EXPECT_NE(nullptr, frame_settings);
+  EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderStoreJPEGMetadata(enc.get(), JXL_FALSE));
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderFrameSettingsSetOption(
+                frame_settings, JXL_ENC_FRAME_SETTING_JPEG_KEEP_EXIF,
+                keep_exif ? 1 : 0));
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderFrameSettingsSetOption(
+                frame_settings, JXL_ENC_FRAME_SETTING_JPEG_KEEP_XMP,
+                keep_xmp ? 1 : 0));
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderAddJPEGFrame(frame_settings, orig_jpeg.data(),
+                                   orig_jpeg.size()));
+  JxlEncoderCloseInput(enc.get());
+  std::vector<uint8_t> compressed;
+  EncodeWithEncoder(enc.get(), &compressed);
+  return compressed;
+}
+
+std::vector<uint8_t> DecodeJPEGDCTReconstruction(
+    const std::vector<uint8_t>& compressed, size_t initial_buf_size = 128) {
+  JxlDecoderPtr dec = JxlDecoderMake(nullptr);
+  EXPECT_EQ(
+      JXL_DEC_SUCCESS,
+      JxlDecoderSubscribeEvents(dec.get(), JXL_DEC_JPEG_RECONSTRUCTION |
+                                               JXL_DEC_JPEG_DCT_RECONSTRUCTION |
+                                               JXL_DEC_FULL_IMAGE));
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetInput(dec.get(), compressed.data(),
+                                                compressed.size()));
+  JxlDecoderCloseInput(dec.get());
+  EXPECT_EQ(JXL_DEC_JPEG_DCT_RECONSTRUCTION, JxlDecoderProcessInput(dec.get()));
+  std::vector<uint8_t> buf(initial_buf_size);
+  EXPECT_EQ(JXL_DEC_SUCCESS,
+            JxlDecoderSetJPEGBuffer(dec.get(), buf.data(), buf.size()));
+  JxlDecoderStatus status = JxlDecoderProcessInput(dec.get());
+  while (status == JXL_DEC_JPEG_NEED_MORE_OUTPUT) {
+    size_t used = buf.size() - JxlDecoderReleaseJPEGBuffer(dec.get());
+    buf.resize(buf.size() * 2);
+    EXPECT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSetJPEGBuffer(dec.get(), buf.data() + used,
+                                      buf.size() - used));
+    status = JxlDecoderProcessInput(dec.get());
+  }
+  EXPECT_EQ(JXL_DEC_FULL_IMAGE, status);
+  size_t used = buf.size() - JxlDecoderReleaseJPEGBuffer(dec.get());
+  buf.resize(used);
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderProcessInput(dec.get()));
+  return buf;
+}
+
+void VerifyExactDCTMatch(const std::vector<uint8_t>& orig_jpeg,
+                         const std::vector<uint8_t>& recon_jpeg,
+                         bool check_libjpeg = true) {
+  jxl::jpeg::JPEGData orig;
+  ASSERT_TRUE(jxl::jpeg::ReadJpeg(orig_jpeg.data(), orig_jpeg.size(),
+                                  jxl::jpeg::JpegReadMode::kReadAll, &orig));
+  jxl::jpeg::JPEGData recon;
+  ASSERT_TRUE(jxl::jpeg::ReadJpeg(recon_jpeg.data(), recon_jpeg.size(),
+                                  jxl::jpeg::JpegReadMode::kReadAll, &recon));
+
+  ASSERT_EQ(orig.width, recon.width);
+  ASSERT_EQ(orig.height, recon.height);
+  ASSERT_EQ(orig.components.size(), recon.components.size());
+
+  jxl::ColorTransform orig_ct;
+  jxl::ColorTransform recon_ct;
+  ASSERT_TRUE(jxl::jpeg::SetColorTransformFromJpegData(orig, &orig_ct));
+  ASSERT_TRUE(jxl::jpeg::SetColorTransformFromJpegData(recon, &recon_ct));
+  EXPECT_EQ(orig_ct, recon_ct);
+
+  int orig_max_h = 1, orig_max_v = 1;
+  int recon_max_h = 1, recon_max_v = 1;
+  for (const auto& c : orig.components) {
+    orig_max_h = std::max(orig_max_h, c.h_samp_factor);
+    orig_max_v = std::max(orig_max_v, c.v_samp_factor);
+  }
+  for (const auto& c : recon.components) {
+    recon_max_h = std::max(recon_max_h, c.h_samp_factor);
+    recon_max_v = std::max(recon_max_v, c.v_samp_factor);
+  }
+
+  for (size_t c = 0; c < orig.components.size(); ++c) {
+    const auto& oc = orig.components[c];
+    const auto& rc = recon.components[c];
+    EXPECT_EQ(orig.quant[oc.quant_idx].values,
+              recon.quant[rc.quant_idx].values);
+    EXPECT_EQ(oc.h_samp_factor * recon_max_h, rc.h_samp_factor * orig_max_h);
+    EXPECT_EQ(oc.v_samp_factor * recon_max_v, rc.v_samp_factor * orig_max_v);
+
+    const size_t visible_blocks_x =
+        jxl::DivCeil(orig.width * oc.h_samp_factor, 8 * orig_max_h);
+    const size_t visible_blocks_y =
+        jxl::DivCeil(orig.height * oc.v_samp_factor, 8 * orig_max_v);
+    ASSERT_GE(oc.width_in_blocks, visible_blocks_x);
+    ASSERT_GE(rc.width_in_blocks, visible_blocks_x);
+    ASSERT_GE(oc.height_in_blocks, visible_blocks_y);
+    ASSERT_GE(rc.height_in_blocks, visible_blocks_y);
+    for (size_t by = 0; by < visible_blocks_y; ++by) {
+      for (size_t bx = 0; bx < visible_blocks_x; ++bx) {
+        const jxl::jpeg::coeff_t* o_blk =
+            &oc.coeffs[(by * oc.width_in_blocks + bx) * 64];
+        const jxl::jpeg::coeff_t* r_blk =
+            &rc.coeffs[(by * rc.width_in_blocks + bx) * 64];
+        ASSERT_EQ(0, memcmp(o_blk, r_blk, 64 * sizeof(jxl::jpeg::coeff_t)))
+            << "Mismatch in component " << c << " block (" << bx << ", " << by
+            << ")";
+      }
+    }
+  }
+
+  if (check_libjpeg && jxl::extras::CanDecodeJPG()) {
+    jxl::extras::PackedPixelFile ppf;
+    jxl::extras::ColorHints color_hints;
+    EXPECT_TRUE(
+        jxl::extras::DecodeImageJPG(jxl::Bytes(recon_jpeg), color_hints, &ppf));
+    EXPECT_EQ(static_cast<uint32_t>(orig.width), ppf.info.xsize);
+    EXPECT_EQ(static_cast<uint32_t>(orig.height), ppf.info.ysize);
+  }
+}
+
+}  // namespace
+
+JXL_TRANSCODE_JPEG_TEST(RoundtripTest, TestJPEGDCTReconstructionAllVariants) {
+  const char* kTestJPEGs[] = {
+      "jxl/flower/flower.png.im_q85_420.jpg",
+      "jxl/flower/flower.png.im_q85_420_progr.jpg",
+      "jxl/flower/flower.png.im_q85_422.jpg",
+      "jxl/flower/flower.png.im_q85_440.jpg",
+      "jxl/flower/flower.png.im_q85_444.jpg",
+      "jxl/flower/flower.png.im_q85_444_1x2.jpg",
+      "jxl/flower/flower.png.im_q85_asymmetric.jpg",
+      "jxl/flower/flower.png.im_q85_gray.jpg",
+      "jxl/flower/flower.png.im_q85_luma_subsample.jpg",
+      "jxl/flower/flower.png.im_q85_rgb.jpg",
+      "jxl/flower/flower_cropped.jpg",
+      "jxl/flower/flower_small.q85_420_non_interleaved.jpg",
+      "jxl/flower/flower_small.q85_420_partially_interleaved.jpg",
+      "jxl/flower/flower_small.q85_444_non_interleaved.jpg",
+      "jxl/flower/flower_small.q85_444_partially_interleaved.jpg",
+      "jxl/jpeg_reconstruction/1x1_exif_xmp.jpg",
+      "jxl/jpeg_reconstruction/bicycles_restarts.jpg",
+      "jxl/jpeg_reconstruction/sideways_bench.jpg",
+  };
+  for (const char* path : kTestJPEGs) {
+    SCOPED_TRACE(path);
+    const std::vector<uint8_t> orig = jxl::test::ReadTestData(path);
+    const std::vector<uint8_t> compressed =
+        EncodeJPEGWithoutReconstructionMetadata(orig);
+    const std::vector<uint8_t> recon = DecodeJPEGDCTReconstruction(compressed);
+    VerifyExactDCTMatch(orig, recon);
+  }
+}
+
+JXL_TRANSCODE_JPEG_TEST(RoundtripTest,
+                        TestJPEGDCTReconstructionMetadataAndOrientation) {
+  // 1. Exif + XMP preservation without jbrd.
+  {
+    const std::vector<uint8_t> orig =
+        jxl::test::ReadTestData("jxl/jpeg_reconstruction/1x1_exif_xmp.jpg");
+    const std::vector<uint8_t> compressed =
+        EncodeJPEGWithoutReconstructionMetadata(orig, /*keep_exif=*/true,
+                                                /*keep_xmp=*/true);
+    const std::vector<uint8_t> recon = DecodeJPEGDCTReconstruction(compressed);
+    VerifyExactDCTMatch(orig, recon);
+
+    jxl::jpeg::JPEGData orig_data, recon_data;
+    ASSERT_TRUE(jxl::jpeg::ReadJpeg(orig.data(), orig.size(),
+                                    jxl::jpeg::JpegReadMode::kReadAll,
+                                    &orig_data));
+    ASSERT_TRUE(jxl::jpeg::ReadJpeg(recon.data(), recon.size(),
+                                    jxl::jpeg::JpegReadMode::kReadAll,
+                                    &recon_data));
+    jxl::jpeg::Blobs orig_blobs, recon_blobs;
+    ASSERT_TRUE(jxl::jpeg::SetBlobsFromJpegData(orig_data, &orig_blobs));
+    ASSERT_TRUE(jxl::jpeg::SetBlobsFromJpegData(recon_data, &recon_blobs));
+    EXPECT_FALSE(orig_blobs.exif.empty());
+    EXPECT_FALSE(orig_blobs.xmp.empty());
+    EXPECT_EQ(orig_blobs.exif, recon_blobs.exif);
+    EXPECT_EQ(orig_blobs.xmp, recon_blobs.xmp);
+  }
+
+  // 2. Non-identity orientation: both with Exif preserved and with Exif
+  // stripped (synthesizing a minimal Exif Orientation segment).
+  {
+    const std::vector<uint8_t> orig =
+        jxl::test::ReadTestData("jxl/jpeg_reconstruction/sideways_bench.jpg");
+    jxl::jpeg::JPEGData orig_data;
+    ASSERT_TRUE(jxl::jpeg::ReadJpeg(orig.data(), orig.size(),
+                                    jxl::jpeg::JpegReadMode::kReadAll,
+                                    &orig_data));
+    jxl::jpeg::Blobs orig_blobs;
+    ASSERT_TRUE(jxl::jpeg::SetBlobsFromJpegData(orig_data, &orig_blobs));
+    JxlOrientation orig_orient = JXL_ORIENT_IDENTITY;
+    jxl::InterpretExif(orig_blobs.exif, &orig_orient);
+    ASSERT_NE(JXL_ORIENT_IDENTITY, orig_orient);
+
+    for (bool keep_exif : {true, false}) {
+      SCOPED_TRACE(keep_exif ? "keep_exif=true" : "keep_exif=false");
+      const std::vector<uint8_t> compressed =
+          EncodeJPEGWithoutReconstructionMetadata(orig, keep_exif,
+                                                  /*keep_xmp=*/false);
+      const std::vector<uint8_t> recon =
+          DecodeJPEGDCTReconstruction(compressed);
+      VerifyExactDCTMatch(orig, recon);
+
+      jxl::jpeg::JPEGData recon_data;
+      ASSERT_TRUE(jxl::jpeg::ReadJpeg(recon.data(), recon.size(),
+                                      jxl::jpeg::JpegReadMode::kReadAll,
+                                      &recon_data));
+      jxl::jpeg::Blobs recon_blobs;
+      ASSERT_TRUE(jxl::jpeg::SetBlobsFromJpegData(recon_data, &recon_blobs));
+      EXPECT_FALSE(recon_blobs.exif.empty());
+      JxlOrientation recon_orient = JXL_ORIENT_IDENTITY;
+      jxl::InterpretExif(recon_blobs.exif, &recon_orient);
+      EXPECT_EQ(orig_orient, recon_orient);
+    }
+  }
+
+  // 3. Embedded ICC profile preservation without jbrd.
+  {
+    const std::vector<uint8_t> base_jpeg =
+        jxl::test::ReadTestData("jxl/flower/flower_cropped.jpg");
+    jxl::jpeg::JPEGData jpg_with_icc;
+    ASSERT_TRUE(jxl::jpeg::ReadJpeg(base_jpeg.data(), base_jpeg.size(),
+                                    jxl::jpeg::JpegReadMode::kReadAll,
+                                    &jpg_with_icc));
+    const jxl::ColorEncoding p3 = jxl::ColorEncoding::LinearSRGB(false);
+    const jxl::IccBytes& icc = p3.ICC();
+    ASSERT_FALSE(icc.empty());
+    // Inject an APP2 ICC_PROFILE segment right after SOI.
+    std::vector<uint8_t> app2;
+    const size_t seg_len =
+        2 + sizeof(jxl::jpeg::kIccProfileTag) + 2 + icc.size();
+    app2.push_back(0xE2);
+    app2.push_back(static_cast<uint8_t>(seg_len >> 8));
+    app2.push_back(static_cast<uint8_t>(seg_len & 0xFF));
+    app2.insert(app2.end(), jxl::jpeg::kIccProfileTag,
+                jxl::jpeg::kIccProfileTag + sizeof(jxl::jpeg::kIccProfileTag));
+    app2.push_back(1);
+    app2.push_back(1);
+    app2.insert(app2.end(), icc.begin(), icc.end());
+    jpg_with_icc.app_data.insert(jpg_with_icc.app_data.begin(), app2);
+    jpg_with_icc.app_marker_type.insert(jpg_with_icc.app_marker_type.begin(),
+                                        jxl::jpeg::AppMarkerType::kICC);
+    jpg_with_icc.marker_order.insert(jpg_with_icc.marker_order.begin(), 0xE2);
+
+    std::vector<uint8_t> orig_with_icc;
+    ASSERT_TRUE(jxl::jpeg::WriteJpeg(
+        jpg_with_icc, [&orig_with_icc](const uint8_t* buf, size_t len) {
+          orig_with_icc.insert(orig_with_icc.end(), buf, buf + len);
+          return len;
+        }));
+
+    const std::vector<uint8_t> compressed =
+        EncodeJPEGWithoutReconstructionMetadata(orig_with_icc);
+    const std::vector<uint8_t> recon = DecodeJPEGDCTReconstruction(compressed);
+    VerifyExactDCTMatch(orig_with_icc, recon);
+
+    jxl::jpeg::JPEGData recon_data;
+    ASSERT_TRUE(jxl::jpeg::ReadJpeg(recon.data(), recon.size(),
+                                    jxl::jpeg::JpegReadMode::kReadAll,
+                                    &recon_data));
+    jxl::ColorEncoding recon_ce;
+    ASSERT_TRUE(jxl::jpeg::SetColorEncodingFromJpegData(recon_data, &recon_ce));
+    EXPECT_TRUE(recon_ce.WantICC());
+    EXPECT_EQ(icc, recon_ce.ICC());
+  }
+}
+
+JXL_TRANSCODE_JPEG_TEST(RoundtripTest,
+                        TestJPEGDCTReconstruction16BitQuantAndExtremeCoeffs) {
+  auto write_jpeg_bytes = [](const jxl::jpeg::JPEGData& jpg) {
+    std::vector<uint8_t> out;
+    EXPECT_TRUE(
+        jxl::jpeg::WriteJpeg(jpg, [&out](const uint8_t* buf, size_t len) {
+          out.insert(out.end(), buf, buf + len);
+          return len;
+        }));
+    return out;
+  };
+
+  // Start from a valid grayscale JPEG template and build edge-case JPEGs.
+  const std::vector<uint8_t> gray_src =
+      jxl::test::ReadTestData("jxl/flower/flower.png.im_q85_gray.jpg");
+
+  // 1. 16-bit quantization table (entries > 255 -> SOF1).
+  {
+    jxl::jpeg::JPEGData jpg;
+    ASSERT_TRUE(jxl::jpeg::ReadJpeg(gray_src.data(), gray_src.size(),
+                                    jxl::jpeg::JpegReadMode::kReadAll, &jpg));
+    jpg.width = 16;
+    jpg.height = 16;
+    jpg.components[0].width_in_blocks = 2;
+    jpg.components[0].height_in_blocks = 2;
+    jpg.components[0].coeffs.assign(4 * 64, 0);
+    jpg.components[0].coeffs[0] = 5;
+    jpg.components[0].coeffs[1] = -3;
+    jpg.components[0].coeffs[64] = -4;
+    jpg.components[0].coeffs[64 + 8] = 2;
+    jpg.quant[0].precision = 1;
+    jpg.quant[0].values[0] = 300;
+    jpg.quant[0].values[63] = 1000;
+    for (uint8_t& m : jpg.marker_order) {
+      if (m == 0xC0) m = 0xC1;
+    }
+    const std::vector<uint8_t> orig = write_jpeg_bytes(jpg);
+    const std::vector<uint8_t> compressed =
+        EncodeJPEGWithoutReconstructionMetadata(orig);
+    const std::vector<uint8_t> recon = DecodeJPEGDCTReconstruction(compressed);
+    VerifyExactDCTMatch(orig, recon);
+  }
+
+  // 2. Extreme DC diff (|dc_diff| = 3000 -> dc_nbits == 12) and extreme AC
+  // (|AC| = 1500 -> ac_nbits == 11), exercising the SOF2 progressive fallback.
+  {
+    jxl::jpeg::JPEGData jpg;
+    ASSERT_TRUE(jxl::jpeg::ReadJpeg(gray_src.data(), gray_src.size(),
+                                    jxl::jpeg::JpegReadMode::kReadAll, &jpg));
+    jpg.width = 16;
+    jpg.height = 8;
+    jpg.components[0].width_in_blocks = 2;
+    jpg.components[0].height_in_blocks = 1;
+    jpg.components[0].coeffs.assign(2 * 64, 0);
+    jpg.components[0].coeffs[0] = -1500;
+    jpg.components[0].coeffs[1] = 1500;
+    jpg.components[0].coeffs[2] = -1025;
+    jpg.components[0].coeffs[64 + 0] = 1500;
+    jpg.components[0].coeffs[64 + 8] = -1500;
+    jpg.quant[0].precision = 0;
+    jpg.quant[0].values.fill(1);
+    // Build complete valid DC (0..11) and AC (0..255) Huffman tables so
+    // WriteJpeg can serialize the extreme progressive test input.
+    jpg.huffman_code.clear();
+    {
+      jxl::jpeg::JPEGHuffmanCode dc;
+      dc.slot_id = 0x00;
+      dc.is_last = false;
+      // 12 real symbols + 1 sentinel = 13 leaves: 3 at length 3 (3/8),
+      // 10 at length 4 (10/16) -> 6/16 + 10/16 = 1!
+      dc.counts[3] = 3;
+      dc.counts[4] = 10;
+      for (uint32_t i = 0; i < 12; ++i) dc.values[i] = i;
+      dc.values[12] = jxl::jpeg::kJpegHuffmanAlphabetSize;
+      jpg.huffman_code.push_back(dc);
+
+      jxl::jpeg::JPEGHuffmanCode ac;
+      ac.slot_id = 0x10;
+      ac.is_last = true;
+      // 256 real symbols + 1 sentinel = 257 leaves: 1 at length 1 (1/2),
+      // 256 at length 9 (256/512 = 1/2) -> Kraft sum = 1!
+      ac.counts[1] = 1;
+      ac.counts[9] = 256;
+      for (uint32_t i = 0; i < 256; ++i) ac.values[i] = i;
+      ac.values[256] = jxl::jpeg::kJpegHuffmanAlphabetSize;
+      jpg.huffman_code.push_back(ac);
+    }
+    // Encode input as progressive with Al=1 DC and Al=1 AC.
+    jpg.marker_order = {0xDB, 0xC2, 0xC4, 0xDA, 0xDA, 0xDA, 0xDA, 0xD9};
+    jpg.app_data.clear();
+    jpg.app_marker_type.clear();
+    jpg.com_data.clear();
+    jpg.inter_marker_data.clear();
+    jpg.tail_data.clear();
+    jpg.scan_info.clear();
+    auto make_scan = [](uint32_t ss, uint32_t se, uint32_t ah, uint32_t al) {
+      jxl::jpeg::JPEGScanInfo s;
+      s.Ss = ss;
+      s.Se = se;
+      s.Ah = ah;
+      s.Al = al;
+      s.num_components = 1;
+      s.components[0] = {0, 0, 0};
+      return s;
+    };
+    jpg.scan_info.push_back(make_scan(0, 0, 0, 1));
+    jpg.scan_info.push_back(make_scan(0, 0, 1, 0));
+    jpg.scan_info.push_back(make_scan(1, 63, 0, 1));
+    jpg.scan_info.push_back(make_scan(1, 63, 1, 0));
+    const std::vector<uint8_t> orig = write_jpeg_bytes(jpg);
+    const std::vector<uint8_t> compressed =
+        EncodeJPEGWithoutReconstructionMetadata(orig);
+    const std::vector<uint8_t> recon = DecodeJPEGDCTReconstruction(compressed);
+    VerifyExactDCTMatch(orig, recon);
+  }
+
+  // 3. All 3 components 2x2 (12 blocks/MCU if interleaved) -> tests MCU
+  // sampling factor normalization.
+  {
+    const std::vector<uint8_t> src = jxl::test::ReadTestData(
+        "jxl/flower/flower_small.q85_444_non_interleaved.jpg");
+    jxl::jpeg::JPEGData jpg;
+    ASSERT_TRUE(jxl::jpeg::ReadJpeg(src.data(), src.size(),
+                                    jxl::jpeg::JpegReadMode::kReadAll, &jpg));
+    // Pad each component to even block count and set all sampling factors 2x2.
+    jpg.width = 16;
+    jpg.height = 16;
+    for (auto& c : jpg.components) {
+      c.h_samp_factor = 2;
+      c.v_samp_factor = 2;
+      c.width_in_blocks = 2;
+      c.height_in_blocks = 2;
+      c.coeffs.resize(4 * 64);
+    }
+    const std::vector<uint8_t> orig = write_jpeg_bytes(jpg);
+    const std::vector<uint8_t> compressed =
+        EncodeJPEGWithoutReconstructionMetadata(orig);
+    const std::vector<uint8_t> recon = DecodeJPEGDCTReconstruction(compressed);
+    VerifyExactDCTMatch(orig, recon);
+  }
 }

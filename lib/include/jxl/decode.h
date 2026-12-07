@@ -178,7 +178,7 @@ typedef enum {
   /** The JPEG reconstruction buffer is too small for reconstructed JPEG
    * codestream to fit. @ref JxlDecoderSetJPEGBuffer must be called again to
    * make room for remaining bytes. This event may occur multiple times
-   * after ::JXL_DEC_JPEG_RECONSTRUCTION.
+   * after ::JXL_DEC_JPEG_RECONSTRUCTION or ::JXL_DEC_JPEG_DCT_RECONSTRUCTION.
    */
   JXL_DEC_JPEG_NEED_MORE_OUTPUT = 6,
 
@@ -323,6 +323,38 @@ typedef enum {
    * was set for the box.
    */
   JXL_DEC_BOX_COMPLETE = 0x10000,
+
+  /** Informative event by @ref JxlDecoderProcessInput
+   * "JxlDecoderProcessInput": The frame header indicates that the codestream
+   * may be decoded directly to a JPEG with the exact same DCT coefficients
+   * and quantization tables, without a `jbrd` box (e.g. a JPEG losslessly
+   * transcoded without JPEG bitstream reconstruction metadata).
+   *
+   * This event is only emitted if no `jbrd` box was already decoded via
+   * ::JXL_DEC_JPEG_RECONSTRUCTION. @ref JxlDecoderSetJPEGBuffer may be used
+   * after receiving this event to request writing a valid JPEG codestream with
+   * the exact DCT coefficients (though not necessarily byte-identical to any
+   * original JPEG) instead of pixels.
+   *
+   * Because full compatibility with lossless JPEG DCT extraction (such as
+   * using only 8x8 DCT transforms, uniform unit quantization scaling, and
+   * raw JPEG quantization tables) cannot be verified until later sections of
+   * the frame are decoded, @ref JxlDecoderProcessInput may return
+   * ::JXL_DEC_ERROR while decoding the frame if a JPEG buffer was set and the
+   * codestream turns out not to be compatible; in that case the caller can
+   * reset or rewind the decoder and decode to pixels instead.
+   *
+   * If an `Exif` or `xml ` container box appeared before the frame, its
+   * contents are included in the output JPEG. If no `Exif` box was present and
+   * the codestream specifies a non-identity orientation, a minimal Exif
+   * orientation segment is added.
+   *
+   * This event occurs max once per image and always before
+   * ::JXL_DEC_FULL_IMAGE. In this case, @ref JxlDecoderReleaseInput will
+   * return all bytes from the end of the frame header (including ToC) as
+   * unprocessed.
+   */
+  JXL_DEC_JPEG_DCT_RECONSTRUCTION = 0x20000,
 } JxlDecoderStatus;
 
 /** Types of progressive detail.

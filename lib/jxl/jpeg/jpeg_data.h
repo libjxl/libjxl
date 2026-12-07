@@ -200,6 +200,11 @@ struct JPEGData : public Fields {
 
   bool has_zero_padding_bit;
   std::vector<uint8_t> padding_bits;
+
+  // Non-serialized flag: true when this JPEGData was synthesized from a
+  // codestream without a `jbrd` box (exact DCT coefficients, synthesized
+  // headers and Huffman tables).
+  bool is_synthetic = false;
 };
 
 #if JPEGXL_ENABLE_TRANSCODE_JPEG

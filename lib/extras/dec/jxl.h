@@ -67,13 +67,18 @@ struct JXLDecompressParams {
 
   // Controls the effective bit depth of the output pixels.
   JxlBitDepth output_bitdepth = {JXL_BIT_DEPTH_FROM_PIXEL_FORMAT, 0, 0};
+
+  // Whether to allow reconstructing a JPEG with exact DCT coefficients when no
+  // `jbrd` box is present (only used when `jpeg_bytes != nullptr`).
+  bool allow_jpeg_dct_reconstruction = true;
 };
 
 bool DecodeImageJXL(const uint8_t* bytes, size_t bytes_size,
                     const JXLDecompressParams& dparams, size_t* decoded_bytes,
                     PackedPixelFile* ppf,
                     std::vector<uint8_t>* jpeg_bytes = nullptr,
-                    const SizeConstraints* constraints = nullptr);
+                    const SizeConstraints* constraints = nullptr,
+                    bool* jpeg_reconstruction_is_exact = nullptr);
 
 }  // namespace extras
 }  // namespace jxl

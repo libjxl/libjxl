@@ -46,6 +46,7 @@
 #include "lib/jxl/dec_frame.h"
 #if JPEGXL_ENABLE_TRANSCODE_JPEG
 #include "lib/jxl/decode_to_jpeg.h"
+#include "lib/jxl/jpeg/dec_jpeg_synthesize.h"
 #endif
 #include "lib/jxl/fields.h"
 #include "lib/jxl/frame_dimensions.h"
@@ -562,6 +563,10 @@ struct JxlDecoder {
   size_t recon_exif_size;  // Expected exif size as read from the jbrd box
   size_t recon_xmp_size;   // Expected exif size as read from the jbrd box
   JpegReconStage recon_output_jpeg;
+  bool jpeg_synthesis_pending;
+  bool jpeg_synthesis_awaiting_init;
+  bool jpeg_synthesis_frame_event_pending;
+  bool jpeg_is_synthetic;
 
   bool JbrdNeedMoreBoxes() const {
     // jbrd box wants exif but exif box not yet seen
@@ -757,6 +762,10 @@ void RewindDecodingState(JxlDecoder* dec) {
   dec->recon_exif_size = 0;
   dec->recon_xmp_size = 0;
   dec->recon_output_jpeg = JpegReconStage::kNone;
+  dec->jpeg_synthesis_pending = false;
+  dec->jpeg_synthesis_awaiting_init = false;
+  dec->jpeg_synthesis_frame_event_pending = false;
+  dec->jpeg_is_synthetic = false;
   dec->jpeg_decoder.Reset();
 #endif
 
@@ -1252,7 +1261,11 @@ JxlDecoderStatus JxlDecoderProcessCodestream(JxlDecoder* dec) {
   for (;;) {
     bool parse_frames =
         (dec->events_wanted &
-         (JXL_DEC_PREVIEW_IMAGE | JXL_DEC_FRAME | JXL_DEC_FULL_IMAGE));
+         (JXL_DEC_PREVIEW_IMAGE | JXL_DEC_FRAME | JXL_DEC_FULL_IMAGE
+#if JPEGXL_ENABLE_TRANSCODE_JPEG
+          | JXL_DEC_JPEG_DCT_RECONSTRUCTION
+#endif
+          ));
     if (!parse_frames) {
       break;
     }
@@ -1306,7 +1319,21 @@ JxlDecoderStatus JxlDecoderProcessCodestream(JxlDecoder* dec) {
       int output_type =
           dec->preview_frame ? JXL_DEC_PREVIEW_IMAGE : JXL_DEC_FULL_IMAGE;
       bool output_needed = ((dec->events_wanted & output_type) != 0);
-      if (output_needed) {
+      bool defer_init_output = false;
+#if JPEGXL_ENABLE_TRANSCODE_JPEG
+      if (!dec->preview_frame && dec->internal_frames == 0 &&
+          dec->skip_frames == 0 && dec->ib->jpeg_data == nullptr &&
+          (dec->events_wanted & JXL_DEC_JPEG_DCT_RECONSTRUCTION) != 0) {
+        if (jxl::jpeg::CanSynthesizeJPEGFromHeader(*dec->frame_header,
+                                                   dec->metadata.m)) {
+          dec->jpeg_synthesis_pending = true;
+          defer_init_output = true;
+        } else {
+          dec->events_wanted &= ~JXL_DEC_JPEG_DCT_RECONSTRUCTION;
+        }
+      }
+#endif
+      if (output_needed && !defer_init_output) {
         JXL_API_RETURN_IF_ERROR(dec->frame_dec->InitFrameOutput());
       }
       dec->remaining_frame_size = dec->frame_dec->SumSectionSizes();
@@ -1390,12 +1417,47 @@ JxlDecoderStatus JxlDecoderProcessCodestream(JxlDecoder* dec) {
         // etc... before this one do not contain the correct information such
         // as animation timing, ...
         if (!dec->skipping_frame) {
+#if JPEGXL_ENABLE_TRANSCODE_JPEG
+          if (dec->jpeg_synthesis_pending) {
+            // Emit JXL_DEC_JPEG_DCT_RECONSTRUCTION before JXL_DEC_FRAME,
+            // matching the event ordering of JXL_DEC_JPEG_RECONSTRUCTION.
+            dec->jpeg_synthesis_pending = false;
+            dec->jpeg_synthesis_awaiting_init = true;
+            dec->jpeg_synthesis_frame_event_pending = true;
+            dec->events_wanted &= ~JXL_DEC_JPEG_DCT_RECONSTRUCTION;
+            return JXL_DEC_JPEG_DCT_RECONSTRUCTION;
+          }
+#endif
           return JXL_DEC_FRAME;
         }
       }
     }
 
     if (dec->frame_stage == FrameStage::kTOC) {
+#if JPEGXL_ENABLE_TRANSCODE_JPEG
+      if (dec->jpeg_synthesis_pending) {
+        dec->jpeg_synthesis_pending = false;
+        dec->jpeg_synthesis_awaiting_init = true;
+        dec->events_wanted &= ~JXL_DEC_JPEG_DCT_RECONSTRUCTION;
+        return JXL_DEC_JPEG_DCT_RECONSTRUCTION;
+      }
+      if (dec->jpeg_synthesis_awaiting_init) {
+        dec->jpeg_synthesis_awaiting_init = false;
+        bool output_needed = ((dec->events_wanted & JXL_DEC_FULL_IMAGE) != 0);
+        if (output_needed) {
+          if (dec->jpeg_decoder.IsOutputSet()) {
+            dec->ib->jpeg_data = jxl::jpeg::CreateSyntheticJPEGData(
+                *dec->frame_header, dec->metadata.m);
+            dec->jpeg_is_synthetic = true;
+          }
+          JXL_API_RETURN_IF_ERROR(dec->frame_dec->InitFrameOutput());
+        }
+        if (dec->jpeg_synthesis_frame_event_pending) {
+          dec->jpeg_synthesis_frame_event_pending = false;
+          return JXL_DEC_FRAME;
+        }
+      }
+#endif
       dec->frame_dec->SetRenderSpotcolors(dec->render_spotcolors);
       dec->frame_dec->SetCoalescing(dec->coalescing);
 
@@ -1746,15 +1808,28 @@ static JxlDecoderStatus HandleBoxes(JxlDecoder* dec) {
     if (dec->recon_output_jpeg == JpegReconStage::kSettingMetadata &&
         !dec->JbrdNeedMoreBoxes()) {
       jxl::jpeg::JPEGData* jpeg_data = dec->ib->jpeg_data.get();
-      if (dec->recon_exif_size) {
-        JxlDecoderStatus status = jxl::JxlToJpegDecoder::SetExif(
-            dec->exif_metadata.data(), dec->exif_metadata.size(), jpeg_data);
-        if (status != JXL_DEC_SUCCESS) return status;
-      }
-      if (dec->recon_xmp_size) {
-        JxlDecoderStatus status = jxl::JxlToJpegDecoder::SetXmp(
-            dec->xmp_metadata.data(), dec->xmp_metadata.size(), jpeg_data);
-        if (status != JXL_DEC_SUCCESS) return status;
+      if (dec->jpeg_is_synthetic) {
+        static const std::vector<uint8_t> kEmpty;
+        const std::vector<uint8_t>& exif =
+            (dec->store_exif == 2) ? dec->exif_metadata : kEmpty;
+        const std::vector<uint8_t>& xmp =
+            (dec->store_xmp == 2) ? dec->xmp_metadata : kEmpty;
+        if (!jxl::jpeg::FinalizeSyntheticJPEGData(
+                dec->metadata.m, dec->frame_header->color_transform, exif, xmp,
+                jpeg_data)) {
+          return JXL_INPUT_ERROR("failed to synthesize JPEG from codestream");
+        }
+      } else {
+        if (dec->recon_exif_size) {
+          JxlDecoderStatus status = jxl::JxlToJpegDecoder::SetExif(
+              dec->exif_metadata.data(), dec->exif_metadata.size(), jpeg_data);
+          if (status != JXL_DEC_SUCCESS) return status;
+        }
+        if (dec->recon_xmp_size) {
+          JxlDecoderStatus status = jxl::JxlToJpegDecoder::SetXmp(
+              dec->xmp_metadata.data(), dec->xmp_metadata.size(), jpeg_data);
+          if (status != JXL_DEC_SUCCESS) return status;
+        }
       }
       dec->recon_output_jpeg = JpegReconStage::kOutputting;
     }
@@ -1765,6 +1840,7 @@ static JxlDecoderStatus HandleBoxes(JxlDecoder* dec) {
           dec->jpeg_decoder.WriteOutput(*dec->ib->jpeg_data);
       if (status != JXL_DEC_SUCCESS) return status;
       dec->recon_output_jpeg = JpegReconStage::kNone;
+      dec->jpeg_is_synthetic = false;
       dec->ib.reset();
       if (dec->events_wanted & JXL_DEC_FULL_IMAGE) {
         // Return the full image event here now, this may be delayed if this
@@ -1873,7 +1949,8 @@ static JxlDecoderStatus HandleBoxes(JxlDecoder* dec) {
       dec->box_size = box_size;
       dec->header_size = header_size;
 #if JPEGXL_ENABLE_TRANSCODE_JPEG
-      if (dec->orig_events_wanted & JXL_DEC_JPEG_RECONSTRUCTION) {
+      if (dec->orig_events_wanted &
+          (JXL_DEC_JPEG_RECONSTRUCTION | JXL_DEC_JPEG_DCT_RECONSTRUCTION)) {
         // Initiate storing of Exif or XMP data for JPEG reconstruction
         if (dec->store_exif == 0 &&
             memcmp(dec->box_decoded_type, "Exif", 4) == 0) {
@@ -2096,6 +2173,7 @@ static JxlDecoderStatus HandleBoxes(JxlDecoder* dec) {
         }
 
         dec->box_stage = BoxStage::kHeader;
+        dec->events_wanted &= ~JXL_DEC_JPEG_DCT_RECONSTRUCTION;
         // If successful JPEG reconstruction, return the success if the user
         // cares about it, otherwise continue.
         if (dec->events_wanted & JXL_DEC_JPEG_RECONSTRUCTION) {

@@ -10,6 +10,8 @@
 #include <jxl/color_encoding.h>
 #include <jxl/decode.h>
 #include <jxl/decode_cxx.h>
+#include <jxl/encode.h>
+#include <jxl/encode_cxx.h>
 #include <jxl/memory_manager.h>
 #include <jxl/parallel_runner.h>
 #include <jxl/resizable_parallel_runner.h>
@@ -33,6 +35,7 @@
 #include <vector>
 
 #include "lib/extras/dec/color_description.h"
+#include "lib/extras/dec/jxl.h"
 #include "lib/extras/enc/encode.h"
 #include "lib/extras/enc/jpg.h"
 #include "lib/extras/packed_image.h"
@@ -67,6 +70,7 @@
 #include "lib/jxl/box_content_decoder.h"
 #endif  // JPEGXL_ENABLE_BOXES
 #include "lib/jxl/jpeg/enc_jpeg_data.h"
+#include "lib/jxl/jpeg/enc_jpeg_data_reader.h"
 #include "lib/jxl/jpeg/jpeg_data.h"
 #include "lib/jxl/padded_bytes.h"
 #include "lib/jxl/test_image.h"
@@ -5987,4 +5991,379 @@ TEST(DecodeTest, Non444AdaptiveDCSmoothing) {
             JxlDecoderSetImageOutBuffer(dec.get(), &format, pixels.data(),
                                         pixels.size()));
   EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderProcessInput(dec.get()));
+}
+
+JXL_TRANSCODE_JPEG_TEST(DecodeTest, JPEGDCTReconstructionAPIBehavior) {
+  TEST_LIBJPEG_SUPPORT();
+  const size_t xsize = 64;
+  const size_t ysize = 48;
+  const size_t channels = 3;
+  std::vector<uint8_t> pixels =
+      jxl::test::GetSomeTestImage(xsize, ysize, channels, /*seed=*/1);
+  std::vector<uint8_t> jpeg_codestream;
+  jxl::TestCodestreamParams params;
+  params.cparams.color_transform = jxl::ColorTransform::kNone;
+  params.box_format = kCSBF_None;  // Naked codestream, no jbrd box.
+  params.jpeg_codestream = &jpeg_codestream;
+  std::vector<uint8_t> naked = jxl::CreateTestJXLCodestream(
+      jxl::Bytes(pixels.data(), pixels.size()), xsize, ysize, channels, params);
+
+  // 1. Backwards compatibility: subscribing only to JXL_DEC_JPEG_RECONSTRUCTION
+  // must NOT emit JXL_DEC_JPEG_DCT_RECONSTRUCTION and must proceed to pixels.
+  {
+    JxlDecoderPtr dec = JxlDecoderMake(nullptr);
+    EXPECT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSubscribeEvents(
+                  dec.get(), JXL_DEC_JPEG_RECONSTRUCTION | JXL_DEC_FULL_IMAGE));
+    EXPECT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSetInput(dec.get(), naked.data(), naked.size()));
+    JxlDecoderCloseInput(dec.get());
+    EXPECT_EQ(JXL_DEC_NEED_IMAGE_OUT_BUFFER, JxlDecoderProcessInput(dec.get()));
+    JxlPixelFormat format = {3, JXL_TYPE_UINT8, JXL_LITTLE_ENDIAN, 0};
+    size_t buffer_size = 0;
+    EXPECT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderImageOutBufferSize(dec.get(), &format, &buffer_size));
+    std::vector<uint8_t> out(buffer_size);
+    EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetImageOutBuffer(
+                                   dec.get(), &format, out.data(), out.size()));
+    EXPECT_EQ(JXL_DEC_FULL_IMAGE, JxlDecoderProcessInput(dec.get()));
+    EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderProcessInput(dec.get()));
+  }
+
+  // 2. Event ordering & declining DCT reconstruction:
+  // JXL_DEC_JPEG_DCT_RECONSTRUCTION must fire before JXL_DEC_FRAME; not setting
+  // a JPEG buffer must fall through cleanly to pixel decoding.
+  {
+    JxlDecoderPtr dec = JxlDecoderMake(nullptr);
+    EXPECT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSubscribeEvents(
+                  dec.get(), JXL_DEC_JPEG_DCT_RECONSTRUCTION | JXL_DEC_FRAME |
+                                 JXL_DEC_FULL_IMAGE));
+    EXPECT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSetInput(dec.get(), naked.data(), naked.size()));
+    JxlDecoderCloseInput(dec.get());
+    EXPECT_EQ(JXL_DEC_JPEG_DCT_RECONSTRUCTION,
+              JxlDecoderProcessInput(dec.get()));
+    // Decline JPEG buffer -> should emit JXL_DEC_FRAME then request pixel buf.
+    EXPECT_EQ(JXL_DEC_FRAME, JxlDecoderProcessInput(dec.get()));
+    EXPECT_EQ(JXL_DEC_NEED_IMAGE_OUT_BUFFER, JxlDecoderProcessInput(dec.get()));
+    JxlPixelFormat format = {3, JXL_TYPE_UINT8, JXL_LITTLE_ENDIAN, 0};
+    size_t buffer_size = 0;
+    EXPECT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderImageOutBufferSize(dec.get(), &format, &buffer_size));
+    std::vector<uint8_t> out(buffer_size);
+    EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetImageOutBuffer(
+                                   dec.get(), &format, out.data(), out.size()));
+    EXPECT_EQ(JXL_DEC_FULL_IMAGE, JxlDecoderProcessInput(dec.get()));
+    EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderProcessInput(dec.get()));
+  }
+
+  // 3. Streaming 1 byte at a time + tiny output buffer + Rewind & Reset.
+  {
+    JxlDecoderPtr dec = JxlDecoderMake(nullptr);
+    auto decode_streaming = [&](bool one_byte_chunks) {
+      std::vector<uint8_t> out(32);
+      size_t pos = 0;
+      bool seen_dct = false;
+      bool seen_frame = false;
+      bool seen_full = false;
+      for (;;) {
+        JxlDecoderStatus st = JxlDecoderProcessInput(dec.get());
+        if (st == JXL_DEC_NEED_MORE_INPUT) {
+          size_t rem = JxlDecoderReleaseInput(dec.get());
+          pos -= rem;
+          size_t step = one_byte_chunks ? rem + 1 : naked.size() - pos;
+          size_t avail = std::min(step, naked.size() - pos);
+          EXPECT_GT(avail, rem);
+          EXPECT_EQ(JXL_DEC_SUCCESS,
+                    JxlDecoderSetInput(dec.get(), naked.data() + pos, avail));
+          pos += avail;
+          if (pos == naked.size()) JxlDecoderCloseInput(dec.get());
+        } else if (st == JXL_DEC_JPEG_DCT_RECONSTRUCTION) {
+          EXPECT_FALSE(seen_dct);
+          EXPECT_FALSE(seen_frame);
+          seen_dct = true;
+          EXPECT_EQ(JXL_DEC_SUCCESS,
+                    JxlDecoderSetJPEGBuffer(dec.get(), out.data(), out.size()));
+        } else if (st == JXL_DEC_FRAME) {
+          EXPECT_TRUE(seen_dct);
+          seen_frame = true;
+        } else if (st == JXL_DEC_JPEG_NEED_MORE_OUTPUT) {
+          size_t used = out.size() - JxlDecoderReleaseJPEGBuffer(dec.get());
+          out.resize(out.size() * 2);
+          EXPECT_EQ(JXL_DEC_SUCCESS,
+                    JxlDecoderSetJPEGBuffer(dec.get(), out.data() + used,
+                                            out.size() - used));
+        } else if (st == JXL_DEC_FULL_IMAGE) {
+          seen_full = true;
+          size_t used = out.size() - JxlDecoderReleaseJPEGBuffer(dec.get());
+          out.resize(used);
+        } else if (st == JXL_DEC_SUCCESS) {
+          break;
+        } else {
+          ADD_FAILURE() << "Unexpected status: " << static_cast<int>(st);
+          break;
+        }
+      }
+      EXPECT_TRUE(seen_dct);
+      EXPECT_TRUE(seen_frame);
+      EXPECT_TRUE(seen_full);
+      return out;
+    };
+
+    EXPECT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSubscribeEvents(
+                  dec.get(), JXL_DEC_JPEG_DCT_RECONSTRUCTION | JXL_DEC_FRAME |
+                                 JXL_DEC_FULL_IMAGE));
+    std::vector<uint8_t> first = decode_streaming(/*one_byte_chunks=*/true);
+    JxlDecoderRewind(dec.get());
+    std::vector<uint8_t> second = decode_streaming(/*one_byte_chunks=*/false);
+    EXPECT_EQ(first, second);
+
+    JxlDecoderReset(dec.get());
+    EXPECT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSubscribeEvents(
+                  dec.get(), JXL_DEC_JPEG_DCT_RECONSTRUCTION | JXL_DEC_FRAME |
+                                 JXL_DEC_FULL_IMAGE));
+    std::vector<uint8_t> third = decode_streaming(/*one_byte_chunks=*/false);
+    EXPECT_EQ(first, third);
+  }
+
+  // 4. Container with `jbrd` box: JXL_DEC_JPEG_RECONSTRUCTION takes precedence
+  // and JXL_DEC_JPEG_DCT_RECONSTRUCTION must not fire (even if declined).
+  {
+    jpeg_codestream.clear();
+    params.box_format = kCSBF_Single;
+    std::vector<uint8_t> with_jbrd =
+        jxl::CreateTestJXLCodestream(jxl::Bytes(pixels.data(), pixels.size()),
+                                     xsize, ysize, channels, params);
+
+    // Accepted -> byte-exact.
+    {
+      JxlDecoderPtr dec = JxlDecoderMake(nullptr);
+      EXPECT_EQ(JXL_DEC_SUCCESS,
+                JxlDecoderSubscribeEvents(dec.get(),
+                                          JXL_DEC_JPEG_RECONSTRUCTION |
+                                              JXL_DEC_JPEG_DCT_RECONSTRUCTION |
+                                              JXL_DEC_FULL_IMAGE));
+      EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetInput(dec.get(), with_jbrd.data(),
+                                                    with_jbrd.size()));
+      JxlDecoderCloseInput(dec.get());
+      EXPECT_EQ(JXL_DEC_JPEG_RECONSTRUCTION, JxlDecoderProcessInput(dec.get()));
+      std::vector<uint8_t> out(jpeg_codestream.size());
+      EXPECT_EQ(JXL_DEC_SUCCESS,
+                JxlDecoderSetJPEGBuffer(dec.get(), out.data(), out.size()));
+      EXPECT_EQ(JXL_DEC_FULL_IMAGE, JxlDecoderProcessInput(dec.get()));
+      EXPECT_EQ(0u, JxlDecoderReleaseJPEGBuffer(dec.get()));
+      EXPECT_EQ(jpeg_codestream, out);
+    }
+
+    // Declined -> falls through to pixels without emitting DCT event.
+    {
+      JxlDecoderPtr dec = JxlDecoderMake(nullptr);
+      EXPECT_EQ(JXL_DEC_SUCCESS,
+                JxlDecoderSubscribeEvents(dec.get(),
+                                          JXL_DEC_JPEG_RECONSTRUCTION |
+                                              JXL_DEC_JPEG_DCT_RECONSTRUCTION |
+                                              JXL_DEC_FULL_IMAGE));
+      EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetInput(dec.get(), with_jbrd.data(),
+                                                    with_jbrd.size()));
+      JxlDecoderCloseInput(dec.get());
+      EXPECT_EQ(JXL_DEC_JPEG_RECONSTRUCTION, JxlDecoderProcessInput(dec.get()));
+      EXPECT_EQ(JXL_DEC_NEED_IMAGE_OUT_BUFFER,
+                JxlDecoderProcessInput(dec.get()));
+    }
+  }
+
+  // 5. Naked codestream with a preview frame: DCT reconstruction still fires
+  // for the main frame.
+  {
+    params.box_format = kCSBF_None;
+    params.preview_mode = jxl::kSmallPreview;
+    std::vector<uint8_t> with_preview =
+        jxl::CreateTestJXLCodestream(jxl::Bytes(pixels.data(), pixels.size()),
+                                     xsize, ysize, channels, params);
+    JxlDecoderPtr dec = JxlDecoderMake(nullptr);
+    EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSubscribeEvents(
+                                   dec.get(), JXL_DEC_JPEG_DCT_RECONSTRUCTION |
+                                                  JXL_DEC_FULL_IMAGE));
+    EXPECT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSetInput(dec.get(), with_preview.data(),
+                                 with_preview.size()));
+    JxlDecoderCloseInput(dec.get());
+    EXPECT_EQ(JXL_DEC_JPEG_DCT_RECONSTRUCTION,
+              JxlDecoderProcessInput(dec.get()));
+    std::vector<uint8_t> out(jpeg_codestream.size() * 2 + 1024);
+    EXPECT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSetJPEGBuffer(dec.get(), out.data(), out.size()));
+    EXPECT_EQ(JXL_DEC_FULL_IMAGE, JxlDecoderProcessInput(dec.get()));
+    size_t used = out.size() - JxlDecoderReleaseJPEGBuffer(dec.get());
+    out.resize(used);
+    jxl::jpeg::JPEGData recon;
+    EXPECT_TRUE(jxl::jpeg::ReadJpeg(out.data(), out.size(),
+                                    jxl::jpeg::JpegReadMode::kReadAll, &recon));
+  }
+}
+
+JXL_TRANSCODE_JPEG_TEST(DecodeTest, JPEGDCTReconstructionRejectsNonJPEG) {
+  const size_t xsize = 64;
+  const size_t ysize = 48;
+  std::vector<uint8_t> rgb =
+      jxl::test::GetSomeTestImage(xsize, ysize, 3, /*seed=*/2);
+
+  auto expect_header_rejected = [](const std::vector<uint8_t>& compressed) {
+    JxlDecoderPtr dec = JxlDecoderMake(nullptr);
+    EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSubscribeEvents(
+                                   dec.get(), JXL_DEC_JPEG_DCT_RECONSTRUCTION |
+                                                  JXL_DEC_FULL_IMAGE));
+    EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetInput(dec.get(), compressed.data(),
+                                                  compressed.size()));
+    JxlDecoderCloseInput(dec.get());
+    // Must skip JXL_DEC_JPEG_DCT_RECONSTRUCTION and go straight to pixels.
+    EXPECT_EQ(JXL_DEC_NEED_IMAGE_OUT_BUFFER, JxlDecoderProcessInput(dec.get()));
+  };
+
+  auto encode_8bit_jxl = [&](const std::vector<uint8_t>& buf,
+                             uint32_t num_channels, bool xyb, bool lossless,
+                             int gaborish, int epf, size_t num_frames) {
+    JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+    JxlBasicInfo info;
+    JxlEncoderInitBasicInfo(&info);
+    info.xsize = xsize;
+    info.ysize = ysize;
+    info.bits_per_sample = 8;
+    info.num_color_channels = (num_channels <= 2) ? 1 : 3;
+    info.num_extra_channels = (num_channels == 2 || num_channels == 4) ? 1 : 0;
+    info.alpha_bits = (info.num_extra_channels > 0) ? 8 : 0;
+    info.uses_original_profile = TO_JXL_BOOL(!xyb);
+    info.have_animation = TO_JXL_BOOL(num_frames > 1);
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetBasicInfo(enc.get(), &info));
+    JxlColorEncoding ce = {};
+    JxlColorEncodingSetToSRGB(&ce, TO_JXL_BOOL(info.num_color_channels == 1));
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetColorEncoding(enc.get(), &ce));
+    JxlEncoderFrameSettings* fs =
+        JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderSetFrameLossless(fs, TO_JXL_BOOL(lossless)));
+    if (!lossless) {
+      EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetFrameDistance(fs, 1.0f));
+      EXPECT_EQ(JXL_ENC_SUCCESS,
+                JxlEncoderFrameSettingsSetOption(
+                    fs, JXL_ENC_FRAME_SETTING_GABORISH, gaborish));
+      EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderFrameSettingsSetOption(
+                                     fs, JXL_ENC_FRAME_SETTING_EPF, epf));
+    }
+    JxlPixelFormat fmt = {num_channels, JXL_TYPE_UINT8, JXL_LITTLE_ENDIAN, 0};
+    for (size_t f = 0; f < num_frames; ++f) {
+      if (num_frames > 1) {
+        JxlFrameHeader fh;
+        JxlEncoderInitFrameHeader(&fh);
+        fh.duration = 10;
+        EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetFrameHeader(fs, &fh));
+      }
+      EXPECT_EQ(JXL_ENC_SUCCESS,
+                JxlEncoderAddImageFrame(fs, &fmt, buf.data(), buf.size()));
+    }
+    JxlEncoderCloseInput(enc.get());
+    std::vector<uint8_t> out(1024);
+    uint8_t* next_out = out.data();
+    size_t avail_out = out.size();
+    JxlEncoderStatus st = JXL_ENC_NEED_MORE_OUTPUT;
+    while (st == JXL_ENC_NEED_MORE_OUTPUT) {
+      st = JxlEncoderProcessOutput(enc.get(), &next_out, &avail_out);
+      if (st == JXL_ENC_NEED_MORE_OUTPUT) {
+        size_t offset = next_out - out.data();
+        out.resize(out.size() * 2);
+        next_out = out.data() + offset;
+        avail_out = out.size() - offset;
+      }
+    }
+    EXPECT_EQ(JXL_ENC_SUCCESS, st);
+    out.resize(next_out - out.data());
+    return out;
+  };
+
+  // 1. XYB VarDCT lossy.
+  expect_header_rejected(encode_8bit_jxl(rgb, 3, /*xyb=*/true,
+                                         /*lossless=*/false, 0, 0, 1));
+
+  // 2. Modular lossless.
+  expect_header_rejected(encode_8bit_jxl(rgb, 3, /*xyb=*/false,
+                                         /*lossless=*/true, 0, 0, 1));
+
+  // 3. Animated (2 frames, 8-bit non-XYB VarDCT).
+  expect_header_rejected(encode_8bit_jxl(rgb, 3, /*xyb=*/false,
+                                         /*lossless=*/false, 0, 0, 2));
+
+  // 4. Extra channel (alpha, 8-bit non-XYB VarDCT).
+  {
+    std::vector<uint8_t> rgba =
+        jxl::test::GetSomeTestImage(xsize, ysize, 4, /*seed=*/3);
+    expect_header_rejected(encode_8bit_jxl(rgba, 4, /*xyb=*/false,
+                                           /*lossless=*/false, 0, 0, 1));
+  }
+
+  // 5. 8-bit non-XYB VarDCT with gaborish / EPF enabled -> rejected at header.
+  expect_header_rejected(encode_8bit_jxl(rgb, 3, /*xyb=*/false,
+                                         /*lossless=*/false, 1, 1, 1));
+
+  // 6. 16-bit non-XYB VarDCT with gaborish=0, epf=0 -> rejected at header.
+  {
+    jxl::TestCodestreamParams params;
+    params.cparams.color_transform = jxl::ColorTransform::kNone;
+    params.cparams.gaborish = jxl::Override::kOff;
+    params.cparams.epf = 0;
+    std::vector<uint8_t> jxl16 =
+        jxl::CreateTestJXLCodestream(jxl::Bytes(rgb), xsize, ysize, 3, params);
+    expect_header_rejected(jxl16);
+  }
+
+  // 7. 8-bit non-XYB VarDCT with gaborish=0, epf=0 (not transcoded from JPEG):
+  // passes header check, fails cleanly during section decoding when JPEG
+  // output is requested, and falls back cleanly via Rewind / DecodeImageJXL.
+  {
+    std::vector<uint8_t> jxl = encode_8bit_jxl(rgb, 3, /*xyb=*/false,
+                                               /*lossless=*/false, 0, 0, 1);
+
+    JxlDecoderPtr dec = JxlDecoderMake(nullptr);
+    EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSubscribeEvents(
+                                   dec.get(), JXL_DEC_JPEG_DCT_RECONSTRUCTION |
+                                                  JXL_DEC_FULL_IMAGE));
+    EXPECT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSetInput(dec.get(), jxl.data(), jxl.size()));
+    JxlDecoderCloseInput(dec.get());
+    EXPECT_EQ(JXL_DEC_JPEG_DCT_RECONSTRUCTION,
+              JxlDecoderProcessInput(dec.get()));
+    std::vector<uint8_t> jpeg_buf(65536);
+    EXPECT_EQ(
+        JXL_DEC_SUCCESS,
+        JxlDecoderSetJPEGBuffer(dec.get(), jpeg_buf.data(), jpeg_buf.size()));
+    EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderProcessInput(dec.get()));
+
+    // Rewinding and decoding to pixels succeeds cleanly.
+    JxlDecoderRewind(dec.get());
+    EXPECT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSubscribeEvents(dec.get(), JXL_DEC_FULL_IMAGE));
+    EXPECT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSetInput(dec.get(), jxl.data(), jxl.size()));
+    JxlDecoderCloseInput(dec.get());
+    EXPECT_EQ(JXL_DEC_NEED_IMAGE_OUT_BUFFER, JxlDecoderProcessInput(dec.get()));
+    JxlPixelFormat format = {3, JXL_TYPE_UINT8, JXL_LITTLE_ENDIAN, 0};
+    size_t buffer_size = 0;
+    EXPECT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderImageOutBufferSize(dec.get(), &format, &buffer_size));
+    std::vector<uint8_t> out(buffer_size);
+    EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetImageOutBuffer(
+                                   dec.get(), &format, out.data(), out.size()));
+    EXPECT_EQ(JXL_DEC_FULL_IMAGE, JxlDecoderProcessInput(dec.get()));
+
+    // DecodeImageJXL with jpeg_bytes returns false and leaves jpeg_bytes empty
+    // so djxl falls back cleanly to --pixels_to_jpeg.
+    jxl::extras::PackedPixelFile ppf;
+    jxl::extras::JXLDecompressParams dparams;
+    std::vector<uint8_t> jpeg_bytes;
+    EXPECT_FALSE(jxl::extras::DecodeImageJXL(jxl.data(), jxl.size(), dparams,
+                                             nullptr, &ppf, &jpeg_bytes));
+    EXPECT_TRUE(jpeg_bytes.empty());
+  }
 }

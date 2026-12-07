@@ -48,6 +48,7 @@
 #include "lib/jxl/image_bundle.h"
 #include "lib/jxl/image_metadata.h"
 #include "lib/jxl/image_ops.h"
+#include "lib/jxl/jpeg/dec_jpeg_synthesize.h"
 #include "lib/jxl/jpeg/jpeg_data.h"
 #include "lib/jxl/loop_filter.h"
 #include "lib/jxl/passes_state.h"
@@ -71,6 +72,17 @@ Status DecodeGlobalDCInfo(BitReader* reader, bool is_jpeg,
 
   // Pre-compute info for decoding a group.
   if (is_jpeg) {
+    if (state->is_synthetic_jpeg) {
+      QuantizerParams qp = state->shared_storage.quantizer.GetParams();
+      if (qp.global_scale != kGlobalScaleDenom || qp.quant_dc != 1) {
+        return JXL_FAILURE(
+            "Quantizer parameters are not compatible with JPEG DCT "
+            "reconstruction");
+      }
+      if (!state->shared_storage.cmap.base().IsJPEGCompatible()) {
+        return JXL_FAILURE("The CfL map is not JPEG-compatible");
+      }
+    }
     state->shared_storage.quantizer.ClearDCMul();  // Don't dequant DC
   }
 
@@ -209,6 +221,8 @@ Status FrameDecoder::InitFrameOutput() {
   JXL_RETURN_IF_ERROR(
       InitializePassesSharedState(frame_header_, &dec_state_->shared_storage));
   JXL_RETURN_IF_ERROR(dec_state_->Init(frame_header_));
+  dec_state_->is_synthetic_jpeg =
+      decoded_->IsJPEG() && decoded_->jpeg_data->is_synthetic;
   modular_frame_decoder_.Init(frame_dim_);
 
   if (decoded_->IsJPEG()) {
@@ -358,6 +372,23 @@ Status FrameDecoder::FinalizeDC() {
         &dec_state_->shared_storage.dc_storage,
         frame_header_.chroma_subsampling, pool_));
   }
+  if (dec_state_->is_synthetic_jpeg) {
+    if (dec_state_->used_acs.load() !=
+        (1u << static_cast<uint32_t>(AcStrategyType::DCT))) {
+      return JXL_FAILURE("Can only decode to JPEG if only DCT-8 is used.");
+    }
+    const ImageI& rqf = dec_state_->shared_storage.raw_quant_field;
+    for (size_t y = 0; y < frame_dim_.ysize_blocks; ++y) {
+      const int32_t* row = rqf.ConstRow(y);
+      for (size_t x = 0; x < frame_dim_.xsize_blocks; ++x) {
+        if (row[x] != 1) {
+          return JXL_FAILURE(
+              "Non-unit raw_quant_field is not compatible with JPEG DCT "
+              "reconstruction");
+        }
+      }
+    }
+  }
   if (frame_header_.encoding == FrameEncoding::kModular &&
       frame_header_.loop_filter.epf_iters > 0) {
     FillImage(kInvSigmaNum / frame_header_.loop_filter.epf_sigma_for_modular,
@@ -458,30 +489,36 @@ Status FrameDecoder::ProcessACGlobal(BitReader* br) {
     size_t num_components = jpeg_data->components.size();
     bool is_gray = (num_components == 1);
     JXL_ENSURE(frame_header_.color_transform != ColorTransform::kXYB);
-    auto jpeg_c_map = JpegOrder(frame_header_.color_transform, is_gray);
-    size_t qt_set = 0;
     JXL_ENSURE(num_components <= 3);
     JXL_ENSURE(qe[0].qraw.qtable->size() == 3 * 8 * 8);
     int* qtable = qe[0].qraw.qtable->data();
-    for (size_t c = 0; c < num_components; c++) {
-      // TODO(eustas): why 1-st quant table for gray?
-      size_t quant_c = is_gray ? 1 : c;
-      size_t qpos = jpeg_data->components[jpeg_c_map[c]].quant_idx;
-      JXL_ENSURE(qpos != jpeg_data->quant.size());
-      qt_set |= 1 << qpos;
-      for (size_t x = 0; x < 8; x++) {
-        for (size_t y = 0; y < 8; y++) {
-          jpeg_data->quant[qpos].values[x * 8 + y] =
-              qtable[quant_c * 64 + y * 8 + x];
+    if (dec_state_->is_synthetic_jpeg) {
+      JXL_RETURN_IF_ERROR(jpeg::PopulateSyntheticQuantTables(
+          qtable, dec_state_->shared_storage.matrices.DCQuants(),
+          frame_header_.color_transform, jpeg_data));
+    } else {
+      auto jpeg_c_map = JpegOrder(frame_header_.color_transform, is_gray);
+      size_t qt_set = 0;
+      for (size_t c = 0; c < num_components; c++) {
+        // TODO(eustas): why 1-st quant table for gray?
+        size_t quant_c = is_gray ? 1 : c;
+        size_t qpos = jpeg_data->components[jpeg_c_map[c]].quant_idx;
+        JXL_ENSURE(qpos != jpeg_data->quant.size());
+        qt_set |= 1 << qpos;
+        for (size_t x = 0; x < 8; x++) {
+          for (size_t y = 0; y < 8; y++) {
+            jpeg_data->quant[qpos].values[x * 8 + y] =
+                qtable[quant_c * 64 + y * 8 + x];
+          }
         }
       }
-    }
-    for (size_t i = 0; i < jpeg_data->quant.size(); i++) {
-      if (qt_set & (1 << i)) continue;
-      if (i == 0) return JXL_FAILURE("First quant table unused.");
-      // Unused quant table is set to copy of previous quant table
-      for (size_t j = 0; j < 64; j++) {
-        jpeg_data->quant[i].values[j] = jpeg_data->quant[i - 1].values[j];
+      for (size_t i = 0; i < jpeg_data->quant.size(); i++) {
+        if (qt_set & (1 << i)) continue;
+        if (i == 0) return JXL_FAILURE("First quant table unused.");
+        // Unused quant table is set to copy of previous quant table
+        for (size_t j = 0; j < 64; j++) {
+          jpeg_data->quant[i].values[j] = jpeg_data->quant[i - 1].values[j];
+        }
       }
     }
   }

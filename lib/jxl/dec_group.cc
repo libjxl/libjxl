@@ -253,8 +253,12 @@ Status DecodeGroupImpl(const FrameHeader& frame_header,
         if (num <= 0 || den <= 0 || num >= 65536 || den >= 65536) {
           return JXL_FAILURE("Invalid JPEG quantization table");
         }
-        scaled_qtable[64 * c + (i % 8) * 8 + (i / 8)] =
-            (1 << kCFLFixedPointPrecision) * num / den;
+        int32_t ratio = (1 << kCFLFixedPointPrecision) * num / den;
+        if (dec_state->is_synthetic_jpeg && ratio > kCFLFixedPointRatioMax) {
+          return JXL_FAILURE(
+              "Ratio of two entries in a JPEG quantization table is too large");
+        }
+        scaled_qtable[64 * c + (i % 8) * 8 + (i / 8)] = ratio;
       }
     }
   }
@@ -414,8 +418,12 @@ Status DecodeGroupImpl(const FrameHeader& frame_header,
                 StoreU(DemoteTo(di16, Add(in, cfl_factor)), di16, jpeg_pos + i);
               }
             }
-            jpeg_pos[0] =
-                Clamp1<float>(dc_rows[c][sbx[c]] - dcoff[c], -2047, 2047);
+            const float raw_dc = dc_rows[c][sbx[c]] - dcoff[c];
+            if (dec_state->is_synthetic_jpeg &&
+                !(raw_dc >= -2047.0f && raw_dc <= 2047.0f)) {
+              return JXL_FAILURE("JPEG DC coefficient out of range");
+            }
+            jpeg_pos[0] = Clamp1<float>(raw_dc, -2047, 2047);
             auto overflow = MaskFromVec(Set(di16_full, 0));
             auto underflow = MaskFromVec(Set(di16_full, 0));
             for (int i = 0; i < 64; i += Lanes(di16_full)) {

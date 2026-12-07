@@ -131,7 +131,9 @@ struct DecompressArgs {
 
       cmdline->AddOptionFlag(
           'J', "reconstruct_jpeg",
-          "Losslessly reconstruct a JPEG if possible, and fail otherwise.",
+          "Losslessly reconstruct a JPEG if possible (exact bitstream if "
+          "reconstruction metadata is present, or exact DCT coefficients "
+          "otherwise), and fail otherwise.",
           &reconstruct_jpeg, &SetBooleanTrue, 1);
 
       opt_jpeg_quality_id = cmdline->AddOptionValue(
@@ -369,6 +371,7 @@ bool DecompressJxlReconstructJPEG(const jpegxl::tools::DecompressArgs& args,
                                   const std::vector<uint8_t>& compressed,
                                   void* runner,
                                   std::vector<uint8_t>* jpeg_bytes,
+                                  bool* is_exact,
                                   jpegxl::tools::SpeedStats* stats) {
   const double t0 = jxl::Now();
   jxl::extras::PackedPixelFile ppf;  // for JxlBasicInfo
@@ -377,7 +380,8 @@ bool DecompressJxlReconstructJPEG(const jpegxl::tools::DecompressArgs& args,
   dparams.runner = JxlThreadParallelRunner;
   dparams.runner_opaque = runner;
   if (!jxl::extras::DecodeImageJXL(compressed.data(), compressed.size(),
-                                   dparams, nullptr, &ppf, jpeg_bytes)) {
+                                   dparams, nullptr, &ppf, jpeg_bytes,
+                                   /*constraints=*/nullptr, is_exact)) {
     return false;
   }
   const double t1 = jxl::Now();
@@ -542,9 +546,10 @@ int main(int argc, const char* argv[]) {
   size_t num_reps = args.num_reps;
   if (!decode_to_pixels) {
     std::vector<uint8_t> bytes;
+    bool is_exact = false;
     for (size_t i = 0; i < num_reps; ++i) {
       if (!DecompressJxlReconstructJPEG(args, compressed, runner.get(), &bytes,
-                                        &stats)) {
+                                        &is_exact, &stats)) {
         if (bytes.empty()) {
           if (args.reconstruct_jpeg) {
             fprintf(stderr, "Error: could not decode losslessly to JPEG.\n");
@@ -562,7 +567,16 @@ int main(int argc, const char* argv[]) {
       }
     }
     if (!bytes.empty()) {
-      if (!args.quiet) cmdline.VerbosePrintf(0, "Reconstructed to JPEG.\n");
+      if (!args.quiet) {
+        if (is_exact) {
+          cmdline.VerbosePrintf(0, "Reconstructed to JPEG.\n");
+        } else {
+          cmdline.VerbosePrintf(
+              0,
+              "Reconstructed to JPEG (exact DCT coefficients, not "
+              "bit-exact).\n");
+        }
+      }
       if (!filename_out.empty() &&
           !jpegxl::tools::WriteFile(filename_out, bytes)) {
         return EXIT_FAILURE;

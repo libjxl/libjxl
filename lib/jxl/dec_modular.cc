@@ -442,6 +442,11 @@ Status ModularFrameDecoder::DecodeVarDCTDC(const FrameHeader& frame_header,
   size_t stream_id = ModularStreamId::VarDCTDC(group_id).ID(frame_dim);
   reader->Refill();
   size_t extra_precision = reader->ReadFixedBits<2>();
+  if (dec_state->is_synthetic_jpeg && extra_precision != 0) {
+    return JXL_FAILURE(
+        "Non-zero DC extra precision is not compatible with JPEG DCT "
+        "reconstruction");
+  }
   float mul = 1.0f / (1 << extra_precision);
   ModularOptions options;
   for (size_t c = 0; c < 3; c++) {

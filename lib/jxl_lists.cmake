@@ -108,6 +108,8 @@ set(JPEGXL_INTERNAL_DEC_JPEG_SOURCES
   jxl/jpeg/dec_jpeg_data_writer.h
   jxl/jpeg/dec_jpeg_output_chunk.h
   jxl/jpeg/dec_jpeg_serialization_state.h
+  jxl/jpeg/dec_jpeg_synthesize.cc
+  jxl/jpeg/dec_jpeg_synthesize.h
   jxl/jpeg/jpeg_data.cc
   jxl/jpeg/jpeg_data.h
 )

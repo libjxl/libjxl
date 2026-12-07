@@ -57,6 +57,7 @@ struct FuzzSpec {
   bool keep_orientation;
   bool decode_boxes;
   bool coalescing;
+  bool allow_jpeg_dct_reconstruction;
   // Used for random variation of chunk sizes, extra channels, ... to get
   uint32_t random_seed;
 };
@@ -98,12 +99,13 @@ bool DecodeJpegXl(const uint8_t* jxl, size_t size,
   std::exponential_distribution<> dis_streaming(kStreamingTargetNumberOfChunks);
 
   auto dec = JxlDecoderMake(memory_manager);
-  if (JXL_DEC_SUCCESS !=
-      JxlDecoderSubscribeEvents(
-          dec.get(), JXL_DEC_BASIC_INFO | JXL_DEC_COLOR_ENCODING |
-                         JXL_DEC_PREVIEW_IMAGE | JXL_DEC_FRAME |
-                         JXL_DEC_FULL_IMAGE | JXL_DEC_JPEG_RECONSTRUCTION |
-                         JXL_DEC_BOX)) {
+  int events = JXL_DEC_BASIC_INFO | JXL_DEC_COLOR_ENCODING |
+               JXL_DEC_PREVIEW_IMAGE | JXL_DEC_FRAME | JXL_DEC_FULL_IMAGE |
+               JXL_DEC_JPEG_RECONSTRUCTION | JXL_DEC_BOX;
+  if (spec.allow_jpeg_dct_reconstruction) {
+    events |= JXL_DEC_JPEG_DCT_RECONSTRUCTION;
+  }
+  if (JXL_DEC_SUCCESS != JxlDecoderSubscribeEvents(dec.get(), events)) {
     return false;
   }
   if (JXL_DEC_SUCCESS != JxlDecoderSetParallelRunner(dec.get(),
@@ -439,7 +441,8 @@ bool DecodeJpegXl(const uint8_t* jxl, size_t size,
           return false;
         }
       }
-    } else if (status == JXL_DEC_JPEG_RECONSTRUCTION) {
+    } else if (status == JXL_DEC_JPEG_RECONSTRUCTION ||
+               status == JXL_DEC_JPEG_DCT_RECONSTRUCTION) {
       // Do not check preview precedence here, since this event only declares
       // that JPEG is going to be decoded; though, when first byte of JPEG
       // arrives (JXL_DEC_JPEG_NEED_MORE_OUTPUT) it is certain that preview
@@ -579,6 +582,7 @@ int DoTestOneInput(const uint8_t* data, size_t size) {
   spec.output_endianness = static_cast<JxlEndianness>(getFlag(JXL_BIG_ENDIAN));
   spec.output_align = getFlag(16);
   spec.decode_boxes = getBoolFlag();
+  spec.allow_jpeg_dct_reconstruction = getBoolFlag();
 
   std::vector<uint8_t> pixels;
   std::vector<uint8_t> jpeg;
