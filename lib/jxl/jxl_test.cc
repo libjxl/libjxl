@@ -1811,6 +1811,148 @@ TEST(JxlTest, LosslessPNMRoundtrip) {
   }
 }
 
+TEST(JxlTest, RoundtripFastLosslessFromPixelFormat) {
+  ThreadPool* pool = nullptr;
+  // Width > AVX-512 SIMD width (32 lanes) and non-multiple of 8/16/32 so both
+  // SIMD loops and scalar tails are exercised.
+  constexpr size_t kWidth = 67;
+  constexpr size_t kHeight = 17;
+  constexpr uint16_t kBoundary16[] = {0,     1,     2,     255,   256,
+                                      32767, 32768, 32769, 65534, 65535};
+
+  for (uint32_t num_channels = 1; num_channels <= 4; ++num_channels) {
+    for (JxlEndianness endianness : {JXL_LITTLE_ENDIAN, JXL_BIG_ENDIAN}) {
+      for (uint32_t bitdepth = 1; bitdepth <= 16; ++bitdepth) {
+        if (bitdepth <= 8 && endianness == JXL_BIG_ENDIAN) continue;
+        const bool is_16bit = bitdepth > 8;
+        const uint32_t maxval = (1u << bitdepth) - 1;
+
+        TestImage t;
+        ASSERT_TRUE(t.SetDimensions(kWidth, kHeight));
+        ASSERT_TRUE(t.SetChannels(num_channels));
+        t.SetAllBitDepths(bitdepth).SetEndianness(endianness);
+        JXL_TEST_ASSIGN_OR_DIE(auto frame, t.AddFrame());
+        frame.ZeroFill();
+        t.ppf().input_bitdepth.type = JXL_BIT_DEPTH_FROM_PIXEL_FORMAT;
+
+        auto& in_img = t.ppf().frames[0].color;
+        auto* in_bytes = static_cast<uint8_t*>(in_img.pixels());
+        for (size_t y = 0; y < kHeight; ++y) {
+          uint8_t* row = in_bytes + y * in_img.stride;
+          for (size_t x = 0; x < kWidth; ++x) {
+            for (uint32_t c = 0; c < num_channels; ++c) {
+              const size_t idx = (y * kWidth + x) * num_channels + c;
+              if (!is_16bit) {
+                row[x * num_channels + c] = static_cast<uint8_t>(idx & 0xFF);
+              } else {
+                uint16_t v =
+                    (idx < sizeof(kBoundary16) / sizeof(kBoundary16[0]))
+                        ? kBoundary16[idx]
+                        : static_cast<uint16_t>((idx * 257 + c * 97) & 0xFFFF);
+                uint8_t* dst = row + (x * num_channels + c) * 2;
+                if (endianness == JXL_BIG_ENDIAN) {
+                  dst[0] = static_cast<uint8_t>(v >> 8);
+                  dst[1] = static_cast<uint8_t>(v & 0xFF);
+                } else {
+                  dst[0] = static_cast<uint8_t>(v & 0xFF);
+                  dst[1] = static_cast<uint8_t>(v >> 8);
+                }
+              }
+            }
+          }
+        }
+
+        JXLCompressParams cparams = test::CompressParamsForLossless();
+        cparams.AddOption(JXL_ENC_FRAME_SETTING_EFFORT, 1);  // kLightning
+
+        JXLDecompressParams dparams;
+        dparams.accepted_formats.push_back(in_img.format);
+        dparams.output_bitdepth.type = JXL_BIT_DEPTH_FROM_CODESTREAM;
+
+        PackedPixelFile ppf_out;
+        Roundtrip(t.ppf(), cparams, dparams, pool, &ppf_out);
+
+        ASSERT_EQ(ppf_out.frames.size(), 1u);
+        const auto& out_img = ppf_out.frames[0].color;
+        const auto* out_bytes = static_cast<const uint8_t*>(out_img.pixels());
+        for (size_t y = 0; y < kHeight; ++y) {
+          const uint8_t* in_row = in_bytes + y * in_img.stride;
+          const uint8_t* out_row = out_bytes + y * out_img.stride;
+          for (size_t x = 0; x < kWidth; ++x) {
+            for (uint32_t c = 0; c < num_channels; ++c) {
+              uint16_t raw = 0;
+              uint16_t got = 0;
+              if (!is_16bit) {
+                raw = in_row[x * num_channels + c];
+                got = out_row[x * num_channels + c];
+              } else {
+                const uint8_t* in_p = in_row + (x * num_channels + c) * 2;
+                const uint8_t* out_p = out_row + (x * num_channels + c) * 2;
+                if (endianness == JXL_BIG_ENDIAN) {
+                  raw = (static_cast<uint16_t>(in_p[0]) << 8) | in_p[1];
+                  got = (static_cast<uint16_t>(out_p[0]) << 8) | out_p[1];
+                } else {
+                  raw = in_p[0] | (static_cast<uint16_t>(in_p[1]) << 8);
+                  got = out_p[0] | (static_cast<uint16_t>(out_p[1]) << 8);
+                }
+              }
+              uint16_t expected = raw;
+              if (bitdepth < 8) {
+                expected = static_cast<uint16_t>(
+                    (static_cast<uint32_t>(raw) * maxval + 127u) / 255u);
+              } else if (bitdepth > 8 && bitdepth < 16) {
+                expected = static_cast<uint16_t>(
+                    (static_cast<uint32_t>(raw) * maxval + 32767u) / 65535u);
+              }
+              ASSERT_EQ(got, expected)
+                  << "Mismatch at bitdepth=" << bitdepth
+                  << " channels=" << num_channels
+                  << " big_endian=" << (endianness == JXL_BIG_ENDIAN)
+                  << " (x=" << x << ", y=" << y << ", c=" << c << ")"
+                  << " raw=" << raw;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Verify clean fallback to effort 2 when alpha bit depth differs from color.
+  {
+    TestImage t;
+    ASSERT_TRUE(t.SetDimensions(37u, 19u));
+    ASSERT_TRUE(t.SetChannels(4));
+    t.SetAllBitDepths(5);
+    t.ppf().info.alpha_bits = 1;
+    JXL_TEST_ASSIGN_OR_DIE(auto frame, t.AddFrame());
+    frame.ZeroFill();
+    t.ppf().input_bitdepth.type = JXL_BIT_DEPTH_FROM_PIXEL_FORMAT;
+    auto& in_img = t.ppf().frames[0].color;
+    auto* in_bytes = static_cast<uint8_t*>(in_img.pixels());
+    for (size_t y = 0; y < 19; ++y) {
+      uint8_t* row = in_bytes + y * in_img.stride;
+      for (size_t x = 0; x < 37 * 4; ++x) {
+        row[x] = static_cast<uint8_t>((y * 37 * 4 + x) & 0xFF);
+      }
+    }
+
+    JXLCompressParams cparams_e1 = test::CompressParamsForLossless();
+    cparams_e1.AddOption(JXL_ENC_FRAME_SETTING_EFFORT, 1);
+    JXLCompressParams cparams_e2 = test::CompressParamsForLossless();
+    cparams_e2.AddOption(JXL_ENC_FRAME_SETTING_EFFORT, 2);
+
+    JXLDecompressParams dparams;
+    dparams.accepted_formats.push_back(t.ppf().frames[0].color.format);
+    dparams.output_bitdepth.type = JXL_BIT_DEPTH_FROM_CODESTREAM;
+
+    PackedPixelFile ppf_e1;
+    PackedPixelFile ppf_e2;
+    Roundtrip(t.ppf(), cparams_e1, dparams, pool, &ppf_e1);
+    Roundtrip(t.ppf(), cparams_e2, dparams, pool, &ppf_e2);
+    ASSERT_TRUE(test::SamePixels(ppf_e1, ppf_e2));
+  }
+}
+
 class JxlTest : public ::testing::TestWithParam<const char*> {};
 
 TEST_P(JxlTest, LosslessSmallFewColors) {
