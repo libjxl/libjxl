@@ -2697,12 +2697,22 @@ TEST(EncodeTest, LossyVarDCTExtremeFloat32Test) {
   }
   for (JxlTransferFunction tf :
        {JXL_TRANSFER_FUNCTION_LINEAR, JXL_TRANSFER_FUNCTION_SRGB,
-        JXL_TRANSFER_FUNCTION_709, JXL_TRANSFER_FUNCTION_PQ,
-        JXL_TRANSFER_FUNCTION_HLG, JXL_TRANSFER_FUNCTION_DCI,
-        JXL_TRANSFER_FUNCTION_GAMMA}) {
+        JXL_TRANSFER_FUNCTION_PQ, JXL_TRANSFER_FUNCTION_HLG}) {
     EXPECT_EQ(JXL_ENC_ERROR,
               try_encode(JXL_COLOR_SPACE_RGB, tf, extreme_rgb,
                          /*lossless=*/false, /*patches=*/1, /*effort=*/7));
+  }
+  // 709, DCI, and GAMMA are linearized through the CMS backend: skcms overflows
+  // +/-FLT_MAX to Inf/NaN (returning JXL_ENC_ERROR), whereas lcms2 clamps
+  // out-of-range float inputs to finite values and succeeds cleanly.
+  for (JxlTransferFunction tf :
+       {JXL_TRANSFER_FUNCTION_709, JXL_TRANSFER_FUNCTION_DCI,
+        JXL_TRANSFER_FUNCTION_GAMMA}) {
+    const JxlEncoderStatus status =
+        try_encode(JXL_COLOR_SPACE_RGB, tf, extreme_rgb,
+                   /*lossless=*/false, /*patches=*/1, /*effort=*/7);
+    EXPECT_TRUE(status == JXL_ENC_ERROR || status == JXL_ENC_SUCCESS)
+        << "status=" << status << " tf=" << tf;
   }
 
   // Non-finite linear inputs (NaN / +/-Inf) fail cleanly in lossy VarDCT
