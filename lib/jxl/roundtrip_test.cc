@@ -1500,9 +1500,10 @@ JXL_TRANSCODE_JPEG_TEST(RoundtripTest,
     VerifyExactDCTMatch(orig, recon);
   }
 
-  // 2. Extreme DC diff (|dc_diff| = 3000 -> dc_nbits == 12) and extreme AC
-  // (|AC| = 1500 -> ac_nbits == 11), exercising the SOF2 progressive fallback.
-  {
+  // 2. Extreme DC diff (|dc_diff| = 4094 -> dc_nbits == 12) and extreme AC
+  // (|AC| = 2047 -> ac_nbits == 11), exercising the SOF2 progressive fallback
+  // with both (dc_al=1, ac_al=1) and (dc_al=0, ac_al=1).
+  for (bool extreme_dc : {true, false}) {
     jxl::jpeg::JPEGData jpg;
     ASSERT_TRUE(jxl::jpeg::ReadJpeg(gray_src.data(), gray_src.size(),
                                     jxl::jpeg::JpegReadMode::kReadAll, &jpg));
@@ -1511,11 +1512,11 @@ JXL_TRANSCODE_JPEG_TEST(RoundtripTest,
     jpg.components[0].width_in_blocks = 2;
     jpg.components[0].height_in_blocks = 1;
     jpg.components[0].coeffs.assign(2 * 64, 0);
-    jpg.components[0].coeffs[0] = -1500;
-    jpg.components[0].coeffs[1] = 1500;
+    jpg.components[0].coeffs[0] = extreme_dc ? -2047 : 10;
+    jpg.components[0].coeffs[1] = 2047;
     jpg.components[0].coeffs[2] = -1025;
-    jpg.components[0].coeffs[64 + 0] = 1500;
-    jpg.components[0].coeffs[64 + 8] = -1500;
+    jpg.components[0].coeffs[64 + 0] = extreme_dc ? 2047 : -10;
+    jpg.components[0].coeffs[64 + 8] = -2047;
     jpg.quant[0].precision = 0;
     jpg.quant[0].values.fill(1);
     // Build complete valid DC (0..11) and AC (0..255) Huffman tables so

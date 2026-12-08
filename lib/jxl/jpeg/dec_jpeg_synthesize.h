@@ -42,10 +42,11 @@ Status PopulateSyntheticQuantTables(const int* qtable, const float* dc_quant,
                                     JPEGData* jpeg_data);
 
 // Finalizes a synthetic JPEGData after DCT coefficients have been decoded:
-// normalizes sampling factors, validates coefficient ranges, builds optimal
-// 16-bit Huffman tables and scan structure (baseline/extended sequential, or
-// progressive if needed for out-of-gamut coefficient magnitudes), and appends
-// color-space / ICC / Exif / XMP APP markers and `marker_order`.
+// normalizes sampling factors, validates coefficient ranges, attaches fixed
+// Huffman tables (ITU-T T.81 Annex K for baseline/extended sequential, plus a
+// uniform 256-symbol AC table in progressive SOF2 when needed for out-of-gamut
+// coefficient magnitudes) and scan descriptors, and appends color-space / ICC /
+// Exif / XMP APP markers and `marker_order`.
 Status FinalizeSyntheticJPEGData(const ImageMetadata& metadata,
                                  ColorTransform color_transform,
                                  const std::vector<uint8_t>& exif_box,

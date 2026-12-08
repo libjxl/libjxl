@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -38,128 +37,103 @@ namespace jpeg {
 namespace {
 
 constexpr size_t kMaxAppSegmentPayload = 65533;
+constexpr int32_t kMaxDCCoeffAbs = 2047;
 constexpr int kMaxBaselineDCNbits = 11;
 constexpr int kMaxBaselineACNbits = 10;
 constexpr int kMaxProgressiveDCNbits = 12;
 constexpr int kMaxProgressiveACNbits = 12;
-constexpr uint32_t kMaxEobRun = 0x7FFF;
 
-int ValueNBits(int32_t val) {
-  uint32_t abs_val = static_cast<uint32_t>(val < 0 ? -val : val);
-  return abs_val == 0 ? 0 : (FloorLog2Nonzero<uint32_t>(abs_val) + 1);
+int ValueNBits(int32_t abs_val) {
+  return abs_val == 0
+             ? 0
+             : (FloorLog2Nonzero<uint32_t>(static_cast<uint32_t>(abs_val)) + 1);
 }
 
-// Builds an optimal length-limited (<= 16 bits) canonical JPEG Huffman code
-// table per ITU-T T.81 Annex K.2 (Figures K.1, K.2, K.3). Includes the
-// sentinel pseudo-symbol `kJpegHuffmanAlphabetSize` (256) at the end of
-// `values` and in `counts[max_length]` as expected by `dec_jpeg_data_writer`.
-Status BuildOptimalHuffmanCode(const uint64_t* symbol_counts,
-                               size_t alphabet_size, int slot_id, bool is_last,
-                               JPEGHuffmanCode* out) {
-  constexpr size_t kMaxSymbols = kJpegHuffmanAlphabetSize + 1;  // 257
-  JXL_ENSURE(alphabet_size <= kJpegHuffmanAlphabetSize);
+// Standard 8-bit JPEG Huffman tables from ITU-T T.81 Annex K (Tables K.3–K.6).
+constexpr uint8_t kAnnexKLumaDCBits[kJpegHuffmanMaxBitLength] = {
+    0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0};
+constexpr uint8_t kAnnexKChromaDCBits[kJpegHuffmanMaxBitLength] = {
+    0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0};
+constexpr uint8_t kAnnexKDCVals[kJpegDCAlphabetSize] = {0, 1, 2, 3, 4,  5,
+                                                        6, 7, 8, 9, 10, 11};
 
-  uint64_t freq[kMaxSymbols] = {};
-  int16_t codesize[kMaxSymbols] = {};
-  int16_t others[kMaxSymbols];
-  std::fill(std::begin(others), std::end(others), int16_t{-1});
+constexpr uint8_t kAnnexKLumaACBits[kJpegHuffmanMaxBitLength] = {
+    0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d};
+constexpr uint8_t kAnnexKLumaACVals[] = {
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06,
+    0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
+    0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72,
+    0x82, 0x09, 0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45,
+    0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
+    0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75,
+    0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+    0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3,
+    0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6,
+    0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9,
+    0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+    0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4,
+    0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa};
 
-  size_t num_used = 0;
-  for (size_t i = 0; i < alphabet_size; ++i) {
-    if (symbol_counts[i] > 0) {
-      freq[i] = symbol_counts[i];
-      ++num_used;
-    }
-  }
-  if (num_used == 0) {
-    freq[0] = 1;
-    ++num_used;
-  }
-  // Reserve the all-1s codeword via pseudo-symbol 256.
-  freq[kJpegHuffmanAlphabetSize] = 1;
+constexpr uint8_t kAnnexKChromaACBits[kJpegHuffmanMaxBitLength] = {
+    0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77};
+constexpr uint8_t kAnnexKChromaACVals[] = {
+    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41,
+    0x51, 0x07, 0x61, 0x71, 0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91,
+    0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0, 0x15, 0x62, 0x72, 0xd1,
+    0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
+    0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44,
+    0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
+    0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74,
+    0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a,
+    0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4,
+    0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
+    0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda,
+    0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf2, 0xf3, 0xf4,
+    0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa};
 
-  // Figure K.1: compute unlimited Huffman code lengths.
-  for (;;) {
-    int c1 = -1;
-    uint64_t v1 = std::numeric_limits<uint64_t>::max();
-    for (int i = 0; i < static_cast<int>(kMaxSymbols); ++i) {
-      if (freq[i] != 0 && freq[i] <= v1) {
-        v1 = freq[i];
-        c1 = i;
-      }
-    }
-    int c2 = -1;
-    uint64_t v2 = std::numeric_limits<uint64_t>::max();
-    for (int i = 0; i < static_cast<int>(kMaxSymbols); ++i) {
-      if (freq[i] != 0 && i != c1 && freq[i] <= v2) {
-        v2 = freq[i];
-        c2 = i;
-      }
-    }
-    if (c2 < 0) break;
-
-    freq[c1] += freq[c2];
-    freq[c2] = 0;
-
-    ++codesize[c1];
-    while (others[c1] >= 0) {
-      c1 = others[c1];
-      ++codesize[c1];
-    }
-    others[c1] = static_cast<int16_t>(c2);
-    ++codesize[c2];
-    while (others[c2] >= 0) {
-      c2 = others[c2];
-      ++codesize[c2];
-    }
-  }
-
-  // Figure K.2: count number of symbols of each code length.
-  uint16_t bits[kMaxSymbols + 1] = {};
-  for (size_t i = 0; i < kMaxSymbols; ++i) {
-    if (codesize[i] > 0) {
-      JXL_ENSURE(codesize[i] <= static_cast<int>(kMaxSymbols));
-      ++bits[codesize[i]];
-    }
-  }
-
-  // Figure K.3: enforce maximum code length of 16 bits.
-  for (int i = static_cast<int>(kMaxSymbols);
-       i > static_cast<int>(kJpegHuffmanMaxBitLength); --i) {
-    while (bits[i] > 0) {
-      int j = i - 2;
-      while (j > 0 && bits[j] == 0) --j;
-      JXL_ENSURE(j > 0);
-      bits[i] -= 2;
-      bits[i - 1] += 1;
-      bits[j + 1] += 2;
-      bits[j] -= 1;
-    }
-  }
-
-  out->counts.fill(0);
-  out->values.fill(0);
-  out->slot_id = slot_id;
-  out->is_last = is_last;
+// Populates `out` from standard canonical JPEG DHT lengths and values, adding
+// the sentinel pseudo-symbol `kJpegHuffmanAlphabetSize` (256) at `max_len` as
+// required by `dec_jpeg_data_writer`.
+void AppendFixedHuffmanCode(const uint8_t bits[kJpegHuffmanMaxBitLength],
+                            const uint8_t* vals, size_t num_vals, int slot_id,
+                            bool is_last, JPEGData* jpeg_data) {
+  jpeg_data->huffman_code.emplace_back();
+  JPEGHuffmanCode& out = jpeg_data->huffman_code.back();
+  out.counts.fill(0);
+  out.values.fill(0);
+  out.slot_id = slot_id;
+  out.is_last = is_last;
+  size_t max_len = 0;
   for (size_t l = 1; l <= kJpegHuffmanMaxBitLength; ++l) {
-    out->counts[l] = bits[l];
+    out.counts[l] = bits[l - 1];
+    if (bits[l - 1] != 0) max_len = l;
   }
+  ++out.counts[max_len];
+  for (size_t i = 0; i < num_vals; ++i) {
+    out.values[i] = vals[i];
+  }
+  out.values[num_vals] = kJpegHuffmanAlphabetSize;
+}
 
-  // Assign real symbols in increasing order of unlimited code length (and
-  // ascending symbol value on ties) so frequent symbols get shorter codes.
-  std::vector<std::pair<int, uint32_t>> syms;
-  syms.reserve(num_used);
-  for (size_t i = 0; i < alphabet_size; ++i) {
-    if (codesize[i] > 0) {
-      syms.emplace_back(codesize[i], static_cast<uint32_t>(i));
-    }
+// Appends a complete canonical Huffman table covering all 256 AC symbols
+// (0x00..0xFF) plus sentinel 256: EOB (0x00) gets a 1-bit code and 0x01..0xFF
+// plus sentinel get 9-bit codes (1/2 + 256/512 = 1). Shared across all
+// progressive AC scans (first scans and refinements) in a single DHT marker.
+void AppendAllSymbolsACCode(int slot_id, bool is_last, JPEGData* jpeg_data) {
+  jpeg_data->huffman_code.emplace_back();
+  JPEGHuffmanCode& out = jpeg_data->huffman_code.back();
+  out.counts.fill(0);
+  out.values.fill(0);
+  out.slot_id = slot_id;
+  out.is_last = is_last;
+  out.counts[1] = 1;
+  out.counts[9] = 256;
+  for (uint32_t i = 0; i < kJpegHuffmanAlphabetSize; ++i) {
+    out.values[i] = i;
   }
-  std::sort(syms.begin(), syms.end());
-  for (size_t i = 0; i < syms.size(); ++i) {
-    out->values[i] = syms[i].second;
-  }
-  out->values[syms.size()] = kJpegHuffmanAlphabetSize;
-  return true;
+  out.values[kJpegHuffmanAlphabetSize] = kJpegHuffmanAlphabetSize;
 }
 
 void AppendAppMarker(uint8_t marker, const uint8_t* payload,
@@ -276,150 +250,6 @@ void AppendIccProfile(const std::vector<uint8_t>& icc, JPEGData* jpeg_data) {
     AppendAppMarker(kApp2, payload.data(), payload.size(), jpeg_data);
     offset += chunk_len;
   }
-}
-
-void CountSequentialBlockSymbols(const coeff_t* coeffs, coeff_t* last_dc,
-                                 uint64_t* dc_counts, uint64_t* ac_counts,
-                                 int* max_dc_nbits, int* max_ac_nbits) {
-  const int32_t dc_diff =
-      static_cast<int32_t>(coeffs[0]) - static_cast<int32_t>(*last_dc);
-  *last_dc = coeffs[0];
-  const int dc_nbits = ValueNBits(dc_diff);
-  *max_dc_nbits = std::max(*max_dc_nbits, dc_nbits);
-  if (dc_nbits < kJpegDCAlphabetSize) {
-    ++dc_counts[dc_nbits];
-  }
-
-  int r = 0;
-  for (size_t k = 1; k < kDCTBlockSize; ++k) {
-    const int32_t coeff = coeffs[kJPEGNaturalOrder[k]];
-    if (coeff == 0) {
-      ++r;
-    } else {
-      while (r > 15) {
-        ++ac_counts[0xF0];
-        r -= 16;
-      }
-      const int ac_nbits = ValueNBits(coeff);
-      *max_ac_nbits = std::max(*max_ac_nbits, ac_nbits);
-      if (ac_nbits <= 15) {
-        ++ac_counts[(r << 4) + ac_nbits];
-      }
-      r = 0;
-    }
-  }
-  if (r > 0) {
-    ++ac_counts[0x00];
-  }
-}
-
-void FlushEobRunCount(uint32_t* eob_run, uint64_t* ac_counts) {
-  if (*eob_run > 0) {
-    const int nbits = FloorLog2Nonzero<uint32_t>(*eob_run);
-    ++ac_counts[nbits << 4];
-    *eob_run = 0;
-  }
-}
-
-void CountProgressiveACFirstScan(const JPEGData& jpg, const JPEGScanInfo& scan,
-                                 uint64_t* ac_counts) {
-  int mcus_per_row = 0;
-  int mcu_rows = 0;
-  jpg.CalculateMcuSize(scan, &mcus_per_row, &mcu_rows);
-  const JPEGComponent& comp = jpg.components[scan.components[0].comp_idx];
-  const int al = static_cast<int>(scan.Al);
-  uint32_t eob_run = 0;
-
-  for (int by = 0; by < mcu_rows; ++by) {
-    for (int bx = 0; bx < mcus_per_row; ++bx) {
-      const size_t block_idx = static_cast<size_t>(by) * comp.width_in_blocks +
-                               static_cast<size_t>(bx);
-      const coeff_t* coeffs = &comp.coeffs[block_idx << 6];
-      int r = 0;
-      for (int k = static_cast<int>(scan.Ss); k <= static_cast<int>(scan.Se);
-           ++k) {
-        const uint32_t abs_val =
-            static_cast<uint32_t>(std::abs(coeffs[kJPEGNaturalOrder[k]])) >> al;
-        if (abs_val == 0) {
-          ++r;
-          continue;
-        }
-        FlushEobRunCount(&eob_run, ac_counts);
-        while (r > 15) {
-          ++ac_counts[0xF0];
-          r -= 16;
-        }
-        const int nbits = FloorLog2Nonzero<uint32_t>(abs_val) + 1;
-        ++ac_counts[(r << 4) + nbits];
-        r = 0;
-      }
-      if (r > 0) {
-        ++eob_run;
-        if (eob_run == kMaxEobRun) {
-          FlushEobRunCount(&eob_run, ac_counts);
-        }
-      }
-    }
-  }
-  FlushEobRunCount(&eob_run, ac_counts);
-}
-
-void CountProgressiveACRefineScan(const JPEGData& jpg, const JPEGScanInfo& scan,
-                                  uint64_t* ac_counts) {
-  int mcus_per_row = 0;
-  int mcu_rows = 0;
-  jpg.CalculateMcuSize(scan, &mcus_per_row, &mcu_rows);
-  const JPEGComponent& comp = jpg.components[scan.components[0].comp_idx];
-  const int al = static_cast<int>(scan.Al);
-  const int ss = static_cast<int>(scan.Ss);
-  const int se = static_cast<int>(scan.Se);
-  uint32_t eob_run = 0;
-
-  for (int by = 0; by < mcu_rows; ++by) {
-    for (int bx = 0; bx < mcus_per_row; ++bx) {
-      const size_t block_idx = static_cast<size_t>(by) * comp.width_in_blocks +
-                               static_cast<size_t>(bx);
-      const coeff_t* coeffs = &comp.coeffs[block_idx << 6];
-      int abs_values[kDCTBlockSize];
-      int eob = 0;
-      for (int k = ss; k <= se; ++k) {
-        const coeff_t abs_val = std::abs(coeffs[kJPEGNaturalOrder[k]]);
-        abs_values[k] = abs_val >> al;
-        if (abs_values[k] == 1) {
-          eob = k;
-        }
-      }
-      int r = 0;
-      bool has_ref = false;
-      for (int k = ss; k <= se; ++k) {
-        if (abs_values[k] == 0) {
-          ++r;
-          continue;
-        }
-        while (r > 15 && k <= eob) {
-          FlushEobRunCount(&eob_run, ac_counts);
-          ++ac_counts[0xF0];
-          r -= 16;
-          has_ref = false;
-        }
-        if (abs_values[k] > 1) {
-          has_ref = true;
-          continue;
-        }
-        FlushEobRunCount(&eob_run, ac_counts);
-        ++ac_counts[(r << 4) + 1];
-        has_ref = false;
-        r = 0;
-      }
-      if (r > 0 || has_ref) {
-        ++eob_run;
-        if (eob_run == kMaxEobRun) {
-          FlushEobRunCount(&eob_run, ac_counts);
-        }
-      }
-    }
-  }
-  FlushEobRunCount(&eob_run, ac_counts);
 }
 
 }  // namespace
@@ -619,8 +449,10 @@ Status FinalizeSyntheticJPEGData(const ImageMetadata& metadata,
     }
   }
 
-  // 3. Build sequential interleaved scan descriptor and gather symbol
-  // statistics + coefficient magnitude bounds.
+  // 3. Build sequential interleaved scan descriptor and measure coefficient
+  // magnitude bounds.
+  const bool use_chroma_tables =
+      (num_components > 1 && color_transform != ColorTransform::kNone);
   JPEGScanInfo seq_scan;
   seq_scan.Ss = 0;
   seq_scan.Se = 63;
@@ -628,8 +460,7 @@ Status FinalizeSyntheticJPEGData(const ImageMetadata& metadata,
   seq_scan.Al = 0;
   seq_scan.num_components = static_cast<uint32_t>(num_components);
   for (size_t c = 0; c < num_components; ++c) {
-    // Baseline SOF0 allows at most 2 DC and 2 AC tables (indices 0 and 1).
-    uint32_t tbl = (c == 0) ? 0 : 1;
+    uint32_t tbl = (use_chroma_tables && c > 0) ? 1 : 0;
     seq_scan.components[c] = {static_cast<uint32_t>(c), tbl, tbl};
   }
 
@@ -637,21 +468,16 @@ Status FinalizeSyntheticJPEGData(const ImageMetadata& metadata,
   int mcu_rows = 0;
   jpeg_data->CalculateMcuSize(seq_scan, &mcus_per_row, &mcu_rows);
 
-  uint64_t dc_counts[2][kJpegDCAlphabetSize] = {};
-  std::vector<uint64_t> ac_counts_storage(2 * kJpegHuffmanAlphabetSize, 0);
-  uint64_t* ac_counts[2] = {
-      ac_counts_storage.data(),
-      ac_counts_storage.data() + kJpegHuffmanAlphabetSize};
   coeff_t last_dc[3] = {};
-  int max_dc_nbits = 0;
-  int max_ac_nbits = 0;
+  int32_t max_dc_abs = 0;
+  int32_t max_dc_diff_abs = 0;
+  int32_t max_ac_abs = 0;
   const bool is_interleaved = (num_components > 1);
 
   for (int mcu_y = 0; mcu_y < mcu_rows; ++mcu_y) {
     for (int mcu_x = 0; mcu_x < mcus_per_row; ++mcu_x) {
       for (size_t i = 0; i < num_components; ++i) {
         const JPEGComponent& comp = jpeg_data->components[i];
-        const size_t tbl = seq_scan.components[i].dc_tbl_idx;
         const int n_blocks_y = is_interleaved ? comp.v_samp_factor : 1;
         const int n_blocks_x = is_interleaved ? comp.h_samp_factor : 1;
         for (int iy = 0; iy < n_blocks_y; ++iy) {
@@ -661,48 +487,69 @@ Status FinalizeSyntheticJPEGData(const ImageMetadata& metadata,
             JXL_ENSURE(by < comp.height_in_blocks && bx < comp.width_in_blocks);
             const size_t block_idx = by * comp.width_in_blocks + bx;
             const coeff_t* coeffs = &comp.coeffs[block_idx << 6];
-            CountSequentialBlockSymbols(coeffs, &last_dc[i], dc_counts[tbl],
-                                        ac_counts[tbl], &max_dc_nbits,
-                                        &max_ac_nbits);
+            const int32_t dc = static_cast<int32_t>(coeffs[0]);
+            const int32_t dc_diff = dc - static_cast<int32_t>(last_dc[i]);
+            last_dc[i] = coeffs[0];
+            max_dc_abs = std::max(max_dc_abs, std::abs(dc));
+            max_dc_diff_abs = std::max(max_dc_diff_abs, std::abs(dc_diff));
+            for (size_t k = 1; k < kDCTBlockSize; ++k) {
+              max_ac_abs = std::max(max_ac_abs,
+                                    std::abs(static_cast<int32_t>(coeffs[k])));
+            }
           }
         }
       }
     }
   }
 
-  if (max_dc_nbits > kMaxProgressiveDCNbits ||
+  const int max_dc_nbits = ValueNBits(max_dc_diff_abs);
+  const int max_ac_nbits = ValueNBits(max_ac_abs);
+  if (max_dc_abs > kMaxDCCoeffAbs || max_dc_nbits > kMaxProgressiveDCNbits ||
       max_ac_nbits > kMaxProgressiveACNbits) {
     return JXL_FAILURE(
         "JPEG DCT coefficient magnitudes out of 8-bit JPEG range "
-        "(dc_nbits=%d, ac_nbits=%d)",
-        max_dc_nbits, max_ac_nbits);
+        "(dc_abs=%d, dc_nbits=%d, ac_nbits=%d)",
+        max_dc_abs, max_dc_nbits, max_ac_nbits);
   }
-
-  const size_t num_tables = (num_components == 1) ? 1 : 2;
 
   if (max_dc_nbits <= kMaxBaselineDCNbits &&
       max_ac_nbits <= kMaxBaselineACNbits) {
-    // Standard Baseline (SOF0) or Extended Sequential (SOF1 for 16-bit DQT).
+    // Standard Baseline (SOF0) or Extended Sequential (SOF1 for 16-bit DQT)
+    // using ITU-T T.81 Annex K fixed tables.
     jpeg_data->marker_order.push_back(has_16bit_quant ? 0xC1 : 0xC0);
-
-    jpeg_data->huffman_code.resize(num_tables * 2);
-    for (size_t t = 0; t < num_tables; ++t) {
-      JXL_RETURN_IF_ERROR(BuildOptimalHuffmanCode(
-          dc_counts[t], kJpegDCAlphabetSize, static_cast<int>(t),
-          /*is_last=*/false, &jpeg_data->huffman_code[t * 2]));
-      JXL_RETURN_IF_ERROR(BuildOptimalHuffmanCode(
-          ac_counts[t], kJpegHuffmanAlphabetSize, static_cast<int>(0x10 | t),
-          /*is_last=*/(t + 1 == num_tables),
-          &jpeg_data->huffman_code[t * 2 + 1]));
+    AppendFixedHuffmanCode(kAnnexKLumaDCBits, kAnnexKDCVals,
+                           sizeof(kAnnexKDCVals), 0x00, /*is_last=*/false,
+                           jpeg_data);
+    AppendFixedHuffmanCode(kAnnexKLumaACBits, kAnnexKLumaACVals,
+                           sizeof(kAnnexKLumaACVals), 0x10,
+                           /*is_last=*/!use_chroma_tables, jpeg_data);
+    if (use_chroma_tables) {
+      AppendFixedHuffmanCode(kAnnexKChromaDCBits, kAnnexKDCVals,
+                             sizeof(kAnnexKDCVals), 0x01, /*is_last=*/false,
+                             jpeg_data);
+      AppendFixedHuffmanCode(kAnnexKChromaACBits, kAnnexKChromaACVals,
+                             sizeof(kAnnexKChromaACVals), 0x11,
+                             /*is_last=*/true, jpeg_data);
     }
     jpeg_data->marker_order.push_back(0xC4);
     jpeg_data->scan_info.push_back(seq_scan);
     jpeg_data->marker_order.push_back(0xDA);
   } else {
     // Progressive fallback (SOF2) so out-of-gamut DC diffs (dc_nbits == 12) or
-    // AC magnitudes (ac_nbits in {11, 12}) remain ITU-T T.81 compliant via
-    // successive approximation.
+    // AC magnitudes (ac_nbits in {11, 12}, covering |AC| up to 4095) remain
+    // ITU-T T.81 compliant via successive approximation. One DHT marker with
+    // Annex K DC tables and a complete 256-symbol AC table serves all scans.
     jpeg_data->marker_order.push_back(0xC2);
+    AppendFixedHuffmanCode(kAnnexKLumaDCBits, kAnnexKDCVals,
+                           sizeof(kAnnexKDCVals), 0x00, /*is_last=*/false,
+                           jpeg_data);
+    if (use_chroma_tables) {
+      AppendFixedHuffmanCode(kAnnexKChromaDCBits, kAnnexKDCVals,
+                             sizeof(kAnnexKDCVals), 0x01, /*is_last=*/false,
+                             jpeg_data);
+    }
+    AppendAllSymbolsACCode(0x10, /*is_last=*/true, jpeg_data);
+    jpeg_data->marker_order.push_back(0xC4);
 
     const uint32_t dc_al = (max_dc_nbits > kMaxBaselineDCNbits) ? 1 : 0;
     const uint32_t ac_al =
@@ -710,59 +557,16 @@ Status FinalizeSyntheticJPEGData(const ImageMetadata& metadata,
             ? static_cast<uint32_t>(max_ac_nbits - kMaxBaselineACNbits)
             : 0;
 
-    // Interleaved DC first scan (Ah = 0, Al = dc_al).
-    JPEGScanInfo dc_scan;
-    dc_scan.Ss = 0;
+    // Interleaved DC first scan (|dc| <= 2047 guarantees |(a>>1)-(b>>1)| <=
+    // 2047 when dc_al == 1, so dc_nbits <= 11).
+    JPEGScanInfo dc_scan = seq_scan;
     dc_scan.Se = 0;
-    dc_scan.Ah = 0;
     dc_scan.Al = dc_al;
-    dc_scan.num_components = static_cast<uint32_t>(num_components);
     for (size_t c = 0; c < num_components; ++c) {
-      uint32_t tbl = (c == 0) ? 0 : 1;
-      dc_scan.components[c] = {static_cast<uint32_t>(c), tbl, 0};
+      dc_scan.components[c].ac_tbl_idx = 0;
     }
-
-    uint64_t prog_dc_counts[2][kJpegDCAlphabetSize] = {};
-    coeff_t prog_last_dc[3] = {};
-    for (int mcu_y = 0; mcu_y < mcu_rows; ++mcu_y) {
-      for (int mcu_x = 0; mcu_x < mcus_per_row; ++mcu_x) {
-        for (size_t i = 0; i < num_components; ++i) {
-          const JPEGComponent& comp = jpeg_data->components[i];
-          const size_t tbl = dc_scan.components[i].dc_tbl_idx;
-          const int n_blocks_y = is_interleaved ? comp.v_samp_factor : 1;
-          const int n_blocks_x = is_interleaved ? comp.h_samp_factor : 1;
-          for (int iy = 0; iy < n_blocks_y; ++iy) {
-            for (int ix = 0; ix < n_blocks_x; ++ix) {
-              const size_t by = static_cast<size_t>(mcu_y * n_blocks_y + iy);
-              const size_t bx = static_cast<size_t>(mcu_x * n_blocks_x + ix);
-              const size_t block_idx = by * comp.width_in_blocks + bx;
-              const coeff_t dc_val =
-                  static_cast<coeff_t>(comp.coeffs[block_idx << 6] >> dc_al);
-              const int32_t diff = static_cast<int32_t>(dc_val) -
-                                   static_cast<int32_t>(prog_last_dc[i]);
-              prog_last_dc[i] = dc_val;
-              const int nbits = ValueNBits(diff);
-              if (nbits >= kJpegDCAlphabetSize) {
-                return JXL_FAILURE("Progressive DC diff out of range");
-              }
-              ++prog_dc_counts[tbl][nbits];
-            }
-          }
-        }
-      }
-    }
-
-    for (size_t t = 0; t < num_tables; ++t) {
-      jpeg_data->huffman_code.emplace_back();
-      JXL_RETURN_IF_ERROR(BuildOptimalHuffmanCode(
-          prog_dc_counts[t], kJpegDCAlphabetSize, static_cast<int>(t),
-          /*is_last=*/(t + 1 == num_tables), &jpeg_data->huffman_code.back()));
-    }
-    jpeg_data->marker_order.push_back(0xC4);
     jpeg_data->scan_info.push_back(dc_scan);
     jpeg_data->marker_order.push_back(0xDA);
-
-    // Optional DC refinement scan (Ah = 1, Al = 0; emits raw bits, no DHT).
     if (dc_al == 1) {
       JPEGScanInfo dc_ref_scan = dc_scan;
       dc_ref_scan.Ah = 1;
@@ -772,7 +576,6 @@ Status FinalizeSyntheticJPEGData(const ImageMetadata& metadata,
     }
 
     // Non-interleaved AC scans per component (first scan + refinements).
-    std::vector<uint64_t> scan_ac_counts(kJpegHuffmanAlphabetSize);
     for (size_t c = 0; c < num_components; ++c) {
       JPEGScanInfo ac_scan;
       ac_scan.Ss = 1;
@@ -781,29 +584,12 @@ Status FinalizeSyntheticJPEGData(const ImageMetadata& metadata,
       ac_scan.Al = ac_al;
       ac_scan.num_components = 1;
       ac_scan.components[0] = {static_cast<uint32_t>(c), 0, 0};
-
-      std::fill(scan_ac_counts.begin(), scan_ac_counts.end(), 0);
-      CountProgressiveACFirstScan(*jpeg_data, ac_scan, scan_ac_counts.data());
-      jpeg_data->huffman_code.emplace_back();
-      JXL_RETURN_IF_ERROR(BuildOptimalHuffmanCode(
-          scan_ac_counts.data(), kJpegHuffmanAlphabetSize, 0x10,
-          /*is_last=*/true, &jpeg_data->huffman_code.back()));
-      jpeg_data->marker_order.push_back(0xC4);
       jpeg_data->scan_info.push_back(ac_scan);
       jpeg_data->marker_order.push_back(0xDA);
-
       for (int al = static_cast<int>(ac_al) - 1; al >= 0; --al) {
         JPEGScanInfo ref_scan = ac_scan;
         ref_scan.Ah = static_cast<uint32_t>(al + 1);
         ref_scan.Al = static_cast<uint32_t>(al);
-        std::fill(scan_ac_counts.begin(), scan_ac_counts.end(), 0);
-        CountProgressiveACRefineScan(*jpeg_data, ref_scan,
-                                     scan_ac_counts.data());
-        jpeg_data->huffman_code.emplace_back();
-        JXL_RETURN_IF_ERROR(BuildOptimalHuffmanCode(
-            scan_ac_counts.data(), kJpegHuffmanAlphabetSize, 0x10,
-            /*is_last=*/true, &jpeg_data->huffman_code.back()));
-        jpeg_data->marker_order.push_back(0xC4);
         jpeg_data->scan_info.push_back(ref_scan);
         jpeg_data->marker_order.push_back(0xDA);
       }
