@@ -35,6 +35,7 @@
 #include "lib/extras/dec/color_description.h"
 #include "lib/extras/enc/encode.h"
 #include "lib/extras/enc/jpg.h"
+#include "lib/extras/enc/jxl.h"
 #include "lib/extras/packed_image.h"
 #include "lib/jxl/base/byte_order.h"
 #include "lib/jxl/base/common.h"
@@ -68,6 +69,7 @@
 #endif  // JPEGXL_ENABLE_BOXES
 #include "lib/jxl/jpeg/enc_jpeg_data.h"
 #include "lib/jxl/jpeg/jpeg_data.h"
+#include "lib/jxl/memory_manager_internal.h"
 #include "lib/jxl/padded_bytes.h"
 #include "lib/jxl/test_image.h"
 #include "lib/jxl/test_memory_manager.h"
@@ -5245,6 +5247,70 @@ JXL_TRANSCODE_JPEG_TEST(DecodeTest, JPEGReconstructionTest) {
   jxl::PaddedBytes codestream = std::move(writer).TakeBytes();
   jxl::Bytes(codestream).AppendTo(container);
   VerifyJPEGReconstruction(jxl::Bytes(container), jxl::Bytes(orig));
+}
+
+// The DCT coefficients of a reconstructed JPEG come from the memory manager,
+// so a manager that refuses them makes the decoding fail.
+JXL_TRANSCODE_JPEG_TEST(DecodeTest, JPEGReconstructionCoeffsUseMemoryManager) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  const std::vector<uint8_t> orig =
+      jxl::test::ReadTestData("jxl/flower/flower.png.im_q85_420.jpg");
+  JXL_TEST_ASSIGN_OR_DIE(std::unique_ptr<jxl::jpeg::JPEGData> jpeg_data,
+                         jxl::jpeg::ParseJPG(memory_manager, jxl::Bytes(orig)));
+  std::vector<uint8_t> compressed;
+  ASSERT_TRUE(jxl::extras::EncodeImageJXL({}, jxl::extras::PackedPixelFile(),
+                                          &orig, &compressed));
+
+  const jxl::jpeg::JPEGComponent& luma = jpeg_data->components[0];
+  const size_t luma_bytes = static_cast<size_t>(luma.width_in_blocks) *
+                            luma.height_in_blocks * jxl::kDCTBlockSize *
+                            sizeof(jxl::jpeg::coeff_t);
+  struct CoeffsRequests {
+    size_t min_size;
+    size_t max_size;
+    bool refuse;
+    size_t count;
+  };
+  // AlignedMemory adds kAlias bytes to each allocation.
+  CoeffsRequests requests = {
+      luma_bytes, luma_bytes + jxl::memory_manager_internal::kAlias, false, 0};
+  JxlMemoryManager mm;
+  mm.opaque = &requests;
+  mm.alloc = [](void* opaque, size_t size) -> void* {
+    auto* r = reinterpret_cast<CoeffsRequests*>(opaque);
+    if (size >= r->min_size && size <= r->max_size) {
+      r->count++;
+      if (r->refuse) return nullptr;
+    }
+    return malloc(size);
+  };
+  mm.free = [](void* /*opaque*/, void* address) { free(address); };
+
+  for (bool refuse : {false, true}) {
+    requests.refuse = refuse;
+    requests.count = 0;
+    JxlDecoderPtr dec = JxlDecoderMake(&mm);
+    ASSERT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSubscribeEvents(
+                  dec.get(), JXL_DEC_JPEG_RECONSTRUCTION | JXL_DEC_FULL_IMAGE));
+    ASSERT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetInput(dec.get(), compressed.data(),
+                                                  compressed.size()));
+    JxlDecoderCloseInput(dec.get());
+    ASSERT_EQ(JXL_DEC_JPEG_RECONSTRUCTION, JxlDecoderProcessInput(dec.get()));
+    std::vector<uint8_t> reconstructed(orig.size());
+    ASSERT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSetJPEGBuffer(dec.get(), reconstructed.data(),
+                                      reconstructed.size()));
+    JxlDecoderStatus status = JxlDecoderProcessInput(dec.get());
+    EXPECT_EQ(1u, requests.count);
+    if (refuse) {
+      EXPECT_EQ(JXL_DEC_ERROR, status);
+    } else {
+      ASSERT_EQ(JXL_DEC_FULL_IMAGE, status);
+      EXPECT_EQ(0u, JxlDecoderReleaseJPEGBuffer(dec.get()));
+      EXPECT_EQ(orig, reconstructed);
+    }
+  }
 }
 
 JXL_TRANSCODE_JPEG_TEST(DecodeTest, JPEGReconstructionMetadataTest) {

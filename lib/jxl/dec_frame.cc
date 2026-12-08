@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -50,6 +51,7 @@
 #include "lib/jxl/image_ops.h"
 #include "lib/jxl/jpeg/jpeg_data.h"
 #include "lib/jxl/loop_filter.h"
+#include "lib/jxl/memory_manager_internal.h"
 #include "lib/jxl/passes_state.h"
 #include "lib/jxl/quant_weights.h"
 #include "lib/jxl/quantizer.h"
@@ -252,7 +254,16 @@ Status FrameDecoder::InitFrameOutput() {
       if (!SafeMul(num_blocks, jxl::kDCTBlockSize, num_coeffs)) {
         return JXL_FAILURE("JPEG component coefficient count overflow");
       }
-      component.coeffs.resize(num_coeffs);
+      size_t num_bytes;
+      if (!SafeMul(num_coeffs, sizeof(jpeg::coeff_t), num_bytes)) {
+        return JXL_FAILURE("JPEG component coefficient size overflow");
+      }
+      JXL_ASSIGN_OR_RETURN(
+          AlignedMemory coeffs,
+          AlignedMemory::Create(decoded_->memory_manager(), num_bytes));
+      memset(coeffs.address<jpeg::coeff_t>(), 0, num_bytes);
+      component.managed_coeffs =
+          std::make_shared<AlignedMemory>(std::move(coeffs));
     }
   }
 
