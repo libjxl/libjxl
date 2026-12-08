@@ -8,6 +8,8 @@
 #include <jxl/memory_manager.h>
 #include <jxl/types.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -99,6 +101,49 @@ JXL_TSAN_SLOW_TEST(ModularTest, RoundtripLosslessGroups512) {
 
 JXL_TSAN_SLOW_TEST(ModularTest, RoundtripLosslessGroups1024) {
   TestLosslessGroups(3);
+}
+
+// The same smooth RGB ramp has several reversals in luminance. Its scalar
+// order makes spatial prediction effective even across those reversals.
+void CheckFalseColorPalette(bool spatially_correlated) {
+  constexpr int kWidth = 224;
+  constexpr int kHeight = 192;
+  TestImage image;
+  ASSERT_TRUE(image.SetDimensions(kWidth, kHeight));
+  JXL_TEST_ASSIGN_OR_DIE(auto frame, image.AddFrame());
+  uint32_t rng = 1;
+  for (int y = 0; y < kHeight; ++y) {
+    for (int x = 0; x < kWidth; ++x) {
+      rng = rng * 1664525u + 1013904223u;
+      const int value = spatially_correlated
+                            ? (x / 2 + y / 3 + (x * y / 61) % 31) % 128
+                            : static_cast<int>(rng >> 25);
+      std::array<int, 3> rgb = {std::abs(value - 64) * 8 - 128,
+                                255 - std::abs(value - 48) * 5,
+                                320 - std::abs(value - 20) * 6};
+      // A rare color from the implicit cube keeps its original index.
+      if (x == 0 && y == 0) rgb = {63, 127, 191};
+      for (size_t c = 0; c < rgb.size(); ++c) {
+        const int sample = std::max(0, std::min(255, rgb[c]));
+        ASSERT_TRUE(frame.SetValue(y, x, c, sample / 255.0f));
+      }
+    }
+  }
+  extras::JXLCompressParams cparams;
+  cparams.distance = 0.0f;
+  cparams.AddOption(JXL_ENC_FRAME_SETTING_EFFORT, 8);
+  extras::JXLDecompressParams dparams;
+  dparams.accepted_formats = {{3, JXL_TYPE_UINT8, JXL_LITTLE_ENDIAN, 0}};
+  extras::PackedPixelFile decoded;
+  size_t bytes = Roundtrip(image.ppf(), cparams, dparams, nullptr, &decoded);
+  EXPECT_EQ(0.0f, test::ComputeDistance2(image.ppf(), decoded));
+  if (spatially_correlated) EXPECT_LT(bytes, 9500u);
+}
+
+TEST(ModularTest, LosslessFalseColorRamp) { CheckFalseColorPalette(true); }
+
+TEST(ModularTest, LosslessUncorrelatedPaletteIndices) {
+  CheckFalseColorPalette(false);
 }
 
 void TestLarge(size_t dim, size_t co_dim, size_t group_size_shift) {
