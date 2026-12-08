@@ -24,6 +24,8 @@
 #include "lib/extras/common.h"
 #include "lib/extras/dec/color_hints.h"
 #include "lib/extras/dec/decode.h"
+#include "lib/extras/dec/gif.h"
+#include "lib/extras/dec/jpg.h"
 #include "lib/extras/enc/encode.h"
 #include "lib/extras/packed_image.h"
 #include "lib/jxl/base/byte_order.h"
@@ -813,6 +815,94 @@ TEST(CodecTest, NumPyMetadataEscapesFrameName) {
       << metadata;
   // A quote inside the name must never end the JSON string.
   EXPECT_EQ(metadata.find("\"q\"b"), std::string::npos) << metadata;
+}
+
+TEST(CodecTest, DecodeGIFAnimationDisposalAndTransparency) {
+  if (!CanDecodeGIF()) {
+    fprintf(stderr, "Skipping test because of missing GIF support.\n");
+    return;
+  }
+  // Minimal 2x1 animated GIF89a with 2-color GCT (red, green), transparency,
+  // DISPOSE_BACKGROUND (frame 0 -> frame 1 exercises replace=true) and
+  // DISPOSE_DO_NOT (frame 1 -> frame 2 exercises replace=false).
+  const std::vector<uint8_t> gif = {
+      'G', 'I', 'F', '8', '9', 'a', 2, 0, 1, 0,  // width=2, height=1
+      0x80, 0, 0,                                // GCT flag, 2 colors, bg=0
+      255, 0, 0,                                 // color 0: red
+      0, 255, 0,                                 // color 1: green
+      // Frame 0: GCE (disposal=2 DISPOSE_BACKGROUND, transparent=1, delay=5)
+      0x21, 0xF9, 0x04, 0x09, 5, 0, 1, 0, 0x2C, 0, 0, 0, 0, 2, 0, 1, 0,
+      0x00,                    // 2x1 at (0,0)
+      2, 2, 0x44, 0x0A, 0x00,  // LZW pixels [0, 1]
+      // Frame 1: GCE (disposal=1 DISPOSE_DO_NOT, transparent=1, delay=5)
+      0x21, 0xF9, 0x04, 0x05, 5, 0, 1, 0, 0x2C, 0, 0, 0, 0, 1, 0, 1, 0,
+      0x00,                    // 1x1 at (0,0)
+      2, 2, 0x44, 0x01, 0x00,  // LZW pixel [0]
+      // Frame 2: GCE (disposal=1 DISPOSE_DO_NOT, transparent=1, delay=5)
+      0x21, 0xF9, 0x04, 0x05, 5, 0, 1, 0, 0x2C, 1, 0, 0, 0, 1, 0, 1, 0,
+      0x00,                    // 1x1 at (1,0)
+      2, 2, 0x4C, 0x01, 0x00,  // LZW pixel [1] (transparent)
+      0x3B                     // Trailer
+  };
+  PackedPixelFile ppf;
+  ASSERT_TRUE(DecodeImageGIF(Bytes(gif), ColorHints(), &ppf));
+  EXPECT_EQ(ppf.info.xsize, 2u);
+  EXPECT_EQ(ppf.info.ysize, 1u);
+  EXPECT_EQ(ppf.info.have_animation, JXL_TRUE);
+  EXPECT_EQ(ppf.info.alpha_bits, 8u);
+  ASSERT_EQ(ppf.frames.size(), 3u);
+  for (const PackedFrame& frame : ppf.frames) {
+    ASSERT_EQ(frame.extra_channels.size(), 1u);
+  }
+  const auto* f0_rgb =
+      static_cast<const uint8_t*>(ppf.frames[0].color.pixels());
+  const auto* f0_a =
+      static_cast<const uint8_t*>(ppf.frames[0].extra_channels[0].pixels());
+  EXPECT_EQ(f0_rgb[0], 255u);
+  EXPECT_EQ(f0_rgb[1], 0u);
+  EXPECT_EQ(f0_rgb[2], 0u);
+  EXPECT_EQ(f0_a[0], 255u);
+  EXPECT_EQ(f0_a[1], 0u);
+
+#if (!JXL_CRASH_ON_ERROR)
+  // Truncated GIF must fail cleanly without out-of-bounds reads.
+  const std::vector<uint8_t> truncated = {'G', 'I', 'F', '8', '9', 'a', 1, 0};
+  PackedPixelFile bad_ppf;
+  EXPECT_FALSE(DecodeImageGIF(Bytes(truncated), ColorHints(), &bad_ppf));
+#endif
+}
+
+TEST(CodecTest, DecodeJPGQuantizedUnmapColorsAndErrors) {
+  std::unique_ptr<Encoder> jpg_encoder = Encoder::FromExtension(".jpg");
+  if (!jpg_encoder || !CanDecodeJPG()) {
+    fprintf(stderr, "Skipping test because of missing JPEG support.\n");
+    return;
+  }
+  TestImageParams params = {Codec::kJPG, 8, 4, 8, false, false, false, false};
+  PackedPixelFile ppf_in;
+  CreateTestImage(params, &ppf_in);
+  EncodedImage encoded;
+  ASSERT_TRUE(jpg_encoder->Encode(ppf_in, &encoded, nullptr));
+  ASSERT_EQ(encoded.bitstreams.size(), 1u);
+
+  JPGDecompressParams dparams;
+  dparams.num_colors = 16;
+  dparams.two_pass_quant = true;
+  dparams.dither_mode = 2;
+  PackedPixelFile ppf_out;
+  ASSERT_TRUE(DecodeImageJPG(Bytes(encoded.bitstreams[0]), ColorHints(),
+                             &ppf_out, nullptr, &dparams));
+  EXPECT_EQ(ppf_out.info.xsize, 8u);
+  EXPECT_EQ(ppf_out.info.ysize, 4u);
+  EXPECT_EQ(ppf_out.icc, ppf_in.icc);
+  ASSERT_EQ(ppf_out.frames.size(), 1u);
+
+  // Non-JPEG and truncated JPEG inputs must fail cleanly.
+  PackedPixelFile bad_ppf;
+  const std::vector<uint8_t> short_buf = {0xFF};
+  EXPECT_FALSE(DecodeImageJPG(Bytes(short_buf), ColorHints(), &bad_ppf));
+  const std::vector<uint8_t> truncated_jpg = {0xFF, 0xD8, 0xFF, 0xE0};
+  EXPECT_FALSE(DecodeImageJPG(Bytes(truncated_jpg), ColorHints(), &bad_ppf));
 }
 }  // namespace
 }  // namespace extras

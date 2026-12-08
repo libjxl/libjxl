@@ -34,7 +34,8 @@ Status DecodeImageJPG(const Span<const uint8_t> bytes,
 #include <jxl/types.h>
 
 #include <algorithm>
-#include <cstring>
+#include <array>
+#include <cstddef>
 #include <memory>
 #include <numeric>
 #include <utility>
@@ -49,12 +50,12 @@ namespace extras {
 
 namespace {
 
-constexpr unsigned char kICCSignature[12] = {
+constexpr std::array<uint8_t, 12> kICCSignature = {
     0x49, 0x43, 0x43, 0x5F, 0x50, 0x52, 0x4F, 0x46, 0x49, 0x4C, 0x45, 0x00};
 constexpr int kICCMarker = JPEG_APP0 + 2;
 
-constexpr unsigned char kExifSignature[6] = {0x45, 0x78, 0x69,
-                                             0x66, 0x00, 0x00};
+constexpr std::array<uint8_t, 6> kExifSignature = {0x45, 0x78, 0x69,
+                                                   0x66, 0x00, 0x00};
 constexpr int kExifMarker = JPEG_APP0 + 1;
 
 inline bool IsJPG(const Span<const uint8_t> bytes) {
@@ -64,21 +65,26 @@ inline bool IsJPG(const Span<const uint8_t> bytes) {
 }
 
 bool MarkerIsICC(const jpeg_saved_marker_ptr marker) {
-  return marker->marker == kICCMarker &&
-         marker->data_length >= sizeof kICCSignature + 2 &&
-         std::equal(std::begin(kICCSignature), std::end(kICCSignature),
-                    marker->data);
+  if (marker->marker != kICCMarker || marker->data == nullptr ||
+      marker->data_length < kICCSignature.size() + 2) {
+    return false;
+  }
+  const Span<const uint8_t> data(marker->data, marker->data_length);
+  return std::equal(kICCSignature.begin(), kICCSignature.end(), data.begin());
 }
+
 bool MarkerIsExif(const jpeg_saved_marker_ptr marker) {
-  return marker->marker == kExifMarker &&
-         marker->data_length >= sizeof kExifSignature + 2 &&
-         std::equal(std::begin(kExifSignature), std::end(kExifSignature),
-                    marker->data);
+  if (marker->marker != kExifMarker || marker->data == nullptr ||
+      marker->data_length < kExifSignature.size() + 2) {
+    return false;
+  }
+  const Span<const uint8_t> data(marker->data, marker->data_length);
+  return std::equal(kExifSignature.begin(), kExifSignature.end(), data.begin());
 }
 
 Status ReadICCProfile(jpeg_decompress_struct* const cinfo,
                       std::vector<uint8_t>* const icc) {
-  constexpr size_t kICCSignatureSize = sizeof kICCSignature;
+  constexpr size_t kICCSignatureSize = kICCSignature.size();
   // ICC signature + uint8_t index + uint8_t max_index.
   constexpr size_t kICCHeadSize = kICCSignatureSize + 2;
   // Markers are 1-indexed, and we keep them that way in this vector to get a
@@ -92,14 +98,17 @@ Status ReadICCProfile(jpeg_decompress_struct* const cinfo,
     // marker is initialized by libjpeg, which we are not instrumenting with
     // msan.
     msan::UnpoisonMemory(marker, sizeof(*marker));
-    msan::UnpoisonMemory(marker->data, marker->data_length);
+    if (marker->data != nullptr && marker->data_length > 0) {
+      msan::UnpoisonMemory(marker->data, marker->data_length);
+    }
     if (!MarkerIsICC(marker)) continue;
 
-    const int current_marker = marker->data[kICCSignatureSize];
+    const Span<const uint8_t> marker_data(marker->data, marker->data_length);
+    const int current_marker = marker_data[kICCSignatureSize];
     if (current_marker == 0) {
       return JXL_FAILURE("inconsistent JPEG ICC marker numbering");
     }
-    const int current_num_markers = marker->data[kICCSignatureSize + 1];
+    const int current_num_markers = marker_data[kICCSignatureSize + 1];
     if (current_marker > current_num_markers) {
       return JXL_FAILURE("inconsistent JPEG ICC marker numbering");
     }
@@ -113,7 +122,7 @@ Status ReadICCProfile(jpeg_decompress_struct* const cinfo,
       marker_lengths.resize(num_markers + 1);
     }
 
-    size_t marker_length = marker->data_length - kICCHeadSize;
+    size_t marker_length = marker_data.size() - kICCHeadSize;
 
     if (marker_length == 0) {
       // NB: if we allow empty chunks, then the next check is incorrect.
@@ -141,14 +150,19 @@ Status ReadICCProfile(jpeg_decompress_struct* const cinfo,
   std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
   icc->resize(offsets.back());
 
+  Span<uint8_t> icc_span(icc->data(), icc->size());
   for (jpeg_saved_marker_ptr marker = cinfo->marker_list; marker != nullptr;
        marker = marker->next) {
     if (!MarkerIsICC(marker)) continue;
-    const uint8_t* first = marker->data + kICCHeadSize;
-    uint8_t current_marker = marker->data[kICCSignatureSize];
+    const Span<const uint8_t> marker_data(marker->data, marker->data_length);
+    uint8_t current_marker = marker_data[kICCSignatureSize];
     size_t offset = offsets[current_marker - 1];
     size_t marker_length = offsets[current_marker] - offset;
-    std::copy_n(first, marker_length, icc->data() + offset);
+    JXL_ASSIGN_OR_RETURN(Span<const uint8_t> src,
+                         marker_data.subspan(kICCHeadSize, marker_length));
+    JXL_ASSIGN_OR_RETURN(Span<uint8_t> dst,
+                         icc_span.subspan(offset, marker_length));
+    std::copy(src.begin(), src.end(), dst.begin());
   }
 
   return true;
@@ -156,17 +170,21 @@ Status ReadICCProfile(jpeg_decompress_struct* const cinfo,
 
 void ReadExif(jpeg_decompress_struct* const cinfo,
               std::vector<uint8_t>* const exif) {
-  constexpr size_t kExifSignatureSize = sizeof kExifSignature;
+  constexpr size_t kExifSignatureSize = kExifSignature.size();
   for (jpeg_saved_marker_ptr marker = cinfo->marker_list; marker != nullptr;
        marker = marker->next) {
     // marker is initialized by libjpeg, which we are not instrumenting with
     // msan.
     msan::UnpoisonMemory(marker, sizeof(*marker));
-    msan::UnpoisonMemory(marker->data, marker->data_length);
+    if (marker->data != nullptr && marker->data_length > 0) {
+      msan::UnpoisonMemory(marker->data, marker->data_length);
+    }
     if (!MarkerIsExif(marker)) continue;
-    size_t marker_length = marker->data_length - kExifSignatureSize;
-    exif->resize(marker_length);
-    std::copy_n(marker->data + kExifSignatureSize, marker_length, exif->data());
+    const Span<const uint8_t> marker_data(marker->data, marker->data_length);
+    auto payload = marker_data.subspan(kExifSignatureSize);
+    if (!payload.ok()) return;
+    const Span<const uint8_t> src = std::move(payload).value_();
+    exif->assign(src.begin(), src.end());
     return;
   }
 }
@@ -187,17 +205,27 @@ void MyOutputMessage(j_common_ptr cinfo) {
   }
 }
 
-Status UnmapColors(uint8_t* row, size_t xsize, int components,
-                   JSAMPARRAY colormap, size_t num_colors) {
-  JXL_ENSURE(colormap != nullptr);
-  std::vector<uint8_t> tmp(xsize * components);
+Status UnmapColors(Span<JSAMPLE> row, size_t xsize, int components,
+                   Span<const JSAMPROW> colormap, size_t num_colors) {
+  JXL_ENSURE(components >= 0);
+  const size_t num_components = static_cast<size_t>(components);
+  JXL_ENSURE(colormap.size() >= num_components);
+  JXL_ENSURE(row.size() >= xsize * num_components);
+  std::vector<Span<const JSAMPLE> > color_planes;
+  color_planes.reserve(num_components);
+  for (size_t c = 0; c < num_components; ++c) {
+    JXL_ENSURE(colormap[c] != nullptr);
+    color_planes.emplace_back(colormap[c], num_colors);
+  }
+  std::vector<JSAMPLE> tmp(xsize * num_components);
   for (size_t x = 0; x < xsize; ++x) {
-    JXL_ENSURE(row[x] < num_colors);
-    for (int c = 0; c < components; ++c) {
-      tmp[x * components + c] = colormap[c][row[x]];
+    const size_t idx = static_cast<size_t>(row[x]);
+    JXL_ENSURE(idx < num_colors);
+    for (size_t c = 0; c < num_components; ++c) {
+      tmp[x * num_components + c] = color_planes[c][idx];
     }
   }
-  memcpy(row, tmp.data(), tmp.size());
+  std::copy(tmp.begin(), tmp.end(), row.begin());
   return true;
 }
 
@@ -213,10 +241,6 @@ Status DecodeImageJPG(const Span<const uint8_t> bytes,
   if (!IsJPG(bytes)) return false;
 
   // TODO(veluca): use JPEGData also for pixels?
-
-  // We need to declare all the non-trivial destructor local variables before
-  // the call to setjmp().
-  std::unique_ptr<JSAMPLE[]> row;
 
   const auto try_catch_block = [&]() -> bool {
     jpeg_decompress_struct cinfo = {};
@@ -327,30 +351,53 @@ Status DecodeImageJPG(const Span<const uint8_t> bytes,
                    cinfo.image_width <=
                frame.color.stride);
 
+    if (cinfo.output_width != cinfo.image_width) {
+      return failure("unexpected JPEG output width");
+    }
+    Span<const JSAMPROW> colormap_span;
     if (cinfo.quantize_colors) {
-      JSAMPLE** colormap = cinfo.colormap;
-      jxl::msan::UnpoisonMemory(reinterpret_cast<void*>(colormap),
+      if (cinfo.colormap == nullptr || cinfo.out_color_components < 0 ||
+          cinfo.actual_number_of_colors < 0) {
+        return failure("invalid JPEG colormap");
+      }
+      colormap_span = Span<const JSAMPROW>(
+          cinfo.colormap, static_cast<size_t>(cinfo.out_color_components));
+      jxl::msan::UnpoisonMemory(reinterpret_cast<void*>(cinfo.colormap),
                                 cinfo.out_color_components * sizeof(JSAMPLE*));
       for (int c = 0; c < cinfo.out_color_components; ++c) {
         jxl::msan::UnpoisonMemory(
-            reinterpret_cast<void*>(colormap[c]),
+            reinterpret_cast<void*>(colormap_span[c]),
             cinfo.actual_number_of_colors * sizeof(JSAMPLE));
       }
     }
-    if (dparams && dparams->num_colors > 0) {
-      JXL_ENSURE(cinfo.colormap != nullptr);
+    if (dparams && dparams->num_colors > 0 && cinfo.colormap == nullptr) {
+      return failure("missing JPEG colormap");
     }
+    Span<uint8_t> frame_span(static_cast<uint8_t*>(frame.color.pixels()),
+                             frame.color.pixels_size);
     for (size_t y = 0; y < cinfo.image_height; ++y) {
-      JSAMPROW rows[] = {reinterpret_cast<JSAMPLE*>(
-          static_cast<uint8_t*>(frame.color.pixels()) +
-          frame.color.stride * y)};
-      jpeg_read_scanlines(&cinfo, rows, 1);
-      msan::UnpoisonMemory(rows[0], sizeof(JSAMPLE) * cinfo.output_components *
+      Span<uint8_t> row_span;
+      {
+        // Destroy StatusOr before jpeg_read_scanlines so no non-trivial object
+        // is live across a potential longjmp from MyErrorExit.
+        auto row_or =
+            frame_span.subspan(frame.color.stride * y, frame.color.stride);
+        if (!row_or.ok()) {
+          return failure("JPEG scanline out of bounds");
+        }
+        row_span = std::move(row_or).value_();
+      }
+      JSAMPROW row_ptr = reinterpret_cast<JSAMPLE*>(row_span.data());
+      jpeg_read_scanlines(&cinfo, &row_ptr, 1);
+      msan::UnpoisonMemory(row_ptr, sizeof(JSAMPLE) * cinfo.output_components *
                                         cinfo.image_width);
       if (dparams && dparams->num_colors > 0) {
-        JXL_RETURN_IF_ERROR(
-            UnmapColors(rows[0], cinfo.output_width, cinfo.out_color_components,
-                        cinfo.colormap, cinfo.actual_number_of_colors));
+        Span<JSAMPLE> sample_row(row_ptr, row_span.size() / sizeof(JSAMPLE));
+        if (!UnmapColors(sample_row, cinfo.output_width,
+                         cinfo.out_color_components, colormap_span,
+                         static_cast<size_t>(cinfo.actual_number_of_colors))) {
+          return failure("UnmapColors failed");
+        }
       }
     }
 
