@@ -872,6 +872,45 @@ TEST(DecodeTest, BasicInfoTest) {
   }
 }
 
+TEST(DecodeTest, BasicInfoRetryAfterInvalidHeaderTest) {
+  // Codestream header whose tone mapping fields carry an invalid intensity
+  // target of 0. Reading the basic info fails, but only after the invalid
+  // value has already been stored in the decoder's metadata.
+  const uint8_t kInvalidHeader[] = {0xff, 0x0a, 0x4b, 0x04, 0x3a, 0x19,
+                                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                    0x04, 0x05, 0x00, 0x00, 0x01, 0x64};
+  JxlDecoder* dec = JxlDecoderCreate(nullptr);
+  EXPECT_EQ(JXL_DEC_SUCCESS,
+            JxlDecoderSubscribeEvents(dec, JXL_DEC_BASIC_INFO));
+  EXPECT_EQ(JXL_DEC_SUCCESS,
+            JxlDecoderSetInput(dec, kInvalidHeader, sizeof(kInvalidHeader)));
+  EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderProcessInput(dec));
+  JxlDecoderReleaseInput(dec);
+
+  // Continue with the next header on the same decoder instead of resetting
+  // it (the failed attempt already consumed the codestream signature, so
+  // it is not repeated here). This header uses all-default metadata, which
+  // does not rewrite the tone mapping fields: the stale invalid intensity
+  // target left behind by the failed attempt must not affect this read,
+  // neither by aborting the process in builds without NDEBUG nor by
+  // leaking into the reported basic info.
+  std::vector<uint8_t> data = GetTestHeader(
+      50, 33, 8, 1, 0, /*xyb_encoded=*/false, /*have_container=*/false,
+      /*metadata_default=*/true, /*insert_extra_box=*/false, {});
+  ASSERT_GT(data.size(), 2u);
+  EXPECT_EQ(0xff, data[0]);
+  EXPECT_EQ(0x0a, data[1]);
+  EXPECT_EQ(JXL_DEC_SUCCESS,
+            JxlDecoderSetInput(dec, data.data() + 2, data.size() - 2));
+  EXPECT_EQ(JXL_DEC_BASIC_INFO, JxlDecoderProcessInput(dec));
+  JxlBasicInfo info;
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderGetBasicInfo(dec, &info));
+  EXPECT_EQ(50u, info.xsize);
+  EXPECT_EQ(33u, info.ysize);
+  EXPECT_FLOAT_EQ(255.0f, info.intensity_target);
+  JxlDecoderDestroy(dec);
+}
+
 TEST(DecodeTest, BufferSizeTest) {
   size_t xsize = 33;
   size_t ysize = 77;

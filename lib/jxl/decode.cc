@@ -1034,6 +1034,12 @@ JxlDecoderStatus JxlDecoderReadBasicInfo(JxlDecoder* dec) {
     dec->AdvanceCodestream(2);
   }
 
+  // A previous attempt may have failed partway through reading the header
+  // bundles below, leaving invalid field values behind in dec->metadata.
+  // Start this attempt from a clean slate so that such stale values cannot
+  // leak into the basic info reported for this header.
+  dec->metadata = jxl::CodecMetadata();
+
   Span<const uint8_t> span;
   JXL_API_RETURN_IF_ERROR(dec->GetCodestreamInput(&span));
   auto reader = GetBitReader(span);
