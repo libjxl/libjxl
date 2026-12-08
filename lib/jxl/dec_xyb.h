@@ -56,7 +56,7 @@ struct OutputEncodingInfo {
   // Contains an opsin matrix that converts to the primaries of the output
   // encoding.
   OpsinParams opsin_params;
-  bool all_default_opsin;
+  bool all_default_opsin = false;
   // Used for Gamma and DCI transfer functions.
   float inverse_gamma;
   // Luminances of color_encoding's primaries, used for the HLG inverse OOTF and
