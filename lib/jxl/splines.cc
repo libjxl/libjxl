@@ -718,7 +718,13 @@ Status Splines::InitializeDrawCache(const size_t image_xsize,
      segments_spans);
   }
 
-  size_t segment_y_start_num_bytes = (image_ysize + 2) * sizeof(ptrdiff_t);
+  size_t segment_y_start_entries;
+  size_t segment_y_start_num_bytes;
+  if (!SafeAdd<size_t>(image_ysize, 2, segment_y_start_entries) ||
+      !SafeMul(segment_y_start_entries, sizeof(ptrdiff_t),
+               segment_y_start_num_bytes)) {
+    return JXL_FAILURE("Spline row cache is too large");
+  }
   JXL_ASSIGN_OR_RETURN(
       segment_y_start_,
       AlignedMemory::Create(memory_manager_, segment_y_start_num_bytes));
@@ -737,17 +743,28 @@ Status Splines::InitializeDrawCache(const size_t image_xsize,
       JXL_ENSURE(coverage >= -population[y]);
     }
     coverage += population[y];
-    population[y] = total;
-    total += coverage;
+    JXL_ENSURE(coverage >= 0);
+    size_t next_total;
+    if (!SafeAdd(total, static_cast<size_t>(coverage), next_total) ||
+        next_total >
+            static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max())) {
+      return JXL_FAILURE("Spline segment cache is too large");
+    }
+    population[y] = static_cast<ptrdiff_t>(total);
+    total = next_total;
   }
   // population[0] == 0 (that is segment_y_start[1])
   // We are going to place segments using population[y] as index for elements
   // of y-th line (and increment them); that way final value of population[y]
   // is the staring index for (y+1)-th line. Thus segment_y_start will contain
   // indices without an offset.
+  size_t segment_indices_num_bytes;
+  if (!SafeMul(total, sizeof(size_t), segment_indices_num_bytes)) {
+    return JXL_FAILURE("Spline segment cache is too large");
+  }
   JXL_ASSIGN_OR_RETURN(
       segment_indices_,
-      AlignedMemory::Create(memory_manager_, total * sizeof(size_t)));
+      AlignedMemory::Create(memory_manager_, segment_indices_num_bytes));
   size_t* segment_indices = segment_indices_.address<size_t>();
   for (size_t i = 0; i < segments_.size(); ++i) {
     const auto& segment_span = segments_spans[i];
