@@ -8,8 +8,9 @@
 #include <jxl/codestream_header.h>
 #include <jxl/types.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <utility>
 
@@ -35,25 +36,26 @@ struct HeaderPGX {
 
 class Parser {
  public:
-  explicit Parser(const Span<const uint8_t> bytes)
-      : pos_(bytes.data()), end_(pos_ + bytes.size()) {}
+  explicit Parser(const Span<const uint8_t> bytes) : bytes_(bytes), pos_(0) {}
 
-  // Sets "pos" to the first non-header byte/pixel on success.
-  Status ParseHeader(HeaderPGX* header, const uint8_t** pos) {
-    if (static_cast<size_t>(end_ - pos_) < 2) return false;
-    if (pos_[0] != 'P' || pos_[1] != 'G') return false;
+  // Sets "data_offset" to the first non-header byte/pixel offset on success.
+  Status ParseHeader(HeaderPGX* header, size_t* data_offset) {
+    if (Remaining() < 2) return false;
+    if (bytes_[pos_] != 'P' || bytes_[pos_ + 1] != 'G') return false;
     pos_ += 2;
-    return ParseHeaderPGX(header, pos);
+    return ParseHeaderPGX(header, data_offset);
   }
 
   // Exposed for testing
   Status ParseUnsigned(size_t* number) {
-    if (pos_ == end_) return JXL_FAILURE("PGX: reached end before number");
-    if (!IsDigit(*pos_)) return JXL_FAILURE("PGX: expected unsigned number");
+    if (AtEnd()) return JXL_FAILURE("PGX: reached end before number");
+    if (!IsDigit(bytes_[pos_])) {
+      return JXL_FAILURE("PGX: expected unsigned number");
+    }
 
     *number = 0;
-    while (pos_ < end_ && *pos_ >= '0' && *pos_ <= '9') {
-      const size_t digit = static_cast<size_t>(*pos_ - '0');
+    while (!AtEnd() && bytes_[pos_] >= '0' && bytes_[pos_] <= '9') {
+      const size_t digit = static_cast<size_t>(bytes_[pos_] - '0');
       if (*number > (std::numeric_limits<size_t>::max() - digit) / 10) {
         return JXL_FAILURE("PGX: number too large");
       }
@@ -65,6 +67,9 @@ class Parser {
   }
 
  private:
+  bool AtEnd() const { return pos_ >= bytes_.size(); }
+  size_t Remaining() const { return bytes_.size() - pos_; }
+
   static bool IsDigit(const uint8_t c) { return '0' <= c && c <= '9'; }
   static bool IsLineBreak(const uint8_t c) { return c == '\r' || c == '\n'; }
   static bool IsWhitespace(const uint8_t c) {
@@ -72,20 +77,21 @@ class Parser {
   }
 
   Status SkipSpace() {
-    if (pos_ == end_) return JXL_FAILURE("PGX: reached end before space");
-    const uint8_t c = *pos_;
+    if (AtEnd()) return JXL_FAILURE("PGX: reached end before space");
+    const uint8_t c = bytes_[pos_];
     if (c != ' ') return JXL_FAILURE("PGX: expected space");
     ++pos_;
     return true;
   }
 
   Status SkipLineBreak() {
-    if (pos_ == end_) return JXL_FAILURE("PGX: reached end before line break");
+    if (AtEnd()) return JXL_FAILURE("PGX: reached end before line break");
     // Line break can be either "\n" (0a) or "\r\n" (0d 0a).
-    if (*pos_ == '\n') {
-      pos_++;
+    if (bytes_[pos_] == '\n') {
+      ++pos_;
       return true;
-    } else if (*pos_ == '\r' && pos_ + 1 != end_ && *(pos_ + 1) == '\n') {
+    } else if (bytes_[pos_] == '\r' && Remaining() >= 2 &&
+               bytes_[pos_ + 1] == '\n') {
       pos_ += 2;
       return true;
     }
@@ -93,35 +99,37 @@ class Parser {
   }
 
   Status SkipSingleWhitespace() {
-    if (pos_ == end_) return JXL_FAILURE("PGX: reached end before whitespace");
-    if (!IsWhitespace(*pos_)) return JXL_FAILURE("PGX: expected whitespace");
+    if (AtEnd()) return JXL_FAILURE("PGX: reached end before whitespace");
+    if (!IsWhitespace(bytes_[pos_])) {
+      return JXL_FAILURE("PGX: expected whitespace");
+    }
     ++pos_;
     return true;
   }
 
-  Status ParseHeaderPGX(HeaderPGX* header, const uint8_t** pos) {
+  Status ParseHeaderPGX(HeaderPGX* header, size_t* data_offset) {
     JXL_RETURN_IF_ERROR(SkipSpace());
-    if (pos_ + 2 > end_) return JXL_FAILURE("PGX: header too small");
-    if (*pos_ == 'M' && *(pos_ + 1) == 'L') {
+    if (Remaining() < 2) return JXL_FAILURE("PGX: header too small");
+    if (bytes_[pos_] == 'M' && bytes_[pos_ + 1] == 'L') {
       header->big_endian = true;
-    } else if (*pos_ == 'L' && *(pos_ + 1) == 'M') {
+    } else if (bytes_[pos_] == 'L' && bytes_[pos_ + 1] == 'M') {
       header->big_endian = false;
     } else {
       return JXL_FAILURE("PGX: invalid endianness");
     }
     pos_ += 2;
     JXL_RETURN_IF_ERROR(SkipSpace());
-    if (pos_ == end_) return JXL_FAILURE("PGX: header too small");
-    if (*pos_ == '+') {
+    if (AtEnd()) return JXL_FAILURE("PGX: header too small");
+    if (bytes_[pos_] == '+') {
       header->is_signed = false;
-    } else if (*pos_ == '-') {
+    } else if (bytes_[pos_] == '-') {
       header->is_signed = true;
     } else {
       return JXL_FAILURE("PGX: invalid signedness");
     }
-    pos_++;
+    ++pos_;
     // Skip optional space
-    if (pos_ < end_ && *pos_ == ' ') pos_++;
+    if (!AtEnd() && bytes_[pos_] == ' ') ++pos_;
     JXL_RETURN_IF_ERROR(ParseUnsigned(&header->bits_per_sample));
     JXL_RETURN_IF_ERROR(SkipSingleWhitespace());
     JXL_RETURN_IF_ERROR(ParseUnsigned(&header->xsize));
@@ -148,16 +156,16 @@ class Parser {
         !SafeMul(numpixels, bytes_per_pixel, bytes_needed)) {
       return JXL_FAILURE("PGX: image dimensions are too large");
     }
-    if (static_cast<size_t>(end_ - pos_) < bytes_needed) {
+    if (Remaining() < bytes_needed) {
       return JXL_FAILURE("PGX: data too small");
     }
 
-    *pos = pos_;
+    *data_offset = pos_;
     return true;
   }
 
-  const uint8_t* pos_;
-  const uint8_t* const end_;
+  const Span<const uint8_t> bytes_;
+  size_t pos_;
 };
 
 }  // namespace
@@ -167,8 +175,8 @@ Status DecodeImagePGX(const Span<const uint8_t> bytes,
                       const SizeConstraints* constraints) {
   Parser parser(bytes);
   HeaderPGX header = {};
-  const uint8_t* pos = nullptr;
-  if (!parser.ParseHeader(&header, &pos)) return false;
+  size_t data_offset = 0;
+  if (!parser.ParseHeader(&header, &data_offset)) return false;
   JXL_RETURN_IF_ERROR(
       VerifyDimensions(constraints, header.xsize, header.ysize));
   if (header.bits_per_sample == 0 || header.bits_per_sample > 32) {
@@ -212,11 +220,14 @@ Status DecodeImagePGX(const Span<const uint8_t> bytes,
     ppf->frames.emplace_back(std::move(frame));
   }
   const auto& frame = ppf->frames.back();
-  size_t pgx_remaining_size = bytes.data() + bytes.size() - pos;
-  if (pgx_remaining_size < frame.color.pixels_size) {
+  if (bytes.size() - data_offset < frame.color.pixels_size) {
     return JXL_FAILURE("PGX file too small");
   }
-  memcpy(frame.color.pixels(), pos, frame.color.pixels_size);
+  JXL_ASSIGN_OR_RETURN(Span<const uint8_t> pixel_data,
+                       bytes.subspan(data_offset, frame.color.pixels_size));
+  Span<uint8_t> out_span(reinterpret_cast<uint8_t*>(frame.color.pixels()),
+                         frame.color.pixels_size);
+  std::copy(pixel_data.begin(), pixel_data.end(), out_span.begin());
   return true;
 }
 
