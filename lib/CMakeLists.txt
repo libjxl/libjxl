@@ -125,6 +125,14 @@ else ()
     )
 
     if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      # Other FP contraction and vectorization settings can round the scalar
+      # and tiled Butteraugli convolutions differently.
+      if (CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR AND
+          CMAKE_CXX_FLAGS MATCHES "^ *(-fno-rtti)?$" AND
+          CMAKE_CXX_FLAGS_RELEASE STREQUAL "-O3 -DNDEBUG")
+        set_property(SOURCE jxl/butteraugli/butteraugli.cc APPEND PROPERTY
+          COMPILE_DEFINITIONS "$<$<CONFIG:Release>:JXL_ENABLE_TILED_BLUR>")
+      endif()
       list(APPEND JPEGXL_INTERNAL_FLAGS
         -fnew-alignment=8
         -fno-cxx-exceptions
