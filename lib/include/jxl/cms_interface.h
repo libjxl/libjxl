@@ -45,11 +45,14 @@ typedef JXL_BOOL (*jpegxl_cms_set_fields_from_icc_func)(void* user_data,
 /** Represents an input or output colorspace to a color transform, as a
  * serialized ICC profile. */
 typedef struct {
-  /** The serialized ICC profile. This is guaranteed to be present and valid. */
   struct {
+    /** Pointer to the serialized ICC profile bytes. */
     const uint8_t* data;
+    /** Size of the serialized ICC profile in bytes. */
     size_t size;
-  } icc;
+  }
+  /** The serialized ICC profile. This is guaranteed to be present and valid. */
+  icc;
 
   /** Structured representation of the colorspace, if applicable. If all fields
    * are different from their "unknown" value, then this is equivalent to the
