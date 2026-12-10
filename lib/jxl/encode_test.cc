@@ -2739,3 +2739,63 @@ TEST(EncodeTest, LossyVarDCTExtremeFloat32Test) {
                        lossless_pos, /*lossless=*/true, /*patches=*/1,
                        /*effort=*/7));
 }
+
+TEST(EncodeTest, LossyVarDCTHugeLinearDCTest) {
+  constexpr size_t kSize = 32;
+  const float kMax = std::numeric_limits<float>::max();
+  const float kPattern[] = {0.5f,  -0.5f,  1e15f, -1e15f,
+                            1e30f, -1e30f, kMax,  -kMax};
+  constexpr size_t kPatternLen = sizeof(kPattern) / sizeof(kPattern[0]);
+  std::vector<float> pixels(kSize * kSize * 3);
+  for (size_t i = 0; i < pixels.size(); ++i) {
+    pixels[i] = kPattern[i % kPatternLen];
+  }
+
+  for (int effort : {1, 2, 3}) {
+    for (int patches : {0, 1}) {
+      JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+      JxlBasicInfo info;
+      JxlEncoderInitBasicInfo(&info);
+      info.xsize = kSize;
+      info.ysize = kSize;
+      info.bits_per_sample = 32;
+      info.exponent_bits_per_sample = 8;
+      info.num_color_channels = 3;
+      EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetBasicInfo(enc.get(), &info));
+
+      JxlColorEncoding ce = {};
+      ce.color_space = JXL_COLOR_SPACE_RGB;
+      ce.white_point = JXL_WHITE_POINT_D65;
+      ce.primaries = JXL_PRIMARIES_SRGB;
+      ce.transfer_function = JXL_TRANSFER_FUNCTION_LINEAR;
+      ce.rendering_intent = JXL_RENDERING_INTENT_PERCEPTUAL;
+      EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetColorEncoding(enc.get(), &ce));
+
+      JxlEncoderFrameSettings* fs =
+          JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+      EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetFrameLossless(fs, JXL_FALSE));
+      EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetFrameDistance(fs, 1.0f));
+      EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderFrameSettingsSetOption(
+                                     fs, JXL_ENC_FRAME_SETTING_EFFORT, effort));
+      EXPECT_EQ(JXL_ENC_SUCCESS,
+                JxlEncoderFrameSettingsSetOption(
+                    fs, JXL_ENC_FRAME_SETTING_PATCHES, patches));
+
+      JxlPixelFormat fmt = {3, JXL_TYPE_FLOAT, JXL_NATIVE_ENDIAN, 0};
+      EXPECT_EQ(JXL_ENC_SUCCESS,
+                JxlEncoderAddImageFrame(fs, &fmt, pixels.data(),
+                                        pixels.size() * sizeof(float)));
+      JxlEncoderCloseInput(enc.get());
+
+      std::vector<uint8_t> out(4096);
+      JxlEncoderStatus st = JXL_ENC_NEED_MORE_OUTPUT;
+      while (st == JXL_ENC_NEED_MORE_OUTPUT) {
+        uint8_t* next_out = out.data();
+        size_t avail_out = out.size();
+        st = JxlEncoderProcessOutput(enc.get(), &next_out, &avail_out);
+      }
+      EXPECT_TRUE(st == JXL_ENC_SUCCESS || st == JXL_ENC_ERROR)
+          << "effort=" << effort << " patches=" << patches << " status=" << st;
+    }
+  }
+}
