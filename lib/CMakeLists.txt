@@ -174,6 +174,11 @@ check_cxx_symbol_exists(__GLIBCXX__ iostream LIBSTDCXX)
 check_cxx_symbol_exists(_LIBCPP_VERSION iostream LIBCXX)
 if(LIBSTDCXX)
   set(PKGCONFIG_CXX_LIB "-lstdc++")
+  if(JPEGXL_ENABLE_LIBSTDCXX_ASSERTIONS)
+    # Keep container precondition checks active in optimized builds.
+    list(APPEND JPEGXL_INTERNAL_FLAGS
+      "$<$<COMPILE_LANGUAGE:CXX>:-D_GLIBCXX_ASSERTIONS>")
+  endif()
 elseif(LIBCXX)
   set(PKGCONFIG_CXX_LIB "-lc++")
 endif()
