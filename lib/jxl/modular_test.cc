@@ -50,10 +50,12 @@
 #include "lib/jxl/image_metadata.h"
 #include "lib/jxl/image_ops.h"
 #include "lib/jxl/image_test_utils.h"
+#include "lib/jxl/modular/encoding/context_predict.h"
 #include "lib/jxl/modular/encoding/enc_encoding.h"
 #include "lib/jxl/modular/encoding/encoding.h"
 #include "lib/jxl/modular/modular_image.h"
 #include "lib/jxl/modular/options.h"
+#include "lib/jxl/modular/transform/enc_palette.h"
 #include "lib/jxl/modular/transform/squeeze_params.h"
 #include "lib/jxl/modular/transform/transform.h"
 #include "lib/jxl/padded_bytes.h"
@@ -111,7 +113,8 @@ void TestLarge(size_t dim, size_t co_dim, size_t group_size_shift) {
     JXL_TEST_ASSIGN_OR_DIE(auto frame, t.AddFrame());
     frame.ZeroFill();
     extras::JXLCompressParams cparams;
-    cparams.AddOption(JXL_ENC_FRAME_SETTING_MODULAR_GROUP_SIZE, group_size_shift);
+    cparams.AddOption(JXL_ENC_FRAME_SETTING_MODULAR_GROUP_SIZE,
+                      group_size_shift);
     cparams.AddOption(JXL_ENC_FRAME_SETTING_EFFORT, 1);
     cparams.AddOption(JXL_ENC_FRAME_SETTING_MODULAR, 1);
     extras::JXLDecompressParams dparams;
@@ -122,29 +125,17 @@ void TestLarge(size_t dim, size_t co_dim, size_t group_size_shift) {
   }
 }
 
-TEST(ModularTest, LargeGss0) {
-  TestLarge(514 * 1024, 1, 0);
-}
+TEST(ModularTest, LargeGss0) { TestLarge(514 * 1024, 1, 0); }
 
-TEST(ModularTest, LargeGss1) {
-  TestLarge(514 * 1024, 1, 1);
-}
+TEST(ModularTest, LargeGss1) { TestLarge(514 * 1024, 1, 1); }
 
-TEST(ModularTest, LargeGss2) {
-  TestLarge(514 * 1024, 1, 2);
-}
+TEST(ModularTest, LargeGss2) { TestLarge(514 * 1024, 1, 2); }
 
-TEST(ModularTest, LargeGss3) {
-  TestLarge(514 * 1024, 1, 3);
-}
+TEST(ModularTest, LargeGss3) { TestLarge(514 * 1024, 1, 3); }
 
-TEST(ModularTest, LargeMixedGss0) {
-  TestLarge(65 * 1024, 17, 0);
-}
+TEST(ModularTest, LargeMixedGss0) { TestLarge(65 * 1024, 17, 0); }
 
-TEST(ModularTest, LargeDcGss0) {
-  TestLarge(129 * 1024, 64, 0);
-}
+TEST(ModularTest, LargeDcGss0) { TestLarge(129 * 1024, 64, 0); }
 
 /* DISABLED: uses 10+GiB memory */
 /*
@@ -862,6 +853,47 @@ TEST(ModularTest, GradientFastPathProperty9Wrap) {
       ASSERT_EQ(expected[x], actual[x]) << "x=" << x << " y=" << y;
     }
   }
+}
+
+TEST(ModularTest, FwdPaletteEdgeCasesAndOverflow) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  weighted::Header wp_header;
+  Predictor pred = Predictor::Zero;
+  uint32_t nb_colors = 16;
+  uint32_t nb_deltas = 0;
+
+  // Empty channels must be rejected cleanly without dividing by num_pixels ==
+  // 0.
+  JXL_TEST_ASSIGN_OR_DIE(Image empty_img,
+                         Image::Create(memory_manager, 0, 4, 8, 3));
+  EXPECT_FALSE(FwdPalette(empty_img, 0, 2, nb_colors, nb_deltas,
+                          /*ordered=*/true, /*lossy=*/true, pred, wp_header));
+
+  // Lossy palette with bitdepth > 24 must be rejected (matching decoder).
+  JXL_TEST_ASSIGN_OR_DIE(Image high_bd,
+                         Image::Create(memory_manager, 4, 4, 25, 3));
+  EXPECT_FALSE(FwdPalette(high_bd, 0, 2, nb_colors, nb_deltas,
+                          /*ordered=*/true, /*lossy=*/true, pred, wp_header));
+
+  // Extreme pixel_type values (including INT32_MIN) in lossy 24-bit palette
+  // must not trigger RoundInt(INT32_MIN) recursion or integer/float-cast UB.
+  JXL_TEST_ASSIGN_OR_DIE(Image extreme_img,
+                         Image::Create(memory_manager, 4, 4, 24, 3));
+  for (size_t c = 0; c < 3; ++c) {
+    for (size_t y = 0; y < 4; ++y) {
+      pixel_type* row = extreme_img.channel[c].Row(y);
+      for (size_t x = 0; x < 4; ++x) {
+        const size_t idx = (y * 4 + x + c) % 3;
+        row[x] = (idx == 0)   ? std::numeric_limits<pixel_type>::min()
+                 : (idx == 1) ? std::numeric_limits<pixel_type>::max()
+                              : 0;
+      }
+    }
+  }
+  nb_colors = 16;
+  nb_deltas = 0;
+  (void)FwdPalette(extreme_img, 0, 2, nb_colors, nb_deltas,
+                   /*ordered=*/false, /*lossy=*/true, pred, wp_header);
 }
 
 }  // namespace
