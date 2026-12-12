@@ -101,6 +101,7 @@ For all browsers and to track browsers progress see [Can I Use](https://caniuse.
 - [jpegxl.io](https://jpegxl.io/)
 - [EXIF Viewer](https://stefan-oltmann.de/exif-viewer)
 - [Immich](https://immich.app/), a self-hosted image gallery service
+- [MoreMoreTools JXL Viewer](https://moremoretools.com/jxl-viewer/), browser-based viewer and batch converter (PNG/JPG/WebP) using WebAssembly libjxl
 
 ## 3D Software
 
