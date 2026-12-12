@@ -52,17 +52,16 @@ Status Shuffle(JxlMemoryManager* memory_manager, uint8_t* data, size_t size,
   return true;
 }
 
-// Two base-128 varints at up to 10 bytes each.
-constexpr size_t kPreambleSize = 20;
+// Two base-128 varints at up to 9 bytes each.
+constexpr size_t kPreambleSize = 18;
 
 // Decodes a base-128 unsigned varint into *out, advancing *pos by the exact
-// number of bytes consumed. Returns an error if the input is truncated, if
-// the terminator (top-bit-clear byte) is not seen within 10 bytes, or if the
-// 10th byte encodes a value that does not fit in a uint64_t.
+// number of bytes consumed. Returns an error if the input is truncated or if
+// the terminator (top-bit-clear byte) is not seen within 9 bytes (shift <= 56).
 Status DecodeVarInt(const uint8_t* input, size_t inputSize, size_t* pos,
                     uint64_t* out) {
   uint64_t ret = 0;
-  // 9 bytes cover bits 0..62; the 10th byte may only contribute bit 63.
+  // The spec requires shift <= 56 before reading each byte (at most 9 bytes).
   for (size_t i = 0; i < 9; ++i) {
     if (*pos >= inputSize) {
       return JXL_FAILURE("DecodeVarInt: truncated input");
@@ -74,19 +73,7 @@ Status DecodeVarInt(const uint8_t* input, size_t inputSize, size_t* pos,
       return true;
     }
   }
-  if (*pos >= inputSize) {
-    return JXL_FAILURE("DecodeVarInt: truncated input (10th byte)");
-  }
-  const uint8_t byte = input[(*pos)++];
-  if ((byte & 0x80) != 0) {
-    return JXL_FAILURE("DecodeVarInt: varint exceeds 10 bytes");
-  }
-  if ((byte & 0x7E) != 0) {
-    return JXL_FAILURE("DecodeVarInt: value exceeds 2^64 - 1");
-  }
-  ret |= static_cast<uint64_t>(byte & 0x01) << 63;
-  *out = ret;
-  return true;
+  return JXL_FAILURE("DecodeVarInt: varint exceeds 9 bytes");
 }
 
 }  // namespace
