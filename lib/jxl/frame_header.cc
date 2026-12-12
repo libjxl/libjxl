@@ -390,6 +390,10 @@ Status FrameHeader::VisitFields(Visitor* JXL_RESTRICT visitor) {
   if (visitor->Conditional(frame_type != kDCFrame && !is_last)) {
     JXL_QUIET_RETURN_IF_ERROR(
         visitor->U32(Val(0), Val(1), Val(2), Val(3), 0, &save_as_reference));
+    if (visitor->IsReading() && nonserialized_is_preview &&
+        save_as_reference != 0) {
+      return JXL_FAILURE("Preview frame must have save_as_reference == 0");
+    }
   }
 
   // If this frame is not blended on another frame post-color-transform, it may
@@ -435,7 +439,12 @@ Status FrameHeader::VisitFields(Visitor* JXL_RESTRICT visitor) {
 
   JXL_QUIET_RETURN_IF_ERROR(visitor->BeginExtensions(&extensions));
   // Extensions: in chronological order of being added to the format.
-  return visitor->EndExtensions();
+  JXL_QUIET_RETURN_IF_ERROR(visitor->EndExtensions());
+  if (visitor->IsReading() && nonserialized_is_preview) {
+    // Preview frames are standalone and cannot be referenced.
+    is_last = true;
+  }
+  return true;
 }
 
 #if JXL_DEBUG_V_LEVEL >= 1
