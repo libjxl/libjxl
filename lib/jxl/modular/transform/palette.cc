@@ -55,8 +55,8 @@ Status InvPalette(Image &input, uint32_t begin_c, uint32_t nb_colors,
   if (w == 0) {
     // Nothing to do.
     // Avoid touching "empty" channels with non-zero height.
-  } else if (nb_deltas == 0 && predictor == Predictor::Zero) {
-    if (nb == 1) {
+  } else if (predictor == Predictor::Zero) {
+    if (nb == 1 && nb_deltas == 0 && palette.w > 0) {
       const auto process_row = [&](const uint32_t task,
                                    size_t /* thread */) -> Status {
         const size_t y = task;
@@ -81,7 +81,7 @@ Status InvPalette(Image &input, uint32_t begin_c, uint32_t nb_colors,
         const pixel_type *p_index = input.channel[c0].Row(y);
         for (int c = 0; c < nb; c++) p_out[c] = input.channel[c0 + c].Row(y);
         for (size_t x = 0; x < w; x++) {
-          const int index = p_index[x];
+          const int index = std::max(0, p_index[x]);
           for (int c = 0; c < nb; c++) {
             p_out[c][x] = palette_internal::GetPaletteValue(
                 p_palette, index, /*c=*/c,
