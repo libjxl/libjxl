@@ -149,7 +149,7 @@ TEST(RenderPipelineTest, CallAllGroups) {
   for (size_t i = 0; i < frame_dimensions.num_groups; i++) {
     auto input_buffers = pipeline->GetInputBuffers(i, 0);
     const auto& buffer = input_buffers.GetBuffer(0);
-    FillPlane(0.0f, buffer.first, buffer.second);
+    ASSERT_TRUE(FillPlane(0.0f, buffer.first, buffer.second));
     ASSERT_TRUE(input_buffers.Done());
   }
 
@@ -191,7 +191,7 @@ TEST(RenderPipelineTest, CallAllGroupsFast) {
   for (size_t i = 0; i < frame_dimensions.num_groups; i++) {
     auto input_buffers = pipeline->GetInputBuffers(i, 0);
     const auto& buffer = input_buffers.GetBuffer(0);
-    FillPlane(0.0f, buffer.first, buffer.second);
+    ASSERT_TRUE(FillPlane(0.0f, buffer.first, buffer.second));
     ASSERT_TRUE(input_buffers.Done());
   }
 

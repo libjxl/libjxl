@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 #include "lib/jxl/base/compiler_specific.h"
 #include "lib/jxl/base/printf_macros.h"
@@ -76,6 +77,77 @@ TEST(ImageTest, TestFill) {
   ASSERT_TRUE(TestFillT<uint8_t>());
   ASSERT_TRUE(TestFillT<int16_t>());
   ASSERT_TRUE(TestFillT<float>());
+}
+
+TEST(ImageTest, PlaneViewUsesLocalCoordinates) {
+  JXL_TEST_ASSIGN_OR_DIE(
+      Plane<uint8_t> image,
+      Plane<uint8_t>::Create(jxl::test::MemoryManager(), 8, 5));
+  FillImage(uint8_t{0}, &image);
+  const Rect rect(2, 1, 4, 3);
+  ASSERT_TRUE(FillPlane(uint8_t{7}, &image, rect));
+  JXL_TEST_ASSIGN_OR_DIE(auto view, PlaneView<uint8_t>::Create(image, rect));
+  JXL_TEST_ASSIGN_OR_DIE(auto row, view.Row(2));
+  ASSERT_EQ(4u, row.size());
+  row[3] = 9;
+  JXL_TEST_ASSIGN_OR_DIE(auto read,
+                         PlaneView<const uint8_t>::Create(image, rect));
+  JXL_TEST_ASSIGN_OR_DIE(auto last, read.Row(2));
+  EXPECT_EQ(9, last[3]);
+  EXPECT_FALSE(view.Row(3).ok());
+  for (size_t y = 0; y < image.ysize(); ++y) {
+    for (size_t x = 0; x < image.xsize(); ++x) {
+      const bool inside = x >= 2 && x < 6 && y >= 1 && y < 4;
+      const int expected = x == 5 && y == 3 ? 9 : (inside ? 7 : 0);
+      EXPECT_EQ(expected, image.Row(y)[x]);
+    }
+  }
+  ASSERT_TRUE(image.ShrinkTo(5, 5));
+  EXPECT_FALSE(view.Row(0).ok());
+  EXPECT_FALSE(read.Row(0).ok());
+}
+
+TEST(ImageTest, PlaneViewEmptyAndInvalidRegions) {
+  JXL_TEST_ASSIGN_OR_DIE(
+      Plane<uint8_t> image,
+      Plane<uint8_t>::Create(jxl::test::MemoryManager(), 4, 3));
+  FillImage(uint8_t{7}, &image);
+  JXL_TEST_ASSIGN_OR_DIE(auto empty,
+                         PlaneView<uint8_t>::Create(image, Rect(4, 0, 0, 3)));
+  JXL_TEST_ASSIGN_OR_DIE(auto row, empty.Row(2));
+  EXPECT_TRUE(row.empty());
+  JXL_TEST_ASSIGN_OR_DIE(auto bottom,
+                         PlaneView<uint8_t>::Create(image, Rect(0, 3, 4, 0)));
+  EXPECT_FALSE(bottom.Row(0).ok());
+  const size_t max = std::numeric_limits<size_t>::max();
+  for (const Rect& bad : {Rect(max, 0, 2, 1), Rect(0, max, 1, 2),
+                          Rect(1, 0, max, 1), Rect(0, 1, 1, max)}) {
+    EXPECT_FALSE(PlaneView<uint8_t>::Create(image, bad).ok());
+  }
+  EXPECT_FALSE(FillPlane(uint8_t{9}, &image, Rect(0, 1, 4, 3)));
+  EXPECT_EQ(7, image.Row(1)[0]);
+}
+
+TEST(ImageTest, PaddedCopyRejectsInsufficientSpace) {
+  JXL_TEST_ASSIGN_OR_DIE(
+      Plane<uint8_t> src,
+      Plane<uint8_t>::Create(jxl::test::MemoryManager(), 5, 5));
+  JXL_TEST_ASSIGN_OR_DIE(
+      Plane<uint8_t> dst,
+      Plane<uint8_t>::Create(jxl::test::MemoryManager(), 5, 5));
+  FillImage(uint8_t{1}, &src);
+  FillImage(uint8_t{7}, &dst);
+  const Rect center(1, 1, 3, 3);
+  for (const Rect& edge : {Rect(0, 1, 3, 3), Rect(1, 0, 3, 3), Rect(2, 1, 3, 3),
+                           Rect(1, 2, 3, 3)}) {
+    EXPECT_FALSE(CopyImageToWithPadding(center, src, 1, edge, &dst));
+  }
+  EXPECT_FALSE(CopyImageToWithPadding(Rect(3, 1, 3, 3), src, 1, center, &dst));
+  for (size_t y = 0; y < dst.ysize(); ++y) {
+    for (size_t x = 0; x < dst.xsize(); ++x) {
+      EXPECT_EQ(7, dst.Row(y)[x]);
+    }
+  }
 }
 
 TEST(ImageTest, ConvertLogicalRowAndClamp) {

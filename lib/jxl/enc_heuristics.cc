@@ -904,7 +904,7 @@ Status ComputeARHeuristics(const FrameHeader& frame_header,
   if (cparams.butteraugli_distance < kMinButteraugliForDynamicAR ||
       cparams.speed_tier > SpeedTier::kWombat ||
       frame_header.loop_filter.epf_iters == 0) {
-    FillPlane(static_cast<uint8_t>(4), &epf_sharpness, Rect(epf_sharpness));
+    FillImage(static_cast<uint8_t>(4), &epf_sharpness);
     return true;
   }
 
@@ -926,7 +926,7 @@ Status ComputeARHeuristics(const FrameHeader& frame_header,
   }
   std::array<ImageF, kNumEPFVals> error_images;
   for (uint8_t val : epf_steps) {
-    FillPlane(val, &epf_sharpness, Rect(epf_sharpness));
+    FillImage(val, &epf_sharpness);
     JXL_ASSIGN_OR_RETURN(
         Image3F decoded,
         ReconstructImage(frame_header, shared, enc_state->coeffs, pool));
@@ -1210,7 +1210,7 @@ Status LossyFrameHeuristics(const FrameHeader& frame_header,
   // Refine quantization levels.
   if (!streaming_mode && !cparams.disable_perceptual_optimizations) {
     ImageB& epf_sharpness = shared.epf_sharpness;
-    FillPlane(static_cast<uint8_t>(4), &epf_sharpness, Rect(epf_sharpness));
+    FillImage(static_cast<uint8_t>(4), &epf_sharpness);
     JXL_RETURN_IF_ERROR(FindBestQuantizer(frame_header, linear, *opsin,
                                           initial_quant_field, enc_state, cms,
                                           pool, aux_out));

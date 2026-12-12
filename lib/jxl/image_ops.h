@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 #include "lib/jxl/base/common.h"
 #include "lib/jxl/base/compiler_specific.h"
@@ -47,8 +48,8 @@ namespace detail {
 
 // Check the logical dimensions before accessing the first row. In particular,
 // the row stride can include padding or pixels hidden by ShrinkTo().
-template <typename T>
-bool FitsInPlane(const Rect& rect, const Plane<T>& plane) {
+template <typename Image>
+bool FitsInPlane(const Rect& rect, const Image& plane) {
   return rect.x0() <= plane.xsize() &&
          rect.xsize() <= plane.xsize() - rect.x0() &&
          rect.y0() <= plane.ysize() &&
@@ -57,20 +58,55 @@ bool FitsInPlane(const Rect& rect, const Plane<T>& plane) {
 
 }  // namespace detail
 
+// A non-owning rectangular view of logical pixels, excluding SIMD padding.
+// The plane must outlive the view and any returned rows. Resizing or moving
+// the plane invalidates outstanding rows.
+template <typename T>
+class PlaneView {
+  using Storage = Plane<typename std::remove_const<T>::type>;
+  using PlaneType = typename std::conditional<std::is_const<T>::value,
+                                              const Storage, Storage>::type;
+
+ public:
+  static StatusOr<PlaneView> Create(PlaneType& plane, const Rect& rect) {
+    if (!detail::FitsInPlane(rect, plane)) {
+      return JXL_FAILURE("Rectangle outside plane");
+    }
+    return PlaneView(plane, rect);
+  }
+  static StatusOr<PlaneView> Create(PlaneType&&, const Rect&) = delete;
+
+  size_t xsize() const { return rect_.xsize(); }
+  size_t ysize() const { return rect_.ysize(); }
+
+  StatusOr<Span<T>> Row(size_t y) const {
+    // ShrinkTo can change the logical bounds without moving the storage.
+    if (y >= ysize() || !detail::FitsInPlane(rect_, *plane_)) {
+      return JXL_FAILURE("Row outside plane view");
+    }
+    if (xsize() == 0) return Span<T>();
+    return Span<T>(rect_.Row(plane_, y), xsize());
+  }
+
+ private:
+  PlaneView(PlaneType& plane, const Rect& rect) : plane_(&plane), rect_(rect) {}
+
+  PlaneType* plane_;
+  Rect rect_;
+};
+
 // Copies `from:rect_from` to `to:rect_to`.
 template <typename T>
 Status CopyImageTo(const Rect& rect_from, const Plane<T>& from,
                    const Rect& rect_to, Plane<T>* JXL_RESTRICT to) {
   JXL_ENSURE(SameSize(rect_from, rect_to));
-  if (!detail::FitsInPlane(rect_from, from) ||
-      !detail::FitsInPlane(rect_to, *to)) {
-    return JXL_FAILURE("Copy rectangle outside plane");
-  }
+  JXL_ASSIGN_OR_RETURN(const auto src,
+                       PlaneView<const T>::Create(from, rect_from));
+  JXL_ASSIGN_OR_RETURN(const auto dst, PlaneView<T>::Create(*to, rect_to));
   if (rect_from.xsize() == 0) return true;
-  for (size_t y = 0; y < rect_from.ysize(); ++y) {
-    const Span<const T> row_from(rect_from.ConstRow(from, y),
-                                 rect_from.xsize());
-    const Span<T> row_to(rect_to.Row(to, y), rect_to.xsize());
+  for (size_t y = 0; y < dst.ysize(); ++y) {
+    JXL_ASSIGN_OR_RETURN(const auto row_from, src.Row(y));
+    JXL_ASSIGN_OR_RETURN(const auto row_to, dst.Row(y));
     std::copy(row_from.begin(), row_from.end(), row_to.begin());
   }
   return true;
@@ -92,16 +128,14 @@ template <typename T, typename U>
 Status ConvertPlaneAndClamp(const Rect& rect_from, const Plane<T>& from,
                             const Rect& rect_to, Plane<U>* JXL_RESTRICT to) {
   JXL_ENSURE(SameSize(rect_from, rect_to));
-  if (!detail::FitsInPlane(rect_from, from) ||
-      !detail::FitsInPlane(rect_to, *to)) {
-    return JXL_FAILURE("Conversion rectangle outside plane");
-  }
+  JXL_ASSIGN_OR_RETURN(const auto src,
+                       PlaneView<const T>::Create(from, rect_from));
+  JXL_ASSIGN_OR_RETURN(const auto dst, PlaneView<U>::Create(*to, rect_to));
   if (rect_from.xsize() == 0) return true;
   using M = decltype(T() + U());
-  for (size_t y = 0; y < rect_to.ysize(); ++y) {
-    const Span<const T> row_from(rect_from.ConstRow(from, y),
-                                 rect_from.xsize());
-    const Span<U> row_to(rect_to.Row(to, y), rect_to.xsize());
+  for (size_t y = 0; y < dst.ysize(); ++y) {
+    JXL_ASSIGN_OR_RETURN(const auto row_from, src.Row(y));
+    JXL_ASSIGN_OR_RETURN(const auto row_to, dst.Row(y));
     for (size_t x = 0; x < row_to.size(); ++x) {
       row_to[x] = jxl::Clamp1<M>(row_from[x], std::numeric_limits<U>::min(),
                                  std::numeric_limits<U>::max());
@@ -122,14 +156,21 @@ Status CopyImageTo(const T& from, T* JXL_RESTRICT to) {
 template <typename T>
 Status CopyImageToWithPadding(const Rect& from_rect, const T& from,
                               size_t padding, const Rect& to_rect, T* to) {
+  if (!SameSize(from_rect, to_rect) || !detail::FitsInPlane(from_rect, from) ||
+      !detail::FitsInPlane(to_rect, *to)) {
+    return JXL_FAILURE("Invalid rectangles for padded copy");
+  }
   size_t xextra0 = std::min(padding, from_rect.x0());
   size_t xextra1 =
       std::min(padding, from.xsize() - from_rect.x0() - from_rect.xsize());
   size_t yextra0 = std::min(padding, from_rect.y0());
   size_t yextra1 =
       std::min(padding, from.ysize() - from_rect.y0() - from_rect.ysize());
-  JXL_ENSURE(to_rect.x0() >= xextra0);
-  JXL_ENSURE(to_rect.y0() >= yextra0);
+  if (to_rect.x0() < xextra0 || to_rect.y0() < yextra0 ||
+      xextra1 > to->xsize() - to_rect.x1() ||
+      yextra1 > to->ysize() - to_rect.y1()) {
+    return JXL_FAILURE("Padding outside destination");
+  }
 
   return CopyImageTo(Rect(from_rect.x0() - xextra0, from_rect.y0() - yextra0,
                           from_rect.xsize() + xextra0 + xextra1,
@@ -265,13 +306,14 @@ void FillImage(const T value, Image3<T>* image) {
 }
 
 template <typename T>
-void FillPlane(const T value, Plane<T>* image, Rect rect) {
-  for (size_t y = 0; y < rect.ysize(); ++y) {
-    T* JXL_RESTRICT row = rect.Row(image, y);
-    for (size_t x = 0; x < rect.xsize(); ++x) {
-      row[x] = value;
-    }
+Status FillPlane(const T value, Plane<T>* image, Rect rect) {
+  JXL_ASSIGN_OR_RETURN(const auto dst, PlaneView<T>::Create(*image, rect));
+  if (dst.xsize() == 0) return true;
+  for (size_t y = 0; y < dst.ysize(); ++y) {
+    JXL_ASSIGN_OR_RETURN(const auto row, dst.Row(y));
+    std::fill(row.begin(), row.end(), value);
   }
+  return true;
 }
 
 template <typename T>

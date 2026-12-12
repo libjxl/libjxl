@@ -924,7 +924,7 @@ StatusOr<ImageBundle> RoundtripImage(const FrameHeader& frame_header,
         &group_dec_caches[thread], thread, input, nullptr, nullptr));
     for (size_t c = 0; c < metadata.num_extra_channels; c++) {
       std::pair<ImageF*, Rect> ri = input.GetBuffer(3 + c);
-      FillPlane(0.0f, ri.first, ri.second);
+      JXL_RETURN_IF_ERROR(FillPlane(0.0f, ri.first, ri.second));
     }
     JXL_RETURN_IF_ERROR(input.Done());
     return true;
