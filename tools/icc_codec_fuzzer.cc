@@ -18,13 +18,14 @@
 #include "lib/jxl/dec_bit_reader.h"
 #endif
 
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/fuzztest.h"
 #include "lib/jxl/padded_bytes.h"
 
 namespace jxl {
 Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result);
-Status UnpredictICC(const uint8_t* enc, size_t size, PaddedBytes* result);
+Status UnpredictICC(Bytes enc, PaddedBytes* result);
 }  // namespace jxl
 
 namespace {
@@ -84,7 +85,7 @@ int DoTestOneInput(const uint8_t* data, size_t size) {
   if (read) {
     // Reading (unpredicting) parses the compressed format.
     PaddedBytes result{memory_manager.get()};
-    (void)jxl::UnpredictICC(data, size, &result);
+    (void)jxl::UnpredictICC(jxl::Bytes(data, size), &result);
   } else {
     // Writing (predicting) parses the original ICC profile.
     PaddedBytes result{memory_manager.get()};
@@ -92,7 +93,7 @@ int DoTestOneInput(const uint8_t* data, size_t size) {
     // fuzzer fail if not.
     Check(jxl::PredictICC(data, size, &result));
     PaddedBytes reconstructed{memory_manager.get()};
-    Check(jxl::UnpredictICC(result.data(), result.size(), &reconstructed));
+    Check(jxl::UnpredictICC(jxl::Bytes(result), &reconstructed));
     Check(reconstructed.size() == size);
     Check(memcmp(data, reconstructed.data(), size) == 0);
   }

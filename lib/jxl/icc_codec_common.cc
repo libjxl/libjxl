@@ -11,6 +11,7 @@
 #include <tuple>
 
 #include "lib/jxl/base/byte_order.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/padded_bytes.h"
 
@@ -59,8 +60,8 @@ Status AppendUint32(uint32_t value, PaddedBytes* data) {
   return true;
 }
 
-Tag DecodeKeyword(const uint8_t* data, size_t size, size_t pos) {
-  if (pos + 4 > size) return {{' ', ' ', ' ', ' '}};
+Tag DecodeKeyword(Bytes data, size_t pos) {
+  if (pos + 4 > data.size()) return {{' ', ' ', ' ', ' '}};
   return {{data[pos], data[pos + 1], data[pos + 2], data[pos + 3]}};
 }
 

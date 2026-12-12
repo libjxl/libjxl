@@ -12,6 +12,7 @@
 #include <cstdint>
 
 #include "lib/jxl/base/common.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/dec_ans.h"
 #include "lib/jxl/dec_bit_reader.h"
@@ -31,8 +32,9 @@ namespace {
 // scanline order but with missing elements skipped (which may occur in multiple
 // locations), the output is the result matrix in scanline order (with
 // no need to skip missing elements as they are past the end of the data).
-Status Shuffle(JxlMemoryManager* memory_manager, uint8_t* data, size_t size,
+Status Shuffle(JxlMemoryManager* memory_manager, Span<uint8_t> data,
                size_t width) {
+  const size_t size = data.size();
   size_t height = (size + width - 1) / width;  // amount of rows of output
   PaddedBytes result(memory_manager);
   JXL_ASSIGN_OR_RETURN(result,
@@ -59,12 +61,15 @@ constexpr size_t kPreambleSize = 20;
 // number of bytes consumed. Returns an error if the input is truncated, if
 // the terminator (top-bit-clear byte) is not seen within 10 bytes, or if the
 // 10th byte encodes a value that does not fit in a uint64_t.
-Status DecodeVarInt(const uint8_t* input, size_t inputSize, size_t* pos,
-                    uint64_t* out) {
+//
+// `input` is a bounded view, so every element access is checked against its
+// length; the explicit `*pos >= input.size()` guards reject truncated
+// (untrusted) input gracefully before any read.
+Status DecodeVarInt(Bytes input, size_t* pos, uint64_t* out) {
   uint64_t ret = 0;
   // 9 bytes cover bits 0..62; the 10th byte may only contribute bit 63.
   for (size_t i = 0; i < 9; ++i) {
-    if (*pos >= inputSize) {
+    if (*pos >= input.size()) {
       return JXL_FAILURE("DecodeVarInt: truncated input");
     }
     const uint8_t byte = input[(*pos)++];
@@ -74,7 +79,7 @@ Status DecodeVarInt(const uint8_t* input, size_t inputSize, size_t* pos,
       return true;
     }
   }
-  if (*pos >= inputSize) {
+  if (*pos >= input.size()) {
     return JXL_FAILURE("DecodeVarInt: truncated input (10th byte)");
   }
   const uint8_t byte = input[(*pos)++];
@@ -94,14 +99,14 @@ Status DecodeVarInt(const uint8_t* input, size_t inputSize, size_t* pos,
 // Mimics the beginning of UnpredictICC for quick validity check.
 // At least kPreambleSize bytes of data should be valid at invocation time.
 Status CheckPreamble(const PaddedBytes& data, size_t enc_size) {
-  const uint8_t* enc = data.data();
-  size_t size = data.size();
+  const Bytes enc(data);
+  const size_t size = enc.size();
   size_t pos = 0;
   uint64_t osize;
-  JXL_RETURN_IF_ERROR(DecodeVarInt(enc, size, &pos, &osize));
+  JXL_RETURN_IF_ERROR(DecodeVarInt(enc, &pos, &osize));
   JXL_RETURN_IF_ERROR(CheckIs32Bit(osize));
   uint64_t csize;
-  JXL_RETURN_IF_ERROR(DecodeVarInt(enc, size, &pos, &csize));
+  JXL_RETURN_IF_ERROR(DecodeVarInt(enc, &pos, &csize));
   JXL_RETURN_IF_ERROR(CheckIs32Bit(csize));
   JXL_RETURN_IF_ERROR(CheckOutOfBounds(pos, csize, size));
   // We expect that UnpredictICC inflates input, not the other way round.
@@ -116,21 +121,32 @@ Status CheckPreamble(const PaddedBytes& data, size_t enc_size) {
 }
 
 // Decodes the result of PredictICC back to a valid ICC profile.
-Status UnpredictICC(const uint8_t* enc, size_t size, PaddedBytes* result) {
+//
+// `enc` is a bounded view over the (untrusted) decompressed stream; all byte
+// accesses below go through it, so an out-of-range index is caught rather than
+// reading past the buffer. The explicit `CheckOutOfBounds` / bounds checks are
+// kept: they turn a malformed file into a graceful decode error instead of a
+// debug-only assert.
+Status UnpredictICC(Bytes enc, PaddedBytes* result) {
   if (!result->empty()) return JXL_FAILURE("result must be empty initially");
   JxlMemoryManager* memory_manager = result->memory_manager();
+  const size_t size = enc.size();
   size_t pos = 0;
   uint64_t osize;
-  JXL_RETURN_IF_ERROR(DecodeVarInt(enc, size, &pos, &osize));  // Output size
+  JXL_RETURN_IF_ERROR(DecodeVarInt(enc, &pos, &osize));  // Output size
   JXL_RETURN_IF_ERROR(CheckIs32Bit(osize));
   uint64_t csize;
-  JXL_RETURN_IF_ERROR(DecodeVarInt(enc, size, &pos, &csize));  // Commands size
+  JXL_RETURN_IF_ERROR(DecodeVarInt(enc, &pos, &csize));  // Commands size
   // Every command is translated to at least one byte.
   JXL_RETURN_IF_ERROR(CheckIs32Bit(csize));
   size_t cpos = pos;  // pos in commands stream
   JXL_RETURN_IF_ERROR(CheckOutOfBounds(pos, csize, size));
   size_t commands_end = cpos + csize;
   pos = commands_end;  // pos in data stream
+  // Bounded view of the commands stream; `commands_end <= size` was just
+  // verified, so this never fails. Varints in the command stream are decoded
+  // against this tighter bound (previously passed as the `commands_end` size).
+  JXL_ASSIGN_OR_RETURN(const Bytes commands, enc.subspan(0, commands_end));
 
   // Header
   PaddedBytes header{memory_manager};
@@ -150,7 +166,7 @@ Status UnpredictICC(const uint8_t* enc, size_t size, PaddedBytes* result) {
 
   // Tag list
   uint64_t numtags;
-  JXL_RETURN_IF_ERROR(DecodeVarInt(enc, commands_end, &cpos, &numtags));
+  JXL_RETURN_IF_ERROR(DecodeVarInt(commands, &cpos, &numtags));
 
   if (numtags != 0) {
     numtags--;
@@ -169,7 +185,7 @@ Status UnpredictICC(const uint8_t* enc, size_t size, PaddedBytes* result) {
         break;
       } else if (tagcode == kCommandTagUnknown) {
         JXL_RETURN_IF_ERROR(CheckOutOfBounds(pos, 4, size));
-        tag = DecodeKeyword(enc, size, pos);
+        tag = DecodeKeyword(enc, pos);
         pos += 4;
       } else if (tagcode == kCommandTagTRC) {
         tag = kRtrcTag;
@@ -192,7 +208,7 @@ Status UnpredictICC(const uint8_t* enc, size_t size, PaddedBytes* result) {
       }
 
       if (command & kFlagBitOffset) {
-        JXL_RETURN_IF_ERROR(DecodeVarInt(enc, commands_end, &cpos, &tagstart));
+        JXL_RETURN_IF_ERROR(DecodeVarInt(commands, &cpos, &tagstart));
       } else {
         JXL_RETURN_IF_ERROR(CheckIs32Bit(prevtagstart));
         tagstart = prevtagstart + prevtagsize;
@@ -200,7 +216,7 @@ Status UnpredictICC(const uint8_t* enc, size_t size, PaddedBytes* result) {
       JXL_RETURN_IF_ERROR(CheckIs32Bit(tagstart));
       JXL_RETURN_IF_ERROR(AppendUint32(tagstart, result));
       if (command & kFlagBitSize) {
-        JXL_RETURN_IF_ERROR(DecodeVarInt(enc, commands_end, &cpos, &tagsize));
+        JXL_RETURN_IF_ERROR(DecodeVarInt(commands, &cpos, &tagsize));
       }
       JXL_RETURN_IF_ERROR(CheckIs32Bit(tagsize));
       JXL_RETURN_IF_ERROR(AppendUint32(tagsize, result));
@@ -236,14 +252,14 @@ Status UnpredictICC(const uint8_t* enc, size_t size, PaddedBytes* result) {
     uint8_t command = enc[cpos++];
     if (command == kCommandInsert) {
       uint64_t num;
-      JXL_RETURN_IF_ERROR(DecodeVarInt(enc, commands_end, &cpos, &num));
+      JXL_RETURN_IF_ERROR(DecodeVarInt(commands, &cpos, &num));
       JXL_RETURN_IF_ERROR(CheckOutOfBounds(pos, num, size));
       for (size_t i = 0; i < num; i++) {
         JXL_RETURN_IF_ERROR(result->push_back(enc[pos++]));
       }
     } else if (command == kCommandShuffle2 || command == kCommandShuffle4) {
       uint64_t num;
-      JXL_RETURN_IF_ERROR(DecodeVarInt(enc, commands_end, &cpos, &num));
+      JXL_RETURN_IF_ERROR(DecodeVarInt(commands, &cpos, &num));
       JXL_RETURN_IF_ERROR(CheckOutOfBounds(pos, num, size));
       PaddedBytes shuffled(memory_manager);
       JXL_ASSIGN_OR_RETURN(shuffled,
@@ -252,9 +268,11 @@ Status UnpredictICC(const uint8_t* enc, size_t size, PaddedBytes* result) {
         shuffled[i] = enc[pos + i];
       }
       if (command == kCommandShuffle2) {
-        JXL_RETURN_IF_ERROR(Shuffle(memory_manager, shuffled.data(), num, 2));
+        JXL_RETURN_IF_ERROR(
+            Shuffle(memory_manager, Span<uint8_t>(shuffled.data(), num), 2));
       } else if (command == kCommandShuffle4) {
-        JXL_RETURN_IF_ERROR(Shuffle(memory_manager, shuffled.data(), num, 4));
+        JXL_RETURN_IF_ERROR(
+            Shuffle(memory_manager, Span<uint8_t>(shuffled.data(), num), 4));
       }
       for (size_t i = 0; i < num; i++) {
         JXL_RETURN_IF_ERROR(result->push_back(shuffled[i]));
@@ -272,7 +290,7 @@ Status UnpredictICC(const uint8_t* enc, size_t size, PaddedBytes* result) {
 
       uint64_t stride = width;
       if (flags & 16) {
-        JXL_RETURN_IF_ERROR(DecodeVarInt(enc, commands_end, &cpos, &stride));
+        JXL_RETURN_IF_ERROR(DecodeVarInt(commands, &cpos, &stride));
         if (stride < width) {
           return JXL_FAILURE("Invalid stride");
         }
@@ -287,7 +305,7 @@ Status UnpredictICC(const uint8_t* enc, size_t size, PaddedBytes* result) {
       }
 
       uint64_t num;
-      JXL_RETURN_IF_ERROR(DecodeVarInt(enc, commands_end, &cpos, &num));  // in bytes
+      JXL_RETURN_IF_ERROR(DecodeVarInt(commands, &cpos, &num));  // in bytes
       JXL_RETURN_IF_ERROR(CheckOutOfBounds(pos, num, size));
 
       PaddedBytes shuffled(memory_manager);
@@ -298,8 +316,8 @@ Status UnpredictICC(const uint8_t* enc, size_t size, PaddedBytes* result) {
         shuffled[i] = enc[pos + i];
       }
       if (width > 1) {
-        JXL_RETURN_IF_ERROR(
-            Shuffle(memory_manager, shuffled.data(), num, width));
+        JXL_RETURN_IF_ERROR(Shuffle(
+            memory_manager, Span<uint8_t>(shuffled.data(), num), width));
       }
 
       size_t start = result->size();
@@ -417,7 +435,7 @@ Status ICCReader::Process(BitReader* reader, PaddedBytes* icc) {
   }
 
   icc->clear();
-  return UnpredictICC(decompressed_.data(), decompressed_.size(), icc);
+  return UnpredictICC(Bytes(decompressed_), icc);
 }
 
 Status ICCReader::CheckEOI(BitReader* reader) {

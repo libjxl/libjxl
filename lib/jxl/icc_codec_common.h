@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 
 namespace jxl {
@@ -55,7 +56,7 @@ static const Tag kXyz_Tag = {{'X', 'Y', 'Z', ' '}};
 
 // Tag names focused on RGB and GRAY monitor profiles
 static constexpr size_t kNumTagStrings = 17;
-static constexpr const Tag* kTagStrings[kNumTagStrings] = {
+static constexpr std::array<const Tag*, kNumTagStrings> kTagStrings = {
     &kCprtTag, &kWtptTag, &kBkptTag, &kRxyzTag, &kGxyzTag, &kBxyzTag,
     &kKxyzTag, &kRtrcTag, &kGtrcTag, &kBtrcTag, &kKtrcTag, &kChadTag,
     &kDescTag, &kChrmTag, &kDmndTag, &kDmddTag, &kLumiTag};
@@ -67,7 +68,7 @@ static constexpr size_t kCommandTagStringFirst = 4;
 
 // Tag types focused on RGB and GRAY monitor profiles
 static constexpr size_t kNumTypeStrings = 8;
-static constexpr const Tag* kTypeStrings[kNumTypeStrings] = {
+static constexpr std::array<const Tag*, kNumTypeStrings> kTypeStrings = {
     &kXyz_Tag, &kDescTag, &kTextTag, &kMlucTag,
     &kParaTag, &kCurvTag, &kSf32Tag, &kGbd_Tag};
 
@@ -85,7 +86,7 @@ static constexpr size_t kNumICCContexts = 41;
 
 uint32_t DecodeUint32(const uint8_t* data, size_t size, size_t pos);
 Status AppendUint32(uint32_t value, PaddedBytes* data);
-Tag DecodeKeyword(const uint8_t* data, size_t size, size_t pos);
+Tag DecodeKeyword(Bytes data, size_t pos);
 void EncodeKeyword(const Tag& keyword, uint8_t* data, size_t size, size_t pos);
 Status AppendKeyword(const Tag& keyword, PaddedBytes* data);
 
