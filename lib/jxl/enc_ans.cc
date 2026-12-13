@@ -783,16 +783,23 @@ Status EntropyEncodingData::ChooseUintConfigs(
   }
 
   size_t num_histo = clustered_histograms.size();
-  std::vector<uint8_t> is_valid(num_histo);
+  std::vector<size_t> zero_counts(num_histo);
   std::vector<size_t> histo_volume(2 * num_histo);
   std::vector<size_t> histo_offset(2 * num_histo + 1);
   std::vector<uint32_t> max_value_per_histo(2 * num_histo);
 
-  // TODO(veluca): do not ignore lz77 commands.
-
+  // Every config encodes a literal zero as symbol zero with no extra
+  // bits. Count those once and keep all LZ77 lengths, including zero.
+  const auto skip_token = [](const Token& token) {
+    return token.value == 0 && !token.is_lz77_length;
+  };
   for (const auto& stream : tokens) {
     for (const auto& token : stream) {
       size_t histo = context_map[token.context];
+      if (skip_token(token)) {
+        ++zero_counts[histo];
+        continue;
+      }
       histo_volume[histo + (token.is_lz77_length ? num_histo : 0)]++;
     }
   }
@@ -808,6 +815,7 @@ Status EntropyEncodingData::ChooseUintConfigs(
     std::vector<size_t> next_offset = histo_offset;  // copy
     for (const auto& stream : tokens) {
       for (const auto& token : stream) {
+        if (skip_token(token)) continue;
         size_t histo =
             context_map[token.context] + (token.is_lz77_length ? num_histo : 0);
         transposed[next_offset[histo]++] = token.value;
@@ -833,6 +841,7 @@ Status EntropyEncodingData::ChooseUintConfigs(
       AlignedMemory::Create(memory_manager, (max_histo_volume + max_vec_size) *
                                                 sizeof(uint32_t)));
   for (size_t h = 0; h < num_histo; h++) {
+    JXL_ENSURE(zero_counts[h] <= std::numeric_limits<ANSHistBin>::max());
     float best_cost = std::numeric_limits<float>::max();
     for (HybridUintConfig cfg : configs) {
       uint32_t max_v = max_value_per_histo[h];
@@ -849,6 +858,7 @@ Status EntropyEncodingData::ChooseUintConfigs(
 
       Histogram histo;
       histo.EnsureCapacity(capacity);
+      histo.counts[0] = static_cast<ANSHistBin>(zero_counts[h]);
       size_t len = histo_volume[h];
       uint32_t* data = transposed.data() + histo_offset[h];
       size_t extra_bits = EstimateTokenCost(data, len, cfg, tmp);
