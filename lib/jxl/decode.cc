@@ -1572,6 +1572,12 @@ JxlDecoderStatus JxlDecoderSetInput(JxlDecoder* dec, const uint8_t* data,
 
 size_t JxlDecoderReleaseInput(JxlDecoder* dec) {
   size_t result = dec->avail_in;
+  if (dec->codestream_unconsumed > 0) {
+    JXL_DASSERT(dec->codestream_unconsumed <= dec->codestream_copy.size());
+    static_cast<void>(dec->codestream_copy.resize(dec->codestream_copy.size() -
+                                                  dec->codestream_unconsumed));
+    dec->codestream_unconsumed = 0;
+  }
   dec->next_in = nullptr;
   dec->avail_in = 0;
   return result;
