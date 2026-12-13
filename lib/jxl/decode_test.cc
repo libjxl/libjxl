@@ -5988,3 +5988,82 @@ TEST(DecodeTest, Non444AdaptiveDCSmoothing) {
                                         pixels.size()));
   EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderProcessInput(dec.get()));
 }
+
+#if JPEGXL_ENABLE_BOXES
+TEST(DecodeTest, BoxHeaderReleaseInputShortChunk) {
+  const size_t xsize = 16;
+  const size_t ysize = 16;
+  std::vector<uint8_t> pixels = jxl::test::GetSomeTestImage(xsize, ysize, 3, 0);
+  jxl::TestCodestreamParams params;
+  params.box_format = kCSBF_Single;
+  std::vector<uint8_t> compressed = jxl::CreateTestJXLCodestream(
+      jxl::Bytes(pixels.data(), pixels.size()), xsize, ysize, 3, params);
+
+  // Subcase 1: release input at JXL_DEC_BOX for the ftyp box, set a box output
+  // buffer, and supply a heap buffer shorter than the 8-byte box header.
+  {
+    JxlDecoderPtr dec = JxlDecoderMake(nullptr);
+    ASSERT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSubscribeEvents(dec.get(), JXL_DEC_BOX));
+    ASSERT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetInput(dec.get(), compressed.data(),
+                                                  compressed.size()));
+
+    // First box is the 12-byte signature ("JXL ") box; skip to "ftyp".
+    ASSERT_EQ(JXL_DEC_BOX, JxlDecoderProcessInput(dec.get()));
+    ASSERT_EQ(JXL_DEC_BOX, JxlDecoderProcessInput(dec.get()));
+    JxlBoxType type;
+    ASSERT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderGetBoxType(dec.get(), type, JXL_FALSE));
+    EXPECT_EQ(0, memcmp(type, "ftyp", 4));
+
+    const size_t remaining = JxlDecoderReleaseInput(dec.get());
+    ASSERT_GT(remaining, 12u);
+    const size_t pos = compressed.size() - remaining;
+
+    std::vector<uint8_t> box_out(64, 0);
+    ASSERT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetBoxBuffer(dec.get(), box_out.data(),
+                                                      box_out.size()));
+
+    // Supply only 4 bytes of the 8-byte box header.
+    std::vector<uint8_t> short_chunk(compressed.begin() + pos,
+                                     compressed.begin() + pos + 4);
+    ASSERT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetInput(dec.get(), short_chunk.data(),
+                                                  short_chunk.size()));
+    EXPECT_EQ(JXL_DEC_NEED_MORE_INPUT, JxlDecoderProcessInput(dec.get()));
+    EXPECT_EQ(short_chunk.size(), JxlDecoderReleaseInput(dec.get()));
+
+    // Provide the remaining stream starting at the box header and finish.
+    ASSERT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSetInput(dec.get(), compressed.data() + pos,
+                                 compressed.size() - pos));
+    JxlDecoderCloseInput(dec.get());
+    JxlDecoderStatus status = JxlDecoderProcessInput(dec.get());
+    EXPECT_EQ(JXL_DEC_BOX, status);
+    const size_t unused = JxlDecoderReleaseBoxBuffer(dec.get());
+    const size_t produced = box_out.size() - unused;
+    ASSERT_GE(produced, 12u);
+    EXPECT_EQ(0, memcmp(box_out.data(), "jxl ", 4));
+  }
+
+  // Subcase 2: release input at JXL_DEC_BOX and call ProcessInput with no input
+  // set, then close input with a truncated header.
+  {
+    JxlDecoderPtr dec = JxlDecoderMake(nullptr);
+    ASSERT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSubscribeEvents(dec.get(), JXL_DEC_BOX));
+    ASSERT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetInput(dec.get(), compressed.data(),
+                                                  compressed.size()));
+    ASSERT_EQ(JXL_DEC_BOX, JxlDecoderProcessInput(dec.get()));
+    const size_t remaining = JxlDecoderReleaseInput(dec.get());
+    EXPECT_EQ(compressed.size(), remaining);
+    EXPECT_EQ(JXL_DEC_NEED_MORE_INPUT, JxlDecoderProcessInput(dec.get()));
+
+    std::vector<uint8_t> short_chunk(compressed.begin(),
+                                     compressed.begin() + 4);
+    ASSERT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetInput(dec.get(), short_chunk.data(),
+                                                  short_chunk.size()));
+    JxlDecoderCloseInput(dec.get());
+    EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderProcessInput(dec.get()));
+  }
+}
+#endif  // JPEGXL_ENABLE_BOXES
