@@ -552,6 +552,14 @@ JxlEncoderStatus BrotliCompress(int quality, const uint8_t* in, size_t in_size,
   return JxlErrorOrStatus::Success();
 }
 
+bool ComputeModular16BitBufferSufficient(const jxl::ImageMetadata& m) {
+  if (!m.xyb_encoded && m.bit_depth.bits_per_sample > 12) return false;
+  for (const auto& eci : m.extra_channel_info) {
+    if (eci.bit_depth.bits_per_sample > 12) return false;
+  }
+  return true;
+}
+
 // The JXL codestream can have level 5 or level 10. Levels have certain
 // restrictions such as max allowed image dimensions. This function checks the
 // level required to support the current encoder settings. The debug_string is
@@ -626,6 +634,22 @@ int VerifyLevelSettings(const JxlEncoder* enc, std::string* debug_string) {
 
   // All level 5 checks passes, so can return the more compatible level 5
   return 5;
+}
+
+JxlEncoderStatus VerifyEncoderLevel(JxlEncoder* enc) {
+  std::string level_message;
+  int required_level = VerifyLevelSettings(enc, &level_message);
+  int verified_level = (required_level == -1) ? 10 : enc->codestream_level;
+  if (required_level == -1 ||
+      (static_cast<int>(enc->codestream_level) < required_level &&
+       enc->codestream_level != -1)) {
+    return JXL_API_ERROR(
+        enc, JXL_ENC_ERR_API_USAGE, "%s",
+        ("Codestream level verification for level " +
+         std::to_string(verified_level) + " failed: " + level_message)
+            .c_str());
+  }
+  return JxlErrorOrStatus::Success();
 }
 
 JxlEncoderStatus CheckValidBitdepth(uint32_t bits_per_sample,
@@ -1259,6 +1283,9 @@ jxl::Status JxlEncoder::ProcessOneEnqueuedInput() {
       frame_info.timecode = timecode;
       frame_info.name = input_frame->option_values.frame_name;
       jxl::CompressParams frame_cparams = input_frame->option_values.cparams;
+      if (frame_cparams.level == -1) {
+        frame_cparams.level = codestream_level;
+      }
       frame_cparams.output_mode = output_mode;
       uint32_t jxlp_ctr = static_cast<uint32_t>(jxlp_counter);
       if (!jxl::EncodeFrame(&memory_manager, frame_cparams, frame_info,
@@ -1568,6 +1595,7 @@ JxlEncoderStatus JxlEncoderSetBasicInfo(JxlEncoder* enc,
       info->exponent_bits_per_sample;
   enc->metadata.m.bit_depth.floating_point_sample =
       (info->exponent_bits_per_sample != 0u);
+  enc->metadata.m.xyb_encoded = !FROM_JXL_BOOL(info->uses_original_profile);
   enc->metadata.m.modular_16_bit_buffer_sufficient =
       (!FROM_JXL_BOOL(info->uses_original_profile) ||
        info->bits_per_sample <= 12) &&
@@ -1607,9 +1635,10 @@ JxlEncoderStatus JxlEncoderSetBasicInfo(JxlEncoder* enc,
       return JXL_API_ERROR(enc, JXL_ENC_ERR_API_USAGE,
                            "Problem setting extra channel info for alpha");
     }
+  } else {
+    enc->metadata.m.modular_16_bit_buffer_sufficient =
+        ComputeModular16BitBufferSufficient(enc->metadata.m);
   }
-
-  enc->metadata.m.xyb_encoded = !FROM_JXL_BOOL(info->uses_original_profile);
   if (info->orientation > 0 && info->orientation <= 8) {
     enc->metadata.m.orientation = info->orientation;
   } else {
@@ -1654,19 +1683,7 @@ JxlEncoderStatus JxlEncoderSetBasicInfo(JxlEncoder* enc,
     enc->metadata.m.animation.have_timecodes =
         FROM_JXL_BOOL(info->animation.have_timecodes);
   }
-  std::string level_message;
-  int required_level = VerifyLevelSettings(enc, &level_message);
-  int verified_level = (required_level == -1) ? 10 : enc->codestream_level;
-  if (required_level == -1 ||
-      (static_cast<int>(enc->codestream_level) < required_level &&
-       enc->codestream_level != -1)) {
-    return JXL_API_ERROR(
-        enc, JXL_ENC_ERR_API_USAGE, "%s",
-        ("Codestream level verification for level " +
-         std::to_string(verified_level) + " failed: " + level_message)
-            .c_str());
-  }
-  return JxlErrorOrStatus::Success();
+  return VerifyEncoderLevel(enc);
 }
 
 void JxlEncoderInitExtraChannelInfo(JxlExtraChannelType type,
@@ -1749,8 +1766,8 @@ JXL_EXPORT JxlEncoderStatus JxlEncoderSetExtraChannelInfo(
   jxl::ExtraChannelInfo& channel = enc->metadata.m.extra_channel_info[index];
   channel.type = static_cast<jxl::ExtraChannel>(info->type);
   channel.bit_depth.bits_per_sample = info->bits_per_sample;
-  enc->metadata.m.modular_16_bit_buffer_sufficient &=
-      info->bits_per_sample <= 12;
+  enc->metadata.m.modular_16_bit_buffer_sufficient =
+      ComputeModular16BitBufferSufficient(enc->metadata.m);
   channel.bit_depth.exponent_bits_per_sample = info->exponent_bits_per_sample;
   channel.bit_depth.floating_point_sample = info->exponent_bits_per_sample != 0;
   channel.dim_shift = info->dim_shift;
@@ -1761,19 +1778,7 @@ JXL_EXPORT JxlEncoderStatus JxlEncoderSetExtraChannelInfo(
   channel.spot_color[1] = info->spot_color[1];
   channel.spot_color[2] = info->spot_color[2];
   channel.spot_color[3] = info->spot_color[3];
-  std::string level_message;
-  int required_level = VerifyLevelSettings(enc, &level_message);
-  int verified_level = (required_level == -1) ? 10 : enc->codestream_level;
-  if (required_level == -1 ||
-      (static_cast<int>(enc->codestream_level) < required_level &&
-       enc->codestream_level != -1)) {
-    return JXL_API_ERROR(
-        enc, JXL_ENC_ERR_API_USAGE, "%s",
-        ("Codestream level verification for level " +
-         std::to_string(verified_level) + " failed: " + level_message)
-            .c_str());
-  }
-  return JxlErrorOrStatus::Success();
+  return VerifyEncoderLevel(enc);
 }
 
 JXL_EXPORT JxlEncoderStatus JxlEncoderSetExtraChannelName(JxlEncoder* enc,
@@ -2487,6 +2492,18 @@ JxlEncoderStatus JxlEncoderAddJPEGFrame(
   if (frame_settings->enc->metadata.m.xyb_encoded) {
     return JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_API_USAGE,
                          "Can't XYB encode a lossless JPEG");
+  }
+
+  // 16-bit JPEG quantization tables can contain values > 32767, which are
+  // encoded in a modular QuantTable stream and exceed signed 16-bit buffers.
+  for (const auto& qtable : jpeg_data->quant) {
+    if (std::any_of(qtable.values.begin(), qtable.values.end(),
+                    [](int32_t v) { return v > 32767; })) {
+      frame_settings->enc->metadata.m.modular_16_bit_buffer_sufficient = false;
+      JxlEncoderStatus level_status = VerifyEncoderLevel(frame_settings->enc);
+      if (level_status != JXL_ENC_SUCCESS) return level_status;
+      break;
+    }
   }
 
   jxl::jpeg::Blobs blobs;

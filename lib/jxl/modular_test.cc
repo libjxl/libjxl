@@ -4,7 +4,10 @@
 // license that can be found in the LICENSE file.
 
 #include <jxl/cms.h>
+#include <jxl/decode.h>
+#include <jxl/decode_cxx.h>
 #include <jxl/encode.h>
+#include <jxl/encode_cxx.h>
 #include <jxl/memory_manager.h>
 #include <jxl/types.h>
 
@@ -50,6 +53,8 @@
 #include "lib/jxl/image_metadata.h"
 #include "lib/jxl/image_ops.h"
 #include "lib/jxl/image_test_utils.h"
+#include "lib/jxl/jpeg/dec_jpeg_data_writer.h"
+#include "lib/jxl/jpeg/enc_jpeg_data.h"
 #include "lib/jxl/modular/encoding/enc_encoding.h"
 #include "lib/jxl/modular/encoding/encoding.h"
 #include "lib/jxl/modular/modular_image.h"
@@ -111,7 +116,8 @@ void TestLarge(size_t dim, size_t co_dim, size_t group_size_shift) {
     JXL_TEST_ASSIGN_OR_DIE(auto frame, t.AddFrame());
     frame.ZeroFill();
     extras::JXLCompressParams cparams;
-    cparams.AddOption(JXL_ENC_FRAME_SETTING_MODULAR_GROUP_SIZE, group_size_shift);
+    cparams.AddOption(JXL_ENC_FRAME_SETTING_MODULAR_GROUP_SIZE,
+                      group_size_shift);
     cparams.AddOption(JXL_ENC_FRAME_SETTING_EFFORT, 1);
     cparams.AddOption(JXL_ENC_FRAME_SETTING_MODULAR, 1);
     extras::JXLDecompressParams dparams;
@@ -122,29 +128,17 @@ void TestLarge(size_t dim, size_t co_dim, size_t group_size_shift) {
   }
 }
 
-TEST(ModularTest, LargeGss0) {
-  TestLarge(514 * 1024, 1, 0);
-}
+TEST(ModularTest, LargeGss0) { TestLarge(514 * 1024, 1, 0); }
 
-TEST(ModularTest, LargeGss1) {
-  TestLarge(514 * 1024, 1, 1);
-}
+TEST(ModularTest, LargeGss1) { TestLarge(514 * 1024, 1, 1); }
 
-TEST(ModularTest, LargeGss2) {
-  TestLarge(514 * 1024, 1, 2);
-}
+TEST(ModularTest, LargeGss2) { TestLarge(514 * 1024, 1, 2); }
 
-TEST(ModularTest, LargeGss3) {
-  TestLarge(514 * 1024, 1, 3);
-}
+TEST(ModularTest, LargeGss3) { TestLarge(514 * 1024, 1, 3); }
 
-TEST(ModularTest, LargeMixedGss0) {
-  TestLarge(65 * 1024, 17, 0);
-}
+TEST(ModularTest, LargeMixedGss0) { TestLarge(65 * 1024, 17, 0); }
 
-TEST(ModularTest, LargeDcGss0) {
-  TestLarge(129 * 1024, 64, 0);
-}
+TEST(ModularTest, LargeDcGss0) { TestLarge(129 * 1024, 64, 0); }
 
 /* DISABLED: uses 10+GiB memory */
 /*
@@ -665,9 +659,7 @@ TEST(ModularTest, RoundtripLosslessFloat32MixedSign) {
     auto io = jxl::make_unique<CodecInOut>(memory_manager);
     ASSERT_TRUE(io->SetSize(xsize, ysize));
     ColorEncoding color_encoding = ColorEncoding::LinearSRGB(is_gray);
-    io->metadata.m.bit_depth.bits_per_sample = 32;
-    io->metadata.m.bit_depth.exponent_bits_per_sample = 8;
-    io->metadata.m.bit_depth.floating_point_sample = true;
+    io->metadata.m.SetFloat32Samples();
     io->metadata.m.color_encoding = color_encoding;
     io->metadata.m.xyb_encoded = false;
     io->metadata.m.SetIntensityTarget(255);
@@ -861,6 +853,312 @@ TEST(ModularTest, GradientFastPathProperty9Wrap) {
     for (size_t x = 0; x < kSize; ++x) {
       ASSERT_EQ(expected[x], actual[x]) << "x=" << x << " y=" << y;
     }
+  }
+}
+
+std::vector<uint8_t> FinishAndVerifyDecode(JxlEncoder* enc,
+                                           bool* modular_16bit = nullptr) {
+  JxlEncoderCloseInput(enc);
+  std::vector<uint8_t> compressed(4096);
+  uint8_t* next_out = compressed.data();
+  size_t avail_out = compressed.size();
+  for (;;) {
+    JxlEncoderStatus st = JxlEncoderProcessOutput(enc, &next_out, &avail_out);
+    if (st == JXL_ENC_SUCCESS) {
+      compressed.resize(next_out - compressed.data());
+      break;
+    }
+    EXPECT_EQ(st, JXL_ENC_NEED_MORE_OUTPUT);
+    size_t offset = next_out - compressed.data();
+    compressed.resize(compressed.size() * 2);
+    next_out = compressed.data() + offset;
+    avail_out = compressed.size() - offset;
+  }
+  if (modular_16bit) {
+    Span<const uint8_t> cs(compressed);
+    std::vector<uint8_t> cs_buf;
+    if (compressed.size() >= 12 &&
+        memcmp(compressed.data() + 4, "JXL ", 4) == 0) {
+      for (size_t pos = 0; pos + 8 <= compressed.size();) {
+        uint32_t sz = (uint32_t{compressed[pos]} << 24) |
+                      (compressed[pos + 1] << 16) | (compressed[pos + 2] << 8) |
+                      compressed[pos + 3];
+        if (sz < 8 || pos + sz > compressed.size()) break;
+        if (memcmp(compressed.data() + pos + 4, "jxlc", 4) == 0) {
+          cs = Span<const uint8_t>(compressed.data() + pos + 8, sz - 8);
+          break;
+        }
+        if (memcmp(compressed.data() + pos + 4, "jxlp", 4) == 0 && sz > 12) {
+          cs_buf.insert(cs_buf.end(), compressed.data() + pos + 12,
+                        compressed.data() + pos + sz);
+        }
+        pos += sz;
+      }
+      if (!cs_buf.empty()) cs = Span<const uint8_t>(cs_buf);
+    }
+    EXPECT_GE(cs.size(), 2u);
+    BitReader br(Span<const uint8_t>(cs.data() + 2, cs.size() - 2));
+    SizeHeader size_header;
+    ImageMetadata metadata;
+    EXPECT_TRUE(ReadSizeHeader(&br, &size_header));
+    EXPECT_TRUE(ReadImageMetadata(&br, &metadata));
+    EXPECT_TRUE(br.Close());
+    *modular_16bit = metadata.modular_16_bit_buffer_sufficient;
+  }
+  JxlDecoderPtr dec = JxlDecoderMake(nullptr);
+  EXPECT_EQ(JXL_DEC_SUCCESS,
+            JxlDecoderSubscribeEvents(dec.get(), JXL_DEC_FULL_IMAGE));
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetInput(dec.get(), compressed.data(),
+                                                compressed.size()));
+  JxlDecoderCloseInput(dec.get());
+  std::vector<uint8_t> pixels;
+  for (;;) {
+    JxlDecoderStatus st = JxlDecoderProcessInput(dec.get());
+    if (st == JXL_DEC_NEED_IMAGE_OUT_BUFFER) {
+      JxlPixelFormat fmt = {4, JXL_TYPE_FLOAT, JXL_NATIVE_ENDIAN, 0};
+      size_t sz = 0;
+      EXPECT_EQ(JXL_DEC_SUCCESS,
+                JxlDecoderImageOutBufferSize(dec.get(), &fmt, &sz));
+      pixels.resize(sz);
+      EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetImageOutBuffer(
+                                     dec.get(), &fmt, pixels.data(), sz));
+    } else if (st == JXL_DEC_FULL_IMAGE || st == JXL_DEC_SUCCESS) {
+      if (st == JXL_DEC_SUCCESS) break;
+    } else {
+      ADD_FAILURE() << "Unexpected decoder status: " << st;
+      break;
+    }
+  }
+  return compressed;
+}
+
+template <typename ConfigureFn>
+bool EncodeDecodeAndCheck16Bit(size_t w, size_t h, uint32_t bits_per_sample,
+                               uint32_t exp_bits, bool uses_original_profile,
+                               bool pq, JxlDataType data_type,
+                               const void* pixels, size_t pixels_bytes,
+                               int level, uint32_t num_extra_channels,
+                               const void* ec_data, size_t ec_bytes,
+                               ConfigureFn configure) {
+  JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+  if (level >= 0) {
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetCodestreamLevel(enc.get(), level));
+  }
+  JxlBasicInfo info;
+  JxlEncoderInitBasicInfo(&info);
+  info.xsize = w;
+  info.ysize = h;
+  info.bits_per_sample = bits_per_sample;
+  info.exponent_bits_per_sample = exp_bits;
+  info.uses_original_profile = uses_original_profile ? JXL_TRUE : JXL_FALSE;
+  info.num_extra_channels = num_extra_channels;
+  if (pq) info.intensity_target = 10000.0f;
+  EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetBasicInfo(enc.get(), &info));
+  JxlColorEncoding ce;
+  if (exp_bits > 0) {
+    JxlColorEncodingSetToLinearSRGB(&ce, JXL_FALSE);
+    if (pq) ce.transfer_function = JXL_TRANSFER_FUNCTION_PQ;
+  } else {
+    JxlColorEncodingSetToSRGB(&ce, JXL_FALSE);
+  }
+  EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetColorEncoding(enc.get(), &ce));
+  for (uint32_t i = 0; i < num_extra_channels; ++i) {
+    JxlExtraChannelInfo eci;
+    JxlEncoderInitExtraChannelInfo(JXL_CHANNEL_OPTIONAL, &eci);
+    eci.bits_per_sample = bits_per_sample;
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderSetExtraChannelInfo(enc.get(), i, &eci));
+  }
+  JxlEncoderFrameSettings* fs =
+      JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+  configure(enc.get(), fs);
+  JxlPixelFormat fmt = {3, data_type, JXL_NATIVE_ENDIAN, 0};
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderAddImageFrame(fs, &fmt, pixels, pixels_bytes));
+  if (ec_data != nullptr) {
+    JxlPixelFormat ec_fmt = {1, data_type, JXL_NATIVE_ENDIAN, 0};
+    for (uint32_t i = 0; i < num_extra_channels; ++i) {
+      EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetExtraChannelBuffer(
+                                     fs, &ec_fmt, ec_data, ec_bytes, i));
+    }
+  }
+  bool modular_16bit = false;
+  FinishAndVerifyDecode(enc.get(), &modular_16bit);
+  return modular_16bit;
+}
+
+TEST(ModularTest, Strict16BitLargePalette) {
+  constexpr size_t kW = 256, kH = 160;
+  std::vector<uint16_t> pixels(kW * kH * 3);
+  for (size_t i = 0; i < kW * kH; ++i) {
+    pixels[i * 3 + 0] = static_cast<uint16_t>((i & 0xff) << 4);
+    pixels[i * 3 + 1] = static_cast<uint16_t>(((i >> 8) & 0x3ff) << 2);
+    pixels[i * 3 + 2] = static_cast<uint16_t>(i & 0xfff);
+  }
+  for (int effort : {7, 11}) {
+    EXPECT_TRUE(EncodeDecodeAndCheck16Bit(
+        kW, kH, 12, 0, true, false, JXL_TYPE_UINT16, pixels.data(),
+        pixels.size() * sizeof(uint16_t), -1, 0, nullptr, 0,
+        [&](JxlEncoder* enc, JxlEncoderFrameSettings* fs) {
+          if (effort == 11) JxlEncoderAllowExpertOptions(enc);
+          EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetFrameLossless(fs, JXL_TRUE));
+          EXPECT_EQ(JXL_ENC_SUCCESS,
+                    JxlEncoderFrameSettingsSetOption(
+                        fs, JXL_ENC_FRAME_SETTING_EFFORT, effort));
+          EXPECT_EQ(JXL_ENC_SUCCESS,
+                    JxlEncoderFrameSettingsSetOption(
+                        fs, JXL_ENC_FRAME_SETTING_PALETTE_COLORS, 70000));
+        }));
+  }
+}
+
+TEST(ModularTest, Strict16Bit12BitLosslessLevels) {
+  constexpr size_t kW = 64, kH = 64;
+  std::vector<uint16_t> pixels(kW * kH * 3);
+  for (size_t i = 0; i < pixels.size(); ++i) pixels[i] = (i * 137) % 4096;
+  std::vector<uint16_t> ec(kW * kH, 4095);
+  for (int level : {-1, 5, 10}) {
+    uint32_t num_ec = (level == 10) ? 5 : 0;
+    EXPECT_TRUE(EncodeDecodeAndCheck16Bit(
+        kW, kH, 12, 0, true, false, JXL_TYPE_UINT16, pixels.data(),
+        pixels.size() * sizeof(uint16_t), level, num_ec, ec.data(),
+        ec.size() * sizeof(uint16_t),
+        [&](JxlEncoder*, JxlEncoderFrameSettings* fs) {
+          EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetFrameLossless(fs, JXL_TRUE));
+          EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderFrameSettingsSetOption(
+                                         fs, JXL_ENC_FRAME_SETTING_MODULAR, 1));
+          EXPECT_EQ(JXL_ENC_SUCCESS,
+                    JxlEncoderFrameSettingsSetOption(
+                        fs, JXL_ENC_FRAME_SETTING_RESPONSIVE, 1));
+        }));
+  }
+}
+
+TEST(ModularTest, Strict16Bit12BitLossyModular) {
+  constexpr size_t kW = 64, kH = 64;
+  std::vector<uint16_t> pixels(kW * kH * 3);
+  for (size_t y = 0; y < kH; ++y) {
+    for (size_t x = 0; x < kW; ++x) {
+      size_t i = (y * kW + x) * 3;
+      pixels[i + 0] = ((x ^ y) & 1) ? 4095 : 0;
+      pixels[i + 1] = ((x + y) & 1) ? 0 : 4095;
+      pixels[i + 2] = (y & 1) ? 4095 : 0;
+    }
+  }
+  for (float dist : {10.0f, 25.0f}) {
+    EXPECT_TRUE(EncodeDecodeAndCheck16Bit(
+        kW, kH, 12, 0, true, false, JXL_TYPE_UINT16, pixels.data(),
+        pixels.size() * sizeof(uint16_t), -1, 0, nullptr, 0,
+        [&](JxlEncoder*, JxlEncoderFrameSettings* fs) {
+          EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetFrameDistance(fs, dist));
+          EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderFrameSettingsSetOption(
+                                         fs, JXL_ENC_FRAME_SETTING_MODULAR, 1));
+          EXPECT_EQ(JXL_ENC_SUCCESS,
+                    JxlEncoderFrameSettingsSetOption(
+                        fs, JXL_ENC_FRAME_SETTING_RESPONSIVE, 1));
+        }));
+  }
+}
+
+TEST(ModularTest, Strict16BitModularXYBHDR) {
+  constexpr size_t kW = 64, kH = 64;
+  for (bool pq : {true, false}) {
+    for (int responsive : {0, 1}) {
+      std::vector<float> pixels(kW * kH * 3);
+      for (size_t i = 0; i < kW * kH; ++i) {
+        pixels[i * 3 + 0] = (i & 1) ? (pq ? 1.0f : 1000.0f) : 0.0f;
+        pixels[i * 3 + 1] = (i & 2) ? (pq ? 1.0f : 1000.0f) : 0.0f;
+      }
+      EXPECT_TRUE(EncodeDecodeAndCheck16Bit(
+          kW, kH, 32, 8, false, pq, JXL_TYPE_FLOAT, pixels.data(),
+          pixels.size() * sizeof(float), -1, 0, nullptr, 0,
+          [&](JxlEncoder*, JxlEncoderFrameSettings* fs) {
+            EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetFrameDistance(fs, 0.5f));
+            EXPECT_EQ(JXL_ENC_SUCCESS,
+                      JxlEncoderFrameSettingsSetOption(
+                          fs, JXL_ENC_FRAME_SETTING_MODULAR, 1));
+            EXPECT_EQ(JXL_ENC_SUCCESS,
+                      JxlEncoderFrameSettingsSetOption(
+                          fs, JXL_ENC_FRAME_SETTING_RESPONSIVE, responsive));
+          }));
+    }
+  }
+}
+
+TEST(ModularTest, Strict16BitVarDCTDC) {
+  auto run_case = [](size_t dim, bool pq, float peak, float dist, int effort,
+                     int prog_dc, int buffering) {
+    std::vector<float> pixels(dim * dim * 3, 0.0f);
+    for (size_t y = dim / 2; y < dim; ++y) {
+      for (size_t x = 0; x < dim; ++x) {
+        size_t i = (y * dim + x) * 3;
+        pixels[i + 0] = ((x + y) & 1) ? peak : 0.0f;
+        pixels[i + 1] = peak;
+      }
+    }
+    EXPECT_TRUE(EncodeDecodeAndCheck16Bit(
+        dim, dim, 32, 8, false, pq, JXL_TYPE_FLOAT, pixels.data(),
+        pixels.size() * sizeof(float), -1, 0, nullptr, 0,
+        [&](JxlEncoder*, JxlEncoderFrameSettings* fs) {
+          EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetFrameDistance(fs, dist));
+          EXPECT_EQ(JXL_ENC_SUCCESS,
+                    JxlEncoderFrameSettingsSetOption(
+                        fs, JXL_ENC_FRAME_SETTING_EFFORT, effort));
+          if (prog_dc > 0) {
+            EXPECT_EQ(JXL_ENC_SUCCESS,
+                      JxlEncoderFrameSettingsSetOption(
+                          fs, JXL_ENC_FRAME_SETTING_PROGRESSIVE_DC, prog_dc));
+          }
+          if (buffering >= 0) {
+            EXPECT_EQ(JXL_ENC_SUCCESS,
+                      JxlEncoderFrameSettingsSetOption(
+                          fs, JXL_ENC_FRAME_SETTING_BUFFERING, buffering));
+          }
+        }));
+  };
+  run_case(32, true, 1.0f, 0.05f, 7, 0, -1);
+  run_case(32, true, 1.0f, 0.1f, 7, 0, -1);
+  run_case(32, false, 100.0f, 0.1f, 7, 0, -1);
+  run_case(32, false, 10000.0f, 1.0f, 7, 0, -1);
+  run_case(64, false, 1000.0f, 1.0f, 7, 1, -1);
+  run_case(64, false, 1000.0f, 1.0f, 7, 2, -1);
+  run_case(1024, true, 1.0f, 0.1f, 3, 0, 3);
+}
+
+JXL_TRANSCODE_JPEG_TEST(ModularTest, Strict16BitJpeg16BitDQT) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  const std::vector<uint8_t> orig =
+      ReadTestData("jxl/flower/flower.png.im_q85_420.jpg");
+  JXL_TEST_ASSIGN_OR_DIE(std::unique_ptr<jxl::jpeg::JPEGData> jpeg_data,
+                         jxl::jpeg::ParseJPG(memory_manager, jxl::Bytes(orig)));
+  ASSERT_FALSE(jpeg_data->quant.empty());
+  for (auto& q : jpeg_data->quant) {
+    q.precision = 1;
+    q.values[63] = 40000;
+  }
+  std::vector<uint8_t> jpeg_16bit;
+  ASSERT_TRUE(jxl::jpeg::WriteJpeg(
+      *jpeg_data, [&](const uint8_t* buf, size_t len) -> size_t {
+        jpeg_16bit.insert(jpeg_16bit.end(), buf, buf + len);
+        return len;
+      }));
+  {
+    JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+    JxlEncoderFrameSettings* fs =
+        JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+    ASSERT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderAddJPEGFrame(fs, jpeg_16bit.data(), jpeg_16bit.size()));
+    bool modular_16bit = true;
+    FinishAndVerifyDecode(enc.get(), &modular_16bit);
+    EXPECT_FALSE(modular_16bit);
+  }
+  {
+    JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+    ASSERT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetCodestreamLevel(enc.get(), 5));
+    JxlEncoderFrameSettings* fs =
+        JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+    EXPECT_EQ(JXL_ENC_ERROR,
+              JxlEncoderAddJPEGFrame(fs, jpeg_16bit.data(), jpeg_16bit.size()));
   }
 }
 
