@@ -143,8 +143,8 @@ Status Passes::VisitFields(Visitor* JXL_RESTRICT visitor) {
     JXL_QUIET_RETURN_IF_ERROR(visitor->U32(
         Val(0), Val(1), Val(2), BitsOffset(1, 3), 0, &num_downsample));
     JXL_ENSURE(num_downsample <= 4);  // 1,2,4,8
-    if (num_downsample > num_passes) {
-      return JXL_FAILURE("num_downsample %u > num_passes %u", num_downsample,
+    if (num_downsample >= num_passes) {
+      return JXL_FAILURE("num_downsample %u >= num_passes %u", num_downsample,
                          num_passes);
     }
 
