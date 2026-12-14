@@ -8,12 +8,15 @@
 #include <jxl/memory_manager.h>
 #include <jxl/types.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -54,6 +57,9 @@
 #include "lib/jxl/modular/encoding/encoding.h"
 #include "lib/jxl/modular/modular_image.h"
 #include "lib/jxl/modular/options.h"
+#include "lib/jxl/modular/transform/enc_palette.h"
+#include "lib/jxl/modular/transform/enc_transform.h"
+#include "lib/jxl/modular/transform/palette.h"
 #include "lib/jxl/modular/transform/squeeze_params.h"
 #include "lib/jxl/modular/transform/transform.h"
 #include "lib/jxl/padded_bytes.h"
@@ -156,6 +162,432 @@ TEST(ModularTest, LargeDcGss2) {
   TestLarge(2051 * 1024, 64, 2);
 }
 */
+
+// An image of one row with one pixel per color.
+Image ColorRow(const std::vector<std::vector<pixel_type>>& colors, size_t nb,
+               int bitdepth) {
+  JXL_TEST_ASSIGN_OR_DIE(
+      Image image, Image::Create(jxl::test::MemoryManager(), colors.size(), 1,
+                                 bitdepth, nb));
+  for (size_t c = 0; c < nb; ++c) {
+    pixel_type* row = image.channel[c].Row(0);
+    for (size_t x = 0; x < colors.size(); ++x) row[x] = colors[x][c];
+  }
+  return image;
+}
+
+// Applies the lossless palette transform to copies of image twice: with
+// nb_colors = 64, and with nb_colors = 65347, which lets the search insert
+// 2^16 + 1 colors and so turns the packed-key table off (the original,
+// map-only code). Checks that both give the same palette and indices, and
+// appends the first result to *result.
+void ExpectSamePaletteWithoutTable(const Image& image, size_t nb,
+                                   std::vector<Image>* result,
+                                   uint32_t* nb_colors) {
+  const uint32_t kTableOff = 65536 - palette_internal::kImplicitPaletteSize;
+  palette_internal::PackedColorTable probe;
+  ASSERT_FALSE(probe.Init(image, 0, nb, kTableOff));
+  std::vector<Image> out;
+  uint32_t colors[2];
+  const uint32_t limits[2] = {64, kTableOff};
+  for (size_t i = 0; i < 2; ++i) {
+    JXL_TEST_ASSIGN_OR_DIE(Image copy, Image::Clone(image));
+    out.push_back(std::move(copy));
+    Transform palette(TransformId::kPalette);
+    palette.begin_c = 0;
+    palette.num_c = nb;
+    palette.nb_colors = limits[i];
+    palette.ordered_palette = true;
+    palette.lossy_palette = false;
+    ASSERT_TRUE(TransformForward(palette, out[i], weighted::Header(), nullptr));
+    EXPECT_EQ(0u, palette.nb_deltas);
+    colors[i] = palette.nb_colors;
+  }
+  ASSERT_EQ(colors[0], colors[1]);
+  ASSERT_EQ(2u, out[0].channel.size());
+  ASSERT_EQ(2u, out[1].channel.size());
+  for (size_t ch = 0; ch < 2; ++ch) {
+    const Channel& a = out[0].channel[ch];
+    const Channel& b = out[1].channel[ch];
+    ASSERT_EQ(a.w, b.w);
+    ASSERT_EQ(a.h, b.h);
+    for (size_t y = 0; y < a.h; ++y) {
+      for (size_t x = 0; x < a.w; ++x) {
+        ASSERT_EQ(a.Row(y)[x], b.Row(y)[x]) << "ch=" << ch << " x=" << x;
+      }
+    }
+  }
+  result->push_back(std::move(out[0]));
+  *nb_colors = colors[0];
+}
+
+// The palette search memoizes color lookups in a packed-key table when the
+// channel ranges fit in 63 bits, and falls back to the map otherwise. The
+// colors of this 16-bit RGBA image span the full range in every channel, so
+// its 4-channel palette needs 64 bits and takes the fallback path (the encoder
+// only tries a 3-channel palette when the 4-channel one is not used). The
+// packed path is covered by PaletteLookupPackedKeys below.
+TEST(ModularTest, PaletteLookupFullRange16Bit) {
+  TestImage t;
+  t.SetAllBitDepths(16).SetDataType(JXL_TYPE_UINT16);
+  ASSERT_TRUE(t.SetChannels(4));
+  ASSERT_TRUE(t.SetDimensions(320, 200));
+  JXL_TEST_ASSIGN_OR_DIE(auto frame, t.AddFrame());
+  uint32_t state = 777;
+  float colors[40][4];
+  for (auto& color : colors) {
+    for (float& v : color) {
+      state = state * 1103515245u + 12345u;
+      const uint32_t r = (state >> 8) & 0xFFFF;
+      v = ((r & 3) == 0 ? 0 : (r & 3) == 1 ? 65535 : r) / 65535.0f;
+    }
+  }
+  for (size_t y = 0; y < 200; ++y) {
+    for (size_t x = 0; x < 320; ++x) {
+      const float* color = colors[((y / 8) * 41 + (x / 8) * 7) % 40];
+      for (size_t c = 0; c < 4; ++c) {
+        ASSERT_TRUE(frame.SetValue(y, x, c, color[c]));
+      }
+    }
+  }
+  for (int effort : {3, 7}) {
+    extras::JXLCompressParams cparams;
+    cparams.distance = 0.0f;
+    cparams.AddOption(JXL_ENC_FRAME_SETTING_EFFORT, effort);
+    extras::JXLDecompressParams dparams;
+    extras::PackedPixelFile ppf_out;
+    const size_t with_palette =
+        Roundtrip(t.ppf(), cparams, dparams, nullptr, &ppf_out);
+    EXPECT_EQ(0.0f, test::ComputeDistance2(t.ppf(), ppf_out));
+    cparams.AddOption(JXL_ENC_FRAME_SETTING_PALETTE_COLORS, 0);
+    const size_t without_palette =
+        Roundtrip(t.ppf(), cparams, dparams, nullptr, &ppf_out);
+    EXPECT_EQ(0.0f, test::ComputeDistance2(t.ppf(), ppf_out));
+    EXPECT_LT(with_palette, without_palette);
+  }
+}
+
+// Applies the lossless palette transform directly to images whose channel
+// ranges put the packed-key lookup at its limits, checks that the result is
+// the same as without the table, then inverts it and checks that every sample
+// is restored. Channel ranges (max - min) need, per channel:
+//   {8, 8, 8} bits                  24 bits in total: packed
+//   {21, 21, 21} bits, negative     63 bits: packed (largest packed key)
+//   {16, 16, 16, 15} bits, negative 63 bits with 4 channels: packed
+//   {32, 0} bits, extreme values    32 bits, one constant channel: packed
+//   {21, 21, 22} bits, negative     64 bits: falls back to the map
+// Every image repeats each color many times, so both passes of the palette
+// search look up colors that are already in the table.
+TEST(ModularTest, PaletteLookupPackedKeys) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  struct Case {
+    std::vector<int64_t> lo;  // per-channel minimum
+    std::vector<int64_t> hi;  // per-channel maximum
+    bool packed;              // whether the packed-key table is used
+  };
+  const int64_t m20 = int64_t{1} << 20;
+  const int64_t m30 = int64_t{1} << 30;
+  const std::vector<Case> cases = {
+      {{0, 0, 0}, {255, 255, 255}, true},
+      {{-m20, -m20, -m20}, {m20 - 1, m20 - 1, m20 - 1}, true},
+      {{0, -32768, 0, -16384}, {65535, 32767, 65535, 16383}, true},
+      {{-m30, 7}, {m30, 7}, true},
+      {{-m20, -m20, -2 * m20}, {m20 - 1, m20 - 1, 2 * m20 - 1}, false},
+  };
+  const size_t xsize = 72;
+  const size_t ysize = 40;
+  const size_t kColors = 30;
+  for (const Case& test_case : cases) {
+    const size_t nb = test_case.lo.size();
+    // Distinct colors; the first two hold every channel's minimum and maximum.
+    std::vector<std::vector<pixel_type>> colors(kColors,
+                                                std::vector<pixel_type>(nb));
+    uint64_t state = 12345;
+    for (size_t i = 0; i < kColors; ++i) {
+      for (size_t c = 0; c < nb; ++c) {
+        const int64_t lo = test_case.lo[c];
+        const int64_t span = test_case.hi[c] - lo;
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        const int64_t v =
+            i == 0 ? lo
+            : i == 1
+                ? test_case.hi[c]
+                : lo + static_cast<int64_t>((state >> 16) %
+                                            static_cast<uint64_t>(span + 1));
+        colors[i][c] = static_cast<pixel_type>(v);
+      }
+      colors[i][0] = static_cast<pixel_type>(
+          i < 2 ? colors[i][0]
+                : test_case.lo[0] + 2 + static_cast<int64_t>(i));  // distinct
+    }
+    JXL_TEST_ASSIGN_OR_DIE(Image image,
+                           Image::Create(memory_manager, xsize, ysize, 24, nb));
+    for (size_t y = 0; y < ysize; ++y) {
+      for (size_t c = 0; c < nb; ++c) {
+        pixel_type* row = image.channel[c].Row(y);
+        for (size_t x = 0; x < xsize; ++x) {
+          row[x] = colors[((y / 4) * 7 + (x / 3) * 3) % kColors][c];
+        }
+      }
+    }
+    palette_internal::PackedColorTable probe;
+    EXPECT_EQ(test_case.packed, probe.Init(image, 0, nb, 64));
+    std::vector<Image> same;
+    uint32_t nb_colors = 0;
+    ExpectSamePaletteWithoutTable(image, nb, &same, &nb_colors);
+    ASSERT_EQ(1u, same.size());
+    EXPECT_EQ(kColors, nb_colors);
+    JXL_TEST_ASSIGN_OR_DIE(Image original, Image::Clone(image));
+    Transform palette(TransformId::kPalette);
+    palette.begin_c = 0;
+    palette.num_c = nb;
+    palette.nb_colors = 64;
+    palette.ordered_palette = true;
+    palette.lossy_palette = false;
+    ASSERT_TRUE(TransformForward(palette, image, weighted::Header(), nullptr));
+    // One palette meta-channel plus one index channel replace the nb channels.
+    ASSERT_EQ(1u, image.nb_meta_channels);
+    ASSERT_EQ(2u, image.channel.size());
+    ASSERT_TRUE(palette.Inverse(image, weighted::Header(), nullptr));
+    ASSERT_EQ(nb, image.channel.size());
+    for (size_t c = 0; c < nb; ++c) {
+      for (size_t y = 0; y < ysize; ++y) {
+        const pixel_type* restored = image.channel[c].Row(y);
+        const pixel_type* expected = original.channel[c].Row(y);
+        for (size_t x = 0; x < xsize; ++x) {
+          ASSERT_EQ(expected[x], restored[x]) << "c=" << c << " x=" << x;
+        }
+      }
+    }
+  }
+}
+
+// Direct checks of the packed-key table of the lossless palette search: when
+// it is used, how large it is, that distinct colors get distinct keys below
+// the empty-slot marker, and that lookups terminate and find every key again
+// at the largest allowed load, also for nb_colors close to 2^32, where the
+// capacity must not wrap around in a 32-bit size_t.
+TEST(ModularTest, PaletteLookupTableLimits) {
+  using palette_internal::kEmptyColorKey;
+  using palette_internal::kImplicitPaletteSize;
+  using palette_internal::PackedColorTable;
+  struct Case {
+    std::vector<int64_t> lo;  // per-channel minimum
+    std::vector<int64_t> hi;  // per-channel maximum
+    bool packed;
+  };
+  const int64_t m20 = int64_t{1} << 20;
+  const int64_t m30 = int64_t{1} << 30;
+  const int64_t m31 = int64_t{1} << 31;
+  const int64_t kMin = std::numeric_limits<int32_t>::min();
+  const int64_t kMax = std::numeric_limits<int32_t>::max();
+  const std::vector<Case> cases = {
+      // 8 + 8 + 8 = 24 bits
+      {{0, 0, 0}, {255, 255, 255}, true},
+      // 21 + 21 + 21 = 63 bits, negative values
+      {{-m20, -m20, -m20}, {m20 - 1, m20 - 1, m20 - 1}, true},
+      // 16 + 16 + 16 + 15 = 63 bits, 4 channels
+      {{0, -32768, 0, -16384}, {65535, 32767, 65535, 16383}, true},
+      // 32 + 0 bits: one constant channel
+      {{-m30, 7}, {m30, 7}, true},
+      // 32 + 31 + 0 = 63 bits: full int32 range; the constant channel is
+      // shifted by 63
+      {{kMin, 0, 5}, {kMax, m31 - 1, 5}, true},
+      // 21 + 21 + 22 = 64 bits
+      {{-m20, -m20, -2 * m20}, {m20 - 1, m20 - 1, 2 * m20 - 1}, false},
+      // 32 + 32 = 64 bits
+      {{kMin, kMin}, {kMax, kMax}, false},
+      // 5 channels
+      {{0, 0, 0, 0, 0}, {1, 1, 1, 1, 1}, false},
+  };
+  for (size_t i = 0; i < cases.size(); ++i) {
+    const Case& test_case = cases[i];
+    const size_t nb = test_case.lo.size();
+    // Every combination of the extreme and middle values of each channel.
+    std::vector<std::vector<pixel_type>> values(nb);
+    for (size_t c = 0; c < nb; ++c) {
+      const int64_t lo = test_case.lo[c];
+      const int64_t hi = test_case.hi[c];
+      for (int64_t v : {lo, lo + 1, lo + (hi - lo) / 2, hi - 1, hi}) {
+        const pixel_type p = static_cast<pixel_type>(v);
+        if (v < lo || v > hi ||
+            std::find(values[c].begin(), values[c].end(), p) !=
+                values[c].end()) {
+          continue;
+        }
+        values[c].push_back(p);
+      }
+    }
+    std::vector<std::vector<pixel_type>> colors;
+    std::vector<size_t> digit(nb, 0);
+    for (;;) {
+      std::vector<pixel_type> color(nb);
+      for (size_t c = 0; c < nb; ++c) color[c] = values[c][digit[c]];
+      colors.push_back(color);
+      size_t c = 0;
+      while (c < nb && ++digit[c] == values[c].size()) digit[c++] = 0;
+      if (c == nb) break;
+    }
+    const Image image = ColorRow(colors, nb, 24);
+    PackedColorTable table;
+    ASSERT_EQ(test_case.packed, table.Init(image, 0, nb, 1024)) << i;
+    if (!test_case.packed) continue;
+    std::vector<const pixel_type*> rows(nb);
+    for (size_t c = 0; c < nb; ++c) rows[c] = image.channel[c].Row(0);
+    std::set<uint64_t> keys;
+    std::vector<size_t> slots;
+    for (size_t x = 0; x < colors.size(); ++x) {
+      const uint64_t key = table.Key(rows, x);
+      EXPECT_EQ(0u, key >> 63) << i;
+      EXPECT_TRUE(keys.insert(key).second) << "duplicate key, case " << i;
+      bool found;
+      slots.push_back(table.Find(key, &found));
+      EXPECT_FALSE(found);
+    }
+    for (size_t x = 0; x < colors.size(); ++x) {
+      bool found;
+      EXPECT_EQ(slots[x], table.Find(table.Key(rows, x), &found));
+      EXPECT_TRUE(found);
+    }
+  }
+  // Size: a power of two with at least 2 * max_entries + 2 slots, where
+  // max_entries = nb_colors + 1 + kImplicitPaletteSize <= 2^16.
+  const Image rgb = ColorRow({{0, 0, 0}, {255, 255, 255}}, 3, 8);
+  for (uint32_t nb_colors :
+       {0u, 1u, 2u, 1024u, 65346u, 65347u, 70913u, 0xFFFFFF41u, 0xFFFFFF42u,
+        0xFFFFFF9Bu, 0xFFFFFFFFu}) {
+    const uint64_t max_entries = uint64_t{nb_colors} + 1 + kImplicitPaletteSize;
+    for (int pattern = 0; pattern < 2; ++pattern) {
+      PackedColorTable table;
+      const bool used = table.Init(rgb, 0, 3, nb_colors);
+      ASSERT_EQ(max_entries <= 65536, used) << nb_colors;
+      if (!used) break;
+      const uint64_t size = table.size();
+      EXPECT_EQ(0u, size & (size - 1));
+      EXPECT_GE(size, 2 * max_entries + 2);
+      EXPECT_LT(size, 4 * max_entries + 4);
+      // Fill to max_entries distinct keys, then find each one again.
+      std::vector<size_t> slots;
+      for (uint64_t k = 0; k < max_entries; ++k) {
+        const uint64_t key =
+            pattern == 0 ? k << 47 : (k * 0x9E3779B97F4A7C15ull) >> 1;
+        ASSERT_LT(key, kEmptyColorKey);
+        bool found;
+        slots.push_back(table.Find(key, &found));
+        ASSERT_FALSE(found);
+      }
+      for (uint64_t k = 0; k < max_entries; ++k) {
+        const uint64_t key =
+            pattern == 0 ? k << 47 : (k * 0x9E3779B97F4A7C15ull) >> 1;
+        bool found;
+        ASSERT_EQ(slots[k], table.Find(key, &found));
+        ASSERT_TRUE(found);
+      }
+    }
+  }
+}
+
+// Palette, indices and color counts of the lossless palette search, checked
+// directly and against the map-only search. Color counts decide which
+// implicit-palette colors become explicit (more than 10 occurrences) and which
+// colors are sorted first (more than 4 occurrences, with 3 or more channels).
+TEST(ModularTest, PaletteLookupMatchesMapOnlySearch) {
+  for (size_t nb = 2; nb <= 4; ++nb) {
+    for (uint64_t seed : {1u, 2u}) {
+      std::set<std::vector<pixel_type>> implicit_set;
+      std::vector<std::vector<pixel_type>> implicit(
+          palette_internal::kImplicitPaletteSize, std::vector<pixel_type>(nb));
+      for (int k = 0; k < palette_internal::kImplicitPaletteSize; ++k) {
+        for (size_t c = 0; c < nb; ++c) {
+          implicit[k][c] =
+              palette_internal::GetPaletteValue(nullptr, k, c, 0, 0, 8);
+        }
+        implicit_set.insert(implicit[k]);
+      }
+      // Three distinct implicit colors occur 11, 10 and 1 times; explicit
+      // colors occur 1 to 9 times. With fewer than 3 channels, several
+      // implicit-palette indices can share a color.
+      std::map<std::vector<pixel_type>, size_t> count;
+      const size_t kImplicitCounts[] = {11, 10, 1};
+      for (size_t k = 0, used = 0; used < 3; ++k) {
+        if (count.count(implicit[k])) continue;
+        count[implicit[k]] = kImplicitCounts[used++];
+      }
+      const size_t kCounts[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 4, 5, 3, 6, 1};
+      std::vector<std::vector<pixel_type>> explicit_colors;
+      uint64_t state = seed;
+      while (explicit_colors.size() < sizeof(kCounts) / sizeof(kCounts[0])) {
+        std::vector<pixel_type> color(nb);
+        for (size_t c = 0; c < nb; ++c) {
+          state = state * 6364136223846793005ull + 1442695040888963407ull;
+          color[c] = static_cast<pixel_type>((state >> 33) % 256);
+        }
+        if (implicit_set.count(color) || count.count(color)) continue;
+        count[color] = kCounts[explicit_colors.size()];
+        explicit_colors.push_back(color);
+      }
+      std::vector<std::vector<pixel_type>> pixels;
+      for (const auto& entry : count) {
+        for (size_t n = 0; n < entry.second; ++n) pixels.push_back(entry.first);
+      }
+      for (size_t i = pixels.size() - 1; i > 0; --i) {  // shuffle
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        std::swap(pixels[i], pixels[(state >> 33) % (i + 1)]);
+      }
+      const Image image = ColorRow(pixels, nb, 8);
+      palette_internal::PackedColorTable probe;
+      ASSERT_TRUE(probe.Init(image, 0, nb, 64));
+      std::vector<Image> results;
+      uint32_t nb_colors = 0;
+      ExpectSamePaletteWithoutTable(image, nb, &results, &nb_colors);
+      ASSERT_EQ(1u, results.size());
+      const Image& result = results[0];
+      // Explicit palette: the explicit colors, then every implicit-palette
+      // index whose color occurs more than 10 times.
+      std::multiset<std::vector<pixel_type>> want(explicit_colors.begin(),
+                                                  explicit_colors.end());
+      std::map<std::vector<pixel_type>, pixel_type> implicit_index;
+      for (int k = 0; k < palette_internal::kImplicitPaletteSize; ++k) {
+        if (count.count(implicit[k]) && count[implicit[k]] > 10) {
+          want.insert(implicit[k]);
+        } else {
+          implicit_index[implicit[k]] = k;  // the last index wins
+        }
+      }
+      ASSERT_EQ(want.size(), nb_colors);
+      std::vector<std::vector<pixel_type>> entries(nb_colors,
+                                                   std::vector<pixel_type>(nb));
+      for (size_t i = 0; i < nb_colors; ++i) {
+        for (size_t c = 0; c < nb; ++c) {
+          entries[i][c] = result.channel[0].Row(c)[i];
+        }
+      }
+      EXPECT_EQ(want, std::multiset<std::vector<pixel_type>>(entries.begin(),
+                                                             entries.end()));
+      if (nb >= 3) {  // colors seen more than 4 times come first
+        bool rare_seen = false;
+        for (const auto& entry : entries) {
+          const bool common = count[entry] > 4;
+          EXPECT_FALSE(common && rare_seen);
+          rare_seen = rare_seen || !common;
+        }
+      }
+      // Indices: explicit entries, or nb_colors + k for implicit index k.
+      const pixel_type* index = result.channel[1].Row(0);
+      for (size_t x = 0; x < pixels.size(); ++x) {
+        if (count[pixels[x]] <= 10 && implicit_index.count(pixels[x])) {
+          EXPECT_EQ(
+              static_cast<pixel_type>(nb_colors) + implicit_index[pixels[x]],
+              index[x]);
+        } else {
+          ASSERT_GE(index[x], 0);
+          ASSERT_LT(index[x], static_cast<pixel_type>(nb_colors));
+          EXPECT_EQ(pixels[x], entries[index[x]]);
+        }
+      }
+    }
+  }
+}
 
 TEST(ModularTest, RoundtripLosslessCustomWpPermuteRCT) {
   const std::vector<uint8_t> orig =

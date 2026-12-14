@@ -108,6 +108,32 @@ static int QuantizeColorToImplicitPaletteIndex(
   }
 }
 
+bool PackedColorTable::Init(const Image &input, uint32_t begin_c, uint32_t nb,
+                            uint32_t nb_colors) {
+  // Computed in 64 bits, so that it cannot wrap around in a 32-bit size_t.
+  const uint64_t max_entries = uint64_t{nb_colors} + 1 + kImplicitPaletteSize;
+  if (nb > 4 || max_entries > (uint64_t{1} << 16)) return false;
+  int total_bits = 0;
+  for (uint32_t c = 0; c < nb; c++) {
+    pixel_type minv;
+    pixel_type maxv;
+    compute_minmax(input.channel[begin_c + c], &minv, &maxv);
+    const uint64_t range = static_cast<uint64_t>(static_cast<int64_t>(maxv) -
+                                                 static_cast<int64_t>(minv));
+    int bits = 0;
+    while (bits < 64 && (range >> bits) != 0) bits++;
+    min_[c] = minv;
+    shift_[c] = total_bits;
+    total_bits += bits;
+  }
+  if (total_bits > 63) return false;  // keys stay below kEmptyColorKey
+  nb_ = nb;
+  log_size_ = 1;
+  while ((uint64_t{1} << log_size_) < 2 * max_entries + 2) log_size_++;
+  keys_.assign(size_t{1} << log_size_, kEmptyColorKey);
+  return true;
+}
+
 }  // namespace palette_internal
 
 int RoundInt(int value, int div) {  // symmetric rounding around 0
@@ -353,16 +379,32 @@ Status FwdPaletteIteration(Image &input, uint32_t begin_c, uint32_t end_c,
 
   std::map<std::vector<pixel_type>, size_t> color_freq_map;
   uint32_t implicit_colors_used = 0;
+  // Lossless: at most nb_colors + 1 explicit and kImplicitPaletteSize implicit
+  // colors are inserted before the search gives up (see below).
+  palette_internal::PackedColorTable table;
+  const bool use_table = !lossy && table.Init(input, begin_c, nb, nb_colors);
+  std::vector<std::map<std::vector<pixel_type>, size_t>::iterator> slot_freq(
+      use_table ? table.size() : 0);
   for (size_t y = 0; y < h; y++) {
     for (uint32_t c = 0; c < nb; c++) {
       p_in[c] = input.channel[begin_c + c].Row(y);
     }
     for (size_t x = 0; x < w; x++) {
       if (lossy && candidate_palette.size() >= nb_colors) break;
+      size_t slot = 0;
+      if (use_table) {
+        bool found;
+        slot = table.Find(table.Key(p_in, x), &found);
+        if (found) {  // not a new color
+          ++slot_freq[slot]->second;
+          continue;
+        }
+      }
       for (uint32_t c = 0; c < nb; c++) {
         color[c] = p_in[c][x];
       }
       const size_t count = ++color_freq_map[color];
+      if (use_table) slot_freq[slot] = color_freq_map.find(color);
       // candidate_palette is unused in lossless mode
       // detect new colors via count (save one lookup per pixel)
       const bool new_color =
@@ -430,7 +472,8 @@ Status FwdPaletteIteration(Image &input, uint32_t begin_c, uint32_t end_c,
     // sort on luma (multiplied by alpha if available)
     std::sort(candidate_palette_imageorder.begin(),
               candidate_palette_imageorder.end(),
-              [&](std::vector<pixel_type> ap, std::vector<pixel_type> bp) {
+              [&](const std::vector<pixel_type> &ap,
+                  const std::vector<pixel_type> &bp) {
                 float ay;
                 float by;
                 ay = (0.299f * ap[0] + 0.587f * ap[1] + 0.114f * ap[2] + 0.1f);
@@ -461,6 +504,9 @@ Status FwdPaletteIteration(Image &input, uint32_t begin_c, uint32_t end_c,
     wp_states.emplace_back(wp_header, w, h);
   }
   std::vector<pixel_type *> p_quant(nb);
+  // Lossless: palette index of each table slot, filled on first use.
+  constexpr int kUnset = std::numeric_limits<int>::min();
+  std::vector<int> slot_index(use_table ? table.size() : 0, kUnset);
   // Three rows of error for dithering: y to y + 2.
   // Each row has two pixels of padding in the ends, which is
   // beneficial for both precision and encoding speed.
@@ -482,8 +528,18 @@ Status FwdPaletteIteration(Image &input, uint32_t begin_c, uint32_t end_c,
     for (size_t x = 0; x < w; x++) {
       int index;
       if (!lossy) {
-        for (size_t c = 0; c < nb; c++) color[c] = p_in[c][x];
-        index = inv_palette[color];
+        size_t slot = 0;
+        if (use_table) {
+          bool found;  // always true: every color was inserted above
+          slot = table.Find(table.Key(p_in, x), &found);
+        }
+        if (!use_table || slot_index[slot] == kUnset) {
+          for (size_t c = 0; c < nb; c++) color[c] = p_in[c][x];
+          index = inv_palette[color];
+          if (use_table) slot_index[slot] = index;
+        } else {
+          index = slot_index[slot];
+        }
       } else {
         int best_index = 0;
         bool best_is_delta = false;
