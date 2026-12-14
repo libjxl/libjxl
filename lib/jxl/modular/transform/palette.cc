@@ -13,7 +13,6 @@
 #include <utility>
 #include <vector>
 
-#include "lib/jxl/base/common.h"
 #include "lib/jxl/base/compiler_specific.h"
 #include "lib/jxl/base/data_parallel.h"
 #include "lib/jxl/base/status.h"
@@ -62,8 +61,7 @@ Status InvPalette(Image &input, uint32_t begin_c, uint32_t nb_colors,
         const size_t y = task;
         pixel_type *p = input.channel[c0].Row(y);
         for (size_t x = 0; x < w; x++) {
-          const int index =
-              Clamp1<int>(p[x], 0, static_cast<pixel_type>(palette.w) - 1);
+          const int index = std::max<int>(p[x], 0);
           p[x] = palette_internal::GetPaletteValue(p_palette, index, /*c=*/0,
                                                    /*palette_size=*/palette.w,
                                                    /*onerow=*/onerow,
