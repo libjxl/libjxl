@@ -174,10 +174,10 @@ class TF_PQ : TF_PQ_Base {
     const V kSign = BitCast(d, Set(du, 0x80000000u));
     const V original_sign = And(x, kSign);
     x = AndNot(kSign, x);  // abs
-    // 4-over-4-degree rational polynomial approximation on x**0.25, with two
-    // different polynomials above and below 1e-4.
-    auto xto025 =
-        Sqrt(Sqrt(Mul(x, Set(d, display_scaling_factor_to_10000_nits_))));
+    // 4-over-4-degree rational polynomial approximation on x_scaled**0.25, with
+    // two different polynomials above and below 1.2e-4.
+    const V x_scaled = Mul(x, Set(d, display_scaling_factor_to_10000_nits_));
+    auto xto025 = Sqrt(Sqrt(x_scaled));
     HWY_ALIGN constexpr float p[(4 + 1) * 4] = {
         HWY_REP4(1.351392e-02f), HWY_REP4(-1.095778e+00f),
         HWY_REP4(5.522776e+01f), HWY_REP4(1.492516e+02f),
@@ -200,7 +200,7 @@ class TF_PQ : TF_PQ_Base {
         HWY_REP4(-2.072546e+05f),
     };
 
-    auto magnitude = IfThenElse(Lt(x, Set(d, 1e-4f)),
+    auto magnitude = IfThenElse(Lt(x_scaled, Set(d, 1.2e-4f)),
                                 EvalRationalPolynomial(d, xto025, plo, qlo),
                                 EvalRationalPolynomial(d, xto025, p, q));
     return Or(AndNot(kSign, magnitude), original_sign);
