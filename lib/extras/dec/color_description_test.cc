@@ -39,4 +39,19 @@ TEST(ColorDescriptionTest, NanGamma) {
   EXPECT_FALSE(ParseDescription(description, &c));
 }
 
+TEST(ColorDescriptionTest, TrailingGarbageRejected) {
+  JxlColorEncoding c;
+  // Garbage after the gamma value.
+  EXPECT_FALSE(ParseDescription("Gra_D65_Rel_g2.4junk", &c));
+  // Extra tokens after the last field are ignored without a final check.
+  EXPECT_FALSE(ParseDescription("Gra_D65_Rel_SRG_junk", &c));
+}
+
+TEST(ColorDescriptionTest, InfGammaRejected) {
+  JxlColorEncoding c;
+  EXPECT_FALSE(ParseDescription("Gra_D65_Rel_ginf", &c));
+  EXPECT_FALSE(ParseDescription("Gra_D65_Rel_g-inf", &c));
+}
+
+
 }  // namespace jxl
