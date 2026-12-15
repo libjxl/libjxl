@@ -446,7 +446,13 @@ cmake_build_and_test() {
   # at build time, which fails under qemu.
   export ASAN_OPTIONS=detect_leaks=0
   cmake --build "${BUILD_DIR}" -- $TARGETS
-  ctest -N -Q --test-dir "${BUILD_DIR}"
+  # With DISCOVERY_MODE PRE_TEST, ctest -N executes the test binaries to
+  # discover tests. Skip it on build-only cross-compiles where an emulator may
+  # not be configured yet; cmd_test() runs it before lowering the stack limit.
+  if [[ "${SKIP_TEST}" -ne "1" || -z "${BUILD_TARGET}" ||
+        "${PACK_TEST:-}" == "1" ]]; then
+    ctest -N -Q --test-dir "${BUILD_DIR}"
+  fi
   # Pack test binaries if requested.
   if [[ "${PACK_TEST:-}" == "1" ]]; then
     (cd "${BUILD_DIR}"
@@ -570,6 +576,9 @@ cmd_test() {
   fi
   (cd "${BUILD_DIR}"
    export UBSAN_OPTIONS=print_stacktrace=1
+   # Discover tests sequentially before lowering the stack limit, in case
+   # cmake_build_and_test() skipped discovery for a cross-compile.
+   ASAN_OPTIONS="${ASAN_OPTIONS:+${ASAN_OPTIONS}:}detect_leaks=0" ctest -N -Q
    [[ "${TEST_STACK_LIMIT}" == "none" ]] || ulimit -s "${TEST_STACK_LIMIT}"
    ctest -j $(nproc --all || echo 1) ${TEST_SELECTOR} --output-on-failure "$@")
 }
