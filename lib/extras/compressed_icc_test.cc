@@ -42,5 +42,35 @@ TEST(CompressedIccTest, Roundtrip) {
   memory_manager->free(memory_manager->opaque, decompressed_icc);
 }
 
+TEST(CompressedIccTest, RejectsNullAndMalformedInputs) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  const uint8_t data[] = {0xFF, 0xFF};
+  uint8_t* out = nullptr;
+  size_t out_size = 0;
+
+  EXPECT_FALSE(
+      JxlICCProfileEncode(memory_manager, nullptr, 4, &out, &out_size));
+  EXPECT_FALSE(JxlICCProfileEncode(memory_manager, data, 0, &out, &out_size));
+  EXPECT_FALSE(
+      JxlICCProfileEncode(memory_manager, data, sizeof(data), nullptr,
+                          &out_size));
+  EXPECT_FALSE(
+      JxlICCProfileEncode(memory_manager, data, sizeof(data), &out, nullptr));
+
+  EXPECT_FALSE(
+      JxlICCProfileDecode(memory_manager, nullptr, 4, &out, &out_size));
+  EXPECT_FALSE(JxlICCProfileDecode(memory_manager, data, 0, &out, &out_size));
+  EXPECT_FALSE(
+      JxlICCProfileDecode(memory_manager, data, sizeof(data), nullptr,
+                          &out_size));
+  EXPECT_FALSE(
+      JxlICCProfileDecode(memory_manager, data, sizeof(data), &out, nullptr));
+
+  // Malformed compressed stream must fail cleanly without leaving BitReader
+  // unclosed.
+  EXPECT_FALSE(JxlICCProfileDecode(memory_manager, data, sizeof(data), &out,
+                                   &out_size));
+}
+
 }  // namespace
 }  // namespace jxl

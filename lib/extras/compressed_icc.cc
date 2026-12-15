@@ -24,6 +24,10 @@ JXL_BOOL JxlICCProfileEncode(const JxlMemoryManager* memory_manager,
                              const uint8_t* icc, size_t icc_size,
                              uint8_t** compressed_icc,
                              size_t* compressed_icc_size) {
+  if (icc == nullptr || icc_size == 0 || compressed_icc == nullptr ||
+      compressed_icc_size == nullptr) {
+    return JXL_FALSE;
+  }
   JxlMemoryManager local_memory_manager;
   if (!jxl::MemoryManagerInit(&local_memory_manager, memory_manager)) {
     return JXL_FALSE;
@@ -39,7 +43,9 @@ JXL_BOOL JxlICCProfileEncode(const JxlMemoryManager* memory_manager,
   if (*compressed_icc == nullptr) {
     return JXL_FALSE;
   }
-  memcpy(*compressed_icc, bytes.data(), bytes.size());
+  if (!bytes.empty()) {
+    memcpy(*compressed_icc, bytes.data(), bytes.size());
+  }
   return JXL_TRUE;
 }
 
@@ -47,23 +53,37 @@ JXL_BOOL JxlICCProfileDecode(const JxlMemoryManager* memory_manager,
                              const uint8_t* compressed_icc,
                              size_t compressed_icc_size, uint8_t** icc,
                              size_t* icc_size) {
+  if (compressed_icc == nullptr || compressed_icc_size == 0 || icc == nullptr ||
+      icc_size == nullptr) {
+    return JXL_FALSE;
+  }
   JxlMemoryManager local_memory_manager;
   if (!jxl::MemoryManagerInit(&local_memory_manager, memory_manager)) {
     return JXL_FALSE;
   }
   jxl::ICCReader icc_reader(&local_memory_manager);
   jxl::PaddedBytes decompressed(&local_memory_manager);
-  jxl::BitReader bit_reader(
-      jxl::Span<const uint8_t>(compressed_icc, compressed_icc_size));
-  JXL_RETURN_IF_ERROR(icc_reader.Init(&bit_reader));
-  JXL_RETURN_IF_ERROR(icc_reader.Process(&bit_reader, &decompressed));
-  JXL_RETURN_IF_ERROR(bit_reader.Close());
+  jxl::Status status = true;
+  {
+    jxl::BitReader bit_reader(
+        jxl::Span<const uint8_t>(compressed_icc, compressed_icc_size));
+    jxl::BitReaderScopedCloser reader_closer(bit_reader, status);
+    if (!icc_reader.Init(&bit_reader) ||
+        !icc_reader.Process(&bit_reader, &decompressed)) {
+      return JXL_FALSE;
+    }
+  }
+  if (!status) {
+    return JXL_FALSE;
+  }
   *icc_size = decompressed.size();
   *icc = static_cast<uint8_t*>(
       jxl::MemoryManagerAlloc(&local_memory_manager, *icc_size));
   if (*icc == nullptr) {
     return JXL_FALSE;
   }
-  memcpy(*icc, decompressed.data(), *icc_size);
+  if (*icc_size > 0) {
+    memcpy(*icc, decompressed.data(), *icc_size);
+  }
   return JXL_TRUE;
 }

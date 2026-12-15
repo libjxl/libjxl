@@ -55,7 +55,7 @@ class FixedSizeMemoryManager {
 
 JXL_BOOL JxlGainMapGetBundleSize(const JxlGainMapBundle* map_bundle,
                                  size_t* bundle_size) {
-  if (map_bundle == nullptr) return JXL_FALSE;
+  if (map_bundle == nullptr || bundle_size == nullptr) return JXL_FALSE;
 
   jxl::ColorEncoding internal_color_encoding;
   size_t color_encoding_size = 0;
@@ -69,15 +69,23 @@ JXL_BOOL JxlGainMapGetBundleSize(const JxlGainMapBundle* map_bundle,
     }
   }
 
-  *bundle_size =
-      1 +                                     // size of jhgm_version
-      2 +                                     // size_of gain_map_metadata_size
-      map_bundle->gain_map_metadata_size +    // size of gain_map_metadata
-      1 +                                     // size of color_encoding_size
-      jxl::DivCeil(color_encoding_size, 8) +  // size of the color_encoding
-      4 +                                     // size of compressed_icc_size
-      map_bundle->alt_icc_size +              // size of compressed_icc
-      map_bundle->gain_map_size;              // size of gain map
+  size_t color_encoding_bytes = jxl::DivCeil(color_encoding_size, 8);
+  if (color_encoding_bytes > std::numeric_limits<uint8_t>::max()) {
+    return JXL_FALSE;
+  }
+
+  size_t total =
+      1 +                                   // size of jhgm_version
+      2 +                                   // size_of gain_map_metadata_size
+      map_bundle->gain_map_metadata_size +  // size of gain_map_metadata
+      1 +                                   // size of color_encoding_size
+      color_encoding_bytes +                // size of the color_encoding
+      4;                                    // size of compressed_icc_size
+  if (!jxl::SafeAdd<size_t>(total, map_bundle->alt_icc_size, total) ||
+      !jxl::SafeAdd<size_t>(total, map_bundle->gain_map_size, total)) {
+    return JXL_FALSE;
+  }
+  *bundle_size = total;
   return JXL_TRUE;
 }
 
@@ -85,7 +93,7 @@ JXL_BOOL JxlGainMapWriteBundle(const JxlGainMapBundle* map_bundle,
                                uint8_t* output_buffer,
                                size_t output_buffer_size,
                                size_t* bytes_written) {
-  if (map_bundle == nullptr) return JXL_FALSE;
+  if (map_bundle == nullptr || output_buffer == nullptr) return JXL_FALSE;
 
   uint8_t jhgm_version = map_bundle->jhgm_version;
 
@@ -117,9 +125,12 @@ JXL_BOOL JxlGainMapWriteBundle(const JxlGainMapBundle* map_bundle,
 
   // Optional parts of the bundle may be absent (`nullptr` with size 0);
   // passing a null pointer to memcpy is undefined behavior even then.
-#define SAFE_COPY(src, n)                                 \
-  do {                                                    \
-    if ((n) != 0) memcpy(output_buffer + cursor, src, n); \
+#define SAFE_COPY(src, n)                       \
+  do {                                          \
+    if ((n) != 0) {                             \
+      if ((src) == nullptr) return JXL_FALSE;   \
+      memcpy(output_buffer + cursor, (src), n); \
+    }                                           \
   } while (false)
 
   SAFE_CURSOR_UPDATE(1);
@@ -203,12 +214,19 @@ JXL_BOOL JxlGainMapReadBundle(JxlGainMapBundle* map_bundle,
     // Decode color encoding
     jxl::Span<const uint8_t> color_encoding_span(
         input_buffer + cursor, compressed_color_encoding_size);
-    jxl::BitReader color_encoding_reader(color_encoding_span);
     jxl::ColorEncoding internal_color_encoding;
-    if (!jxl::Bundle::Read(&color_encoding_reader, &internal_color_encoding)) {
+    jxl::Status status = true;
+    {
+      jxl::BitReader color_encoding_reader(color_encoding_span);
+      jxl::BitReaderScopedCloser reader_closer(color_encoding_reader, status);
+      if (!jxl::Bundle::Read(&color_encoding_reader,
+                             &internal_color_encoding)) {
+        return JXL_FALSE;
+      }
+    }
+    if (!status) {
       return JXL_FALSE;
     }
-    JXL_RETURN_IF_ERROR(color_encoding_reader.Close());
     map_bundle->color_encoding = internal_color_encoding.ToExternal();
   }
 
