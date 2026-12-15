@@ -70,6 +70,7 @@ For all browsers and to track browsers progress see [Can I Use](https://caniuse.
 - [Image Toolbox (supported since 2.6.0)](https://github.com/T8RIN/ImageToolbox)
 - [JPEG XL Toolbox by SUIKA LTD](https://apps.apple.com/app/jpeg-xl-toolbox/id6470681357)
 - [RawTherapee (since 5.11)](https://github.com/Beep6581/RawTherapee); Currently only opening of JXL files is supported. [Exporting is expected for the 6.0 release](https://github.com/Beep6581/RawTherapee/pull/7097)
+- [Image Tool+](https://d1v1b.com/en/products/image-tool) ([App Store](https://apps.apple.com/app/id1524216218)); macOS 12+ batch image converter, JPEG XL encoding via libjxl, fully local processing
 
 ## Image viewers
 
