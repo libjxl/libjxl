@@ -14,11 +14,9 @@
 namespace jxl {
 
 void BitReader::BoundsCheckedRefill() {
-  const uint8_t* end = end_minus_8_ + 8;
-
   // Read whole bytes until we have [56, 64) bits (same as LoadLE64)
   for (; bits_in_buf_ < 64 - kBitsPerByte; bits_in_buf_ += kBitsPerByte) {
-    if (next_byte_ >= end) break;
+    if (next_byte_ == input_.end()) break;
     buf_ |= static_cast<uint64_t>(*next_byte_++) << bits_in_buf_;
   }
   JXL_DASSERT(bits_in_buf_ < 64);

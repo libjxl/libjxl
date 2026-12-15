@@ -20,6 +20,7 @@
 #include "lib/jxl/base/byte_order.h"
 #include "lib/jxl/base/common.h"
 #include "lib/jxl/base/compiler_specific.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 
 namespace jxl {
@@ -31,29 +32,22 @@ class BitReader {
   static constexpr size_t kMaxBitsPerCall = 56;
 
   // Constructs an invalid BitReader, to be overwritten before usage.
-  BitReader()
-      : buf_(0),
-        bits_in_buf_(0),
-        next_byte_{nullptr},
-        end_minus_8_{nullptr},
-        first_byte_(nullptr) {}
+  BitReader() = default;
   BitReader(const BitReader&) = delete;
 
   // bytes need not be aligned nor padded!
   template <class ArrayLike>
   explicit BitReader(const ArrayLike& bytes)
-      : buf_(0),
-        bits_in_buf_(0),
-        next_byte_(bytes.data()),
-        // Assumes first_byte_ >= 8.
-        end_minus_8_(bytes.data() - 8 + bytes.size()),
-        first_byte_(bytes.data()) {
+      : input_(bytes.data(), bytes.size()),
+        next_byte_(input_.data()),
+        refill_limit_(input_.size() < sizeof(uint64_t)
+                          ? input_.data()
+                          : input_.end() - (sizeof(uint64_t) - 1)) {
     Refill();
   }
   ~BitReader() {
     // Close() must be called before destroying an initialized bit reader.
-    // Invalid bit readers will have a nullptr in first_byte_.
-    JXL_DASSERT(close_called_ || !first_byte_);
+    JXL_DASSERT(close_called_ || !input_.data());
   }
 
   // Move operator needs to invalidate the other BitReader such that it is
@@ -61,18 +55,20 @@ class BitReader {
   BitReader& operator=(BitReader&& other) noexcept {
     // Ensure the current instance was already closed, before we overwrite it
     // with other.
-    JXL_DASSERT(close_called_ || !first_byte_);
+    JXL_DASSERT(close_called_ || !input_.data());
 
     JXL_DASSERT(!other.close_called_);
     buf_ = other.buf_;
     bits_in_buf_ = other.bits_in_buf_;
     next_byte_ = other.next_byte_;
-    end_minus_8_ = other.end_minus_8_;
-    first_byte_ = other.first_byte_;
+    input_ = other.input_;
+    refill_limit_ = other.refill_limit_;
     overread_bytes_ = other.overread_bytes_;
     close_called_ = other.close_called_;
+    checked_out_of_bounds_bits_ = other.checked_out_of_bounds_bits_;
 
-    other.first_byte_ = nullptr;
+    other.input_ = Bytes();
+    other.refill_limit_ = nullptr;
     other.next_byte_ = nullptr;
     return *this;
   }
@@ -82,7 +78,7 @@ class BitReader {
   // Based on variant 4 (plus bounds-checking), see
   // fgiesen.wordpress.com/2018/02/20/reading-bits-in-far-too-many-ways-part-2/
   JXL_INLINE void Refill() {
-    if (JXL_UNLIKELY(next_byte_ > end_minus_8_)) {
+    if (JXL_UNLIKELY(next_byte_ >= refill_limit_)) {
       BoundsCheckedRefill();
     } else {
       // It's safe to load 64 bits; insert valid (possibly nonzero) bits above
@@ -180,15 +176,10 @@ class BitReader {
     // Skip whole bytes
     const size_t whole_bytes = skip / kBitsPerByte;
     skip %= kBitsPerByte;
-    if (JXL_UNLIKELY(whole_bytes >
-                     static_cast<size_t>(end_minus_8_ + 8 - next_byte_))) {
-      // This is already an overflow condition (skipping past the end of the bit
-      // stream). However if we increase next_byte_ too much we risk overflowing
-      // that value and potentially making it valid again (next_byte_ < end).
-      // This will set next_byte_ to the end of the stream and still consume
-      // some bits in overread_bytes_, however the TotalBitsConsumed() will be
-      // incorrect (still larger than the TotalBytes()).
-      next_byte_ = end_minus_8_ + 8;
+    if (JXL_UNLIKELY(whole_bytes > RemainingBytes())) {
+      // Keep the cursor at the end and consume one byte of zero padding
+      // so that AllReadsWithinBounds() reports the overread.
+      next_byte_ = input_.end();
       skip += kBitsPerByte;
     } else {
       next_byte_ += whole_bytes;
@@ -199,7 +190,7 @@ class BitReader {
   }
 
   size_t TotalBitsConsumed() const {
-    const size_t bytes_read = static_cast<size_t>(next_byte_ - first_byte_);
+    const size_t bytes_read = static_cast<size_t>(next_byte_ - input_.data());
     return (bytes_read + overread_bytes_) * kBitsPerByte - bits_in_buf_;
   }
 
@@ -214,10 +205,8 @@ class BitReader {
 
   // For interoperability with other bitreaders (for resuming at
   // non-byte-aligned positions).
-  const uint8_t* FirstByte() const { return first_byte_; }
-  size_t TotalBytes() const {
-    return static_cast<size_t>(end_minus_8_ + 8 - first_byte_);
-  }
+  const uint8_t* FirstByte() const { return input_.data(); }
+  size_t TotalBytes() const { return input_.size(); }
 
   // Forces the BitReader into an out-of-bounds state. Used by higher-level
   // decoders to short-circuit further reads when they detect a corrupt stream
@@ -226,7 +215,7 @@ class BitReader {
   // failure so the corruption surfaces at the next checkpoint rather than
   // silently producing phantom-zero symbols.
   void MarkUnhealthy() {
-    next_byte_ = end_minus_8_ + 8;
+    next_byte_ = input_.end();
     // Add enough overread to make TotalBitsConsumed() exceed TotalBytes() *
     // kBitsPerByte regardless of how many bits remain in buf_.
     overread_bytes_ += 8;
@@ -254,7 +243,7 @@ class BitReader {
   Status Close() {
     JXL_DASSERT(!close_called_);
     close_called_ = true;
-    if (!first_byte_) return true;
+    if (!input_.data()) return true;
     if (TotalBitsConsumed() > checked_out_of_bounds_bits_ &&
         TotalBitsConsumed() > TotalBytes() * kBitsPerByte) {
       return JXL_FAILURE("Read more bits than available in the bit_reader");
@@ -263,11 +252,15 @@ class BitReader {
   }
 
  private:
+  size_t RemainingBytes() const {
+    return static_cast<size_t>(input_.end() - next_byte_);
+  }
+
   // Separate function avoids inlining this relatively cold code into callers.
   JXL_NOINLINE void BoundsCheckedRefill();
 
   JXL_NOINLINE uint32_t BoundsCheckedReadByteAlignedWord() {
-    if (next_byte_ + 1 < end_minus_8_ + 8) {
+    if (RemainingBytes() >= sizeof(uint16_t)) {
       uint32_t ret = LoadLE16(next_byte_);
       next_byte_ += 2;
       return ret;
@@ -276,11 +269,13 @@ class BitReader {
     return 0;
   }
 
-  uint64_t buf_;
-  size_t bits_in_buf_;  // [0, 64)
-  const uint8_t* JXL_RESTRICT next_byte_;
-  const uint8_t* end_minus_8_;  // for refill bounds check
-  const uint8_t* first_byte_;   // for GetSpan
+  uint64_t buf_ = 0;
+  size_t bits_in_buf_ = 0;  // [0, 64)
+  Bytes input_;
+  const uint8_t* JXL_RESTRICT next_byte_ = nullptr;
+  // First position with fewer than eight bytes left. For short inputs the
+  // entire span uses BoundsCheckedRefill().
+  const uint8_t* refill_limit_ = nullptr;
 
   // Number of bytes past the end that were loaded into the buf_. These bytes
   // are not read from memory, but instead assumed 0. It is an error (likely due

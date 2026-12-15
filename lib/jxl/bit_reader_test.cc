@@ -250,6 +250,38 @@ TEST(BitReaderTest, TotalCountersTest) {
   EXPECT_TRUE(reader.Close());
 }
 
+TEST(BitReaderTest, RefillAcrossMove) {
+  std::vector<uint8_t> data(18);
+  for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i);
+  for (size_t len = 0; len < data.size(); ++len) {
+    const Bytes input(data.data() + 1, len);
+    BitReader reader(input);
+    reader.SkipBits((len / 2) * kBitsPerByte);
+    BitReader moved;
+    moved = std::move(reader);
+    EXPECT_EQ(input.data(), moved.FirstByte());
+    EXPECT_EQ(len, moved.TotalBytes());
+    for (size_t i = len / 2; i < len; ++i) {
+      EXPECT_EQ(input[i], moved.ReadFixedBits<8>());
+    }
+    EXPECT_EQ(len * kBitsPerByte, moved.TotalBitsConsumed());
+    moved.Refill();
+    EXPECT_EQ(0u, moved.PeekFixedBits<8>());
+    EXPECT_TRUE(moved.Close());
+  }
+}
+
+TEST(BitReaderTest, MoveKeepsCheckedReadPosition) {
+  const uint8_t data[] = {1, 2, 3};
+  BitReader reader{Bytes(data)};
+  reader.MarkUnhealthy();
+  EXPECT_FALSE(reader.AllReadsWithinBounds());
+  BitReader moved;
+  moved = std::move(reader);
+  // The caller already handled the failed bounds check before the move.
+  EXPECT_TRUE(moved.Close());
+}
+
 TEST(BitReaderTest, MoveTest) {
   uint8_t buf[8] = {1, 2, 3, 4};
   BitReader reader2;
