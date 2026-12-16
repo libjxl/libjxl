@@ -446,7 +446,13 @@ cmake_build_and_test() {
   # at build time, which fails under qemu.
   export ASAN_OPTIONS=detect_leaks=0
   cmake --build "${BUILD_DIR}" -- $TARGETS
-  ctest -N -Q --test-dir "${BUILD_DIR}"
+  # With DISCOVERY_MODE PRE_TEST, ctest -N executes the test binaries to
+  # discover tests. Skip it on build-only cross-compiles where an emulator may
+  # not be configured yet; cmd_test() runs it before lowering the stack limit.
+  if [[ "${SKIP_TEST}" -ne "1" || -z "${BUILD_TARGET}" ||
+        "${PACK_TEST:-}" == "1" ]]; then
+    ctest -N -Q --test-dir "${BUILD_DIR}"
+  fi
   # Pack test binaries if requested.
   if [[ "${PACK_TEST:-}" == "1" ]]; then
     (cd "${BUILD_DIR}"
@@ -534,7 +540,7 @@ cmd_coverage_report() {
   LLVM_COV=$("${CC:-clang}" -print-prog-name=llvm-cov)
   local real_build_dir=$(realpath "${BUILD_DIR}")
   local gcovr_args=(
-    -r "${real_build_dir}"
+    -r "${MYDIR}"
     --gcov-executable "${LLVM_COV} gcov"
     --gcov-ignore-parse-errors suspicious_hits.warn_once_per_file
     # Only print coverage information for the libjxl directories. The rest
@@ -551,10 +557,11 @@ cmd_coverage_report() {
   (
    cd "${real_build_dir}"
     gcovr "${gcovr_args[@]}" --html --html-details \
-      --output="${real_build_dir}/coverage.html"
-    gcovr "${gcovr_args[@]}" --print-summary |
+      --output="${real_build_dir}/coverage.html" -- "${real_build_dir}"
+    gcovr "${gcovr_args[@]}" --print-summary -- "${real_build_dir}" |
       tee "${real_build_dir}/coverage.txt"
-    gcovr "${gcovr_args[@]}" --xml --output="${real_build_dir}/coverage.xml"
+    gcovr "${gcovr_args[@]}" --xml --output="${real_build_dir}/coverage.xml" \
+      -- "${real_build_dir}"
   )
 }
 
@@ -569,6 +576,9 @@ cmd_test() {
   fi
   (cd "${BUILD_DIR}"
    export UBSAN_OPTIONS=print_stacktrace=1
+   # Discover tests sequentially before lowering the stack limit, in case
+   # cmake_build_and_test() skipped discovery for a cross-compile.
+   ASAN_OPTIONS="${ASAN_OPTIONS:+${ASAN_OPTIONS}:}detect_leaks=0" ctest -N -Q
    [[ "${TEST_STACK_LIMIT}" == "none" ]] || ulimit -s "${TEST_STACK_LIMIT}"
    ctest -j $(nproc --all || echo 1) ${TEST_SELECTOR} --output-on-failure "$@")
 }
@@ -1490,6 +1500,8 @@ cmd_bump_version() {
   DEBCHANGE_RELEASE_HEURISTIC=log dch -M \
     --newversion "${newver}" \
     "Bump JPEG XL version to ${newver}."
+
+  echo "WARNING: JPEGXL_SO_MINOR_VERSION is not updated automatically!"
 }
 
 # Check that the AUTHORS file contains the email of the committer.

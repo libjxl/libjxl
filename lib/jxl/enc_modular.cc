@@ -268,7 +268,6 @@ float EstimateWPCost(const Image& img, size_t i) {
     const ptrdiff_t onerow = ch.plane.PixelsPerRow();
     weighted::State wp_state(wp_header, ch.w, ch.h);
     Properties properties(1);
-    bool unhealthy = false;
     for (size_t y = 0; y < ch.h; y++) {
       const pixel_type* JXL_RESTRICT r = ch.Row(y);
       for (size_t x = 0; x < ch.w; x++) {
@@ -279,7 +278,7 @@ float EstimateWPCost(const Image& img, size_t i) {
         pixel_type_w topright =
             (x + 1 < ch.w && y ? *(r + x + 1 - onerow) : top);
         pixel_type_w toptop = (y > 1 ? *(r + x - onerow - onerow) : top);
-        pixel_type guess = wp_state.Predict</*compute_properties=*/true>(
+        pixel_type_w guess = wp_state.Predict</*compute_properties=*/true>(
             x, y, ch.w, top, left, topright, topleft, toptop, &properties,
             offset);
         size_t ctx = 0;
@@ -291,20 +290,16 @@ float EstimateWPCost(const Image& img, size_t i) {
         } else {
           ctx = kCutoffLookup[p0 + kCutoffLim];
         }
-        pixel_type res;
-        unhealthy |= SubOverflow(r[x], guess, res);
+        pixel_type_w res = static_cast<pixel_type_w>(r[x]) - guess;
         uint32_t token;
         uint32_t nbits;
         uint32_t bits;
-        config.Encode(PackSigned(res), &token, &nbits, &bits);
+        config.Encode(PackSigned(static_cast<pixel_type>(res)), &token, &nbits,
+                      &bits);
         histo[ctx].Add(token);
         extra_bits += nbits;
         wp_state.UpdateErrors(r[x], x, y, ch.w);
       }
-    }
-    if (unhealthy) {
-      // Force this predictor option to be rejected by the cost selector.
-      return std::numeric_limits<float>::max();
     }
     for (auto& h : histo) {
       histo_cost += h.ShannonEntropy();
@@ -445,9 +440,11 @@ Status try_palettes(Image& gi, int& max_bitdepth, int& maxval,
       // actually occur, it is probably worth it to do a compaction
       // (but only if the channel palette is less than 6% the size of the
       // image itself)
-      maybe_palette_1.nb_colors =
-          std::min(static_cast<int>(nb_pixels / 16),
-                   static_cast<int>(channel_colors_percent / 100. * colors));
+      const double max_colors =
+          std::min(static_cast<double>(nb_pixels) / 16.,
+                   channel_colors_percent / 100. * colors);
+      maybe_palette_1.nb_colors = static_cast<uint32_t>(std::min(
+          max_colors, static_cast<double>(std::numeric_limits<int>::max())));
       JXL_ASSIGN_OR_RETURN(
           bool did_ch_palette,
           maybe_do_transform(gi, maybe_palette_1, cparams_, weighted::Header(),
@@ -724,12 +721,6 @@ Status ModularFrameEncoder::ComputeEncodingData(
 
   bool groupwise = enc_state->streaming_mode;
 
-  if (do_color && frame_header.loop_filter.gab && !groupwise) {
-    float w = 0.9908511000000001f;
-    float weights[3] = {w, w, w};
-    JXL_RETURN_IF_ERROR(GaborishInverse(color, Rect(*color), weights, pool));
-  }
-
   if (do_color && metadata.bit_depth.bits_per_sample <= 16 &&
       cparams_.speed_tier < SpeedTier::kCheetah &&
       cparams_.decoding_speed_tier < 2 && !groupwise) {
@@ -738,6 +729,12 @@ Status ModularFrameEncoder::ComputeEncodingData(
         cparams_.color_transform == ColorTransform::kXYB));
     JXL_RETURN_IF_ERROR(PatchDictionaryEncoder::SubtractFrom(
         enc_state->shared.image_features.patches, color));
+  }
+
+  if (do_color && frame_header.loop_filter.gab && !groupwise) {
+    float w = 0.9908511000000001f;
+    float weights[3] = {w, w, w};
+    JXL_RETURN_IF_ERROR(GaborishInverse(color, Rect(*color), weights, pool));
   }
 
   if (cparams_.custom_splines.HasAny()) {
@@ -972,25 +969,34 @@ Status ModularFrameEncoder::ComputeEncodingData(
     // If image is smaller than group_dim, then default squeeze parameters
     // are not going too far. Else, channel size don't turn zero. Thus we only
     // check if tile does not go to zero-dim.
-    size_t shift_cap = 7 + frame_header.group_size_shift;
-    size_t hshift = 0;
-    size_t vshift = 0;
+    int shift_cap = 7 + frame_header.group_size_shift;
+    size_t num_c = gi.channel.size();
+    std::vector<int> hshift(num_c);
+    std::vector<int> vshift(num_c);
+    for (size_t ch = 0; ch < num_c; ++ch) {
+      hshift[ch] = gi.channel[ch].hshift;
+      vshift[ch] = gi.channel[ch].vshift;
+    }
     for (size_t i = 0; i < params.size(); ++i) {
-      if (params[i].horizontal) {
-        hshift++;
-      } else {
-        vshift++;
-      }
-      size_t dc_boost = (std::min(hshift, vshift) >= 3) ? 3 : 0;
-      // In case we squeeze too much, truncate squeeze script.
-      if (std::max(hshift, vshift) > shift_cap + dc_boost) {
-        params.resize(i - 1);
-        t.squeezes = params;
-        break;
+      const SqueezeParams& p = params[i];
+      for (uint32_t ch = p.begin_c; ch < p.begin_c + p.num_c; ++ch) {
+        if (p.horizontal) {
+          if (hshift[ch] >= 0) hshift[ch]++;
+        } else {
+          if (vshift[ch] >= 0) vshift[ch]++;
+        }
+        int dc_boost = (std::min(hshift[ch], vshift[ch]) >= 3) ? 3 : 0;
+        if (std::max(hshift[ch], vshift[ch]) > shift_cap + dc_boost) {
+          params.resize(i);
+          t.squeezes = params;
+          break;
+        }
       }
     }
-    do_transform(gi, t, weighted::Header(), pool);
-    max_bitdepth += 2;
+    if (!params.empty()) {
+      do_transform(gi, t, weighted::Header(), pool);
+      max_bitdepth += 2;
+    }
   }
 
   if (max_bitdepth + 1 > level_max_bitdepth) {

@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -134,6 +136,10 @@ TEST(ModularTest, LargeGss2) {
 
 TEST(ModularTest, LargeGss3) {
   TestLarge(514 * 1024, 1, 3);
+}
+
+TEST(ModularTest, LargeMixedGss0) {
+  TestLarge(65 * 1024, 17, 0);
 }
 
 TEST(ModularTest, LargeDcGss0) {
@@ -636,6 +642,225 @@ TEST(ModularTest, UnsqueezeIntegerOverflow) {
   for (size_t x = 0; x < xsize; ++x) {
     EXPECT_NEAR(-0.5f, pixels[x], 1e-10);
     EXPECT_NEAR(0.5f, pixels[xsize + x], 1e-10);
+  }
+}
+
+TEST(ModularTest, RoundtripLosslessFloat32MixedSign) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  auto from_bits = [](uint32_t bits) {
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+  };
+  auto to_bits = [](float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    return bits;
+  };
+
+  auto check_roundtrip = [&](size_t xsize, size_t ysize, bool is_gray,
+                             const std::vector<float>& samples,
+                             SpeedTier speed_tier,
+                             int decoding_speed_tier = 0) {
+    auto io = jxl::make_unique<CodecInOut>(memory_manager);
+    ASSERT_TRUE(io->SetSize(xsize, ysize));
+    ColorEncoding color_encoding = ColorEncoding::LinearSRGB(is_gray);
+    io->metadata.m.bit_depth.bits_per_sample = 32;
+    io->metadata.m.bit_depth.exponent_bits_per_sample = 8;
+    io->metadata.m.bit_depth.floating_point_sample = true;
+    io->metadata.m.color_encoding = color_encoding;
+    io->metadata.m.xyb_encoded = false;
+    io->metadata.m.SetIntensityTarget(255);
+
+    const size_t num_channels = is_gray ? 1 : 3;
+    JXL_TEST_ASSIGN_OR_DIE(Image3F img,
+                           Image3F::Create(memory_manager, xsize, ysize));
+    for (size_t y = 0; y < ysize; ++y) {
+      for (size_t x = 0; x < xsize; ++x) {
+        for (size_t c = 0; c < 3; ++c) {
+          const size_t src_c = is_gray ? 0 : c;
+          img.PlaneRow(c, y)[x] =
+              samples[(y * xsize + x) * num_channels + src_c];
+        }
+      }
+    }
+    ASSERT_TRUE(io->SetFromImage(std::move(img), color_encoding));
+
+    CompressParams cparams;
+    cparams.SetLossless();
+    cparams.speed_tier = speed_tier;
+    cparams.decoding_speed_tier = decoding_speed_tier;
+    extras::JXLDecompressParams dparams;
+    auto io2 = jxl::make_unique<CodecInOut>(memory_manager);
+    std::stringstream failures;
+    ASSERT_TRUE(Roundtrip(io.get(), cparams, dparams, io2.get(), failures))
+        << failures.str() << "xsize=" << xsize << " ysize=" << ysize
+        << " gray=" << is_gray << " speed_tier=" << static_cast<int>(speed_tier)
+        << " decoding_speed_tier=" << decoding_speed_tier;
+
+    const Image3F* orig = io->Main().color();
+    const Image3F* decoded = io2->Main().color();
+    for (size_t c = 0; c < num_channels; ++c) {
+      for (size_t y = 0; y < ysize; ++y) {
+        const float* in_row = orig->PlaneRow(c, y);
+        const float* out_row = decoded->PlaneRow(c, y);
+        for (size_t x = 0; x < xsize; ++x) {
+          ASSERT_EQ(to_bits(in_row[x]), to_bits(out_row[x]))
+              << "c=" << c << " x=" << x << " y=" << y << " xsize=" << xsize
+              << " ysize=" << ysize
+              << " speed_tier=" << static_cast<int>(speed_tier)
+              << " decoding_speed_tier=" << decoding_speed_tier;
+        }
+      }
+    }
+  };
+
+  // Neighboring opposite-sign float32 values whose raw int32 bit patterns
+  // differ by more than INT32_MAX (e.g. +1.0f - (-0.5f) = 2155872256).
+  const std::vector<SpeedTier> tiers = {
+      SpeedTier::kLightning, SpeedTier::kThunder, SpeedTier::kFalcon,
+      SpeedTier::kCheetah,   SpeedTier::kHare,    SpeedTier::kWombat,
+      SpeedTier::kSquirrel,  SpeedTier::kKitten,  SpeedTier::kTortoise,
+      SpeedTier::kGlacier,
+  };
+  for (SpeedTier tier : tiers) {
+    check_roundtrip(2, 1, /*is_gray=*/true, {-0.5f, 1.0f}, tier);
+    check_roundtrip(2, 2, /*is_gray=*/true, {-0.5f, 1.0f, -0.5f, 1.0f}, tier);
+    check_roundtrip(2, 1, /*is_gray=*/true, {-0.0f, 0.0f}, tier);
+  }
+
+  // 32x32 image (> 512 pixels) ensures fixed gradient/WP trees have multiple
+  // leaves and exercise the LUT-based `is_gradient_only` and `is_wp_only`
+  // fast paths as well as extreme float32 bit patterns (including signed zero,
+  // subnormals, and +/-FLT_MAX).
+  const float pattern[] = {
+      -0.5f,
+      1.0f,
+      -0.0f,
+      0.0f,
+      from_bits(0xc42020ffu),  // -640.51556f (-1004527361)
+      from_bits(0x65202020u),  // huge positive (1696604192)
+      from_bits(0x80000000u),  // -0.0f (INT32_MIN)
+      from_bits(0x37800000u),  // ~1.5e-5f (931135488)
+      -std::numeric_limits<float>::max(),
+      std::numeric_limits<float>::max(),
+      -std::numeric_limits<float>::denorm_min(),
+      std::numeric_limits<float>::denorm_min(),
+  };
+  constexpr size_t kPatternLen = sizeof(pattern) / sizeof(pattern[0]);
+  std::vector<float> gray_32x32(32 * 32);
+  for (size_t i = 0; i < gray_32x32.size(); ++i) {
+    gray_32x32[i] = pattern[i % kPatternLen];
+  }
+  for (SpeedTier tier :
+       {SpeedTier::kLightning, SpeedTier::kThunder, SpeedTier::kFalcon,
+        SpeedTier::kHare, SpeedTier::kSquirrel, SpeedTier::kTortoise}) {
+    check_roundtrip(32, 32, /*is_gray=*/true, gray_32x32, tier);
+  }
+  // Exercise decoding_speed_tier paths (gradient-only fixed/no-MA tree).
+  for (int dst : {1, 2, 3, 4}) {
+    check_roundtrip(32, 32, /*is_gray=*/true, gray_32x32, SpeedTier::kSquirrel,
+                    dst);
+  }
+
+  // RGB mixed-sign float32 (also exercises EstimateCost/EstimateWPCost).
+  std::vector<float> rgb_8x8(8 * 8 * 3);
+  for (size_t i = 0; i < rgb_8x8.size(); ++i) {
+    rgb_8x8[i] = pattern[(i * 5 + 1) % kPatternLen];
+  }
+  for (SpeedTier tier :
+       {SpeedTier::kLightning, SpeedTier::kThunder, SpeedTier::kFalcon,
+        SpeedTier::kSquirrel, SpeedTier::kKitten, SpeedTier::kTortoise}) {
+    check_roundtrip(8, 8, /*is_gray=*/false, rgb_8x8, tier);
+  }
+}
+
+TEST(ModularTest, GradientFastPathProperty9Wrap) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  constexpr size_t kWidth = 4;
+  constexpr size_t kHeight = 4;
+  JXL_TEST_ASSIGN_OR_DIE(Image img,
+                         Image::Create(memory_manager, kWidth, kHeight, 32, 1));
+  // Fill positive 32-bit samples such that at (1, 1):
+  //   topleft = 0, top = 0x40000000 (2.0f), left = 0x40000000 (2.0f)
+  // so top + left - topleft = +0x80000000 in int64_t, which wraps to
+  // INT32_MIN (-0x80000000) when stored in PropertyVal (int32_t).
+  // Differences (r[x] - guess) stay within int32_t.
+  for (size_t y = 0; y < kHeight; ++y) {
+    pixel_type* row = img.channel[0].Row(y);
+    for (size_t x = 0; x < kWidth; ++x) {
+      row[x] = ((x + y) & 1) ? 0x40000000 : 0;
+    }
+  }
+  // Gradient-only MA tree splitting solely on property 9 (kGradientProp =
+  // left + top - topleft) at splitval 0, which qualifies for `is_gradient_only`
+  // LUT fast path in both encoder and decoder.
+  Tree tree;
+  tree.push_back(PropertyDecisionNode::Split(
+      /*p=*/9, /*split_val=*/0, /*lchild=*/1, /*rchild=*/2));
+  tree.push_back(PropertyDecisionNode::Leaf(Predictor::Gradient, /*offset=*/0,
+                                            /*multiplier=*/1));
+  tree.back().lchild = 0;
+  tree.push_back(PropertyDecisionNode::Leaf(Predictor::Gradient, /*offset=*/0,
+                                            /*multiplier=*/1));
+  tree.back().lchild = 1;
+
+  // Verify encoder fast path emits the exact same contexts as the slow path.
+  ModularOptions fast_opts;
+  fast_opts.skip_encoder_fast_path = false;
+  ModularOptions slow_opts;
+  slow_opts.skip_encoder_fast_path = true;
+
+  GroupHeader fast_header, slow_header;
+  std::vector<Token> fast_tokens, slow_tokens;
+  size_t fast_width = 0, slow_width = 0;
+  ASSERT_TRUE(ModularCompress(img, fast_opts, /*group_id=*/0, tree, fast_header,
+                              fast_tokens, &fast_width));
+  ASSERT_TRUE(ModularCompress(img, slow_opts, /*group_id=*/0, tree, slow_header,
+                              slow_tokens, &slow_width));
+  ASSERT_EQ(fast_tokens.size(), slow_tokens.size());
+  for (size_t i = 0; i < fast_tokens.size(); ++i) {
+    EXPECT_EQ(fast_tokens[i].context, slow_tokens[i].context) << "i=" << i;
+    EXPECT_EQ(fast_tokens[i].value, slow_tokens[i].value) << "i=" << i;
+  }
+
+  // Verify encoder slow-path bitstream decodes identically via the decoder's
+  // is_gradient_only fast path.
+  constexpr size_t kSize = 32;
+  JXL_TEST_ASSIGN_OR_DIE(Image big,
+                         Image::Create(memory_manager, kSize, kSize, 32, 1));
+  for (size_t y = 0; y < kSize; ++y) {
+    pixel_type* row = big.channel[0].Row(y);
+    for (size_t x = 0; x < kSize; ++x) {
+      if (y < kSize / 2) {
+        row[x] = ((x + y) & 1) ? 0x40000000 : static_cast<pixel_type>(x * 3);
+      } else {
+        row[x] = static_cast<pixel_type>(0x30000000 + ((x * 17 + y * 31) & 15));
+      }
+    }
+  }
+  ModularOptions roundtrip_opts;
+  roundtrip_opts.predictor = Predictor::Gradient;
+  roundtrip_opts.tree_kind = ModularOptions::TreeKind::kGradientFixedDC;
+  roundtrip_opts.skip_encoder_fast_path = true;
+  BitWriter writer(memory_manager);
+  ASSERT_TRUE(ModularGenericCompress(big, roundtrip_opts, writer));
+  writer.ZeroPadToByte();
+  PaddedBytes bytes = std::move(writer).TakeBytes();
+
+  JXL_TEST_ASSIGN_OR_DIE(Image decoded,
+                         Image::Create(memory_manager, kSize, kSize, 32, 1));
+  BitReader reader(bytes);
+  Status dec_status = ModularGenericDecompress(
+      &reader, decoded, /*header=*/nullptr, /*group_id=*/0, &roundtrip_opts);
+  ASSERT_TRUE(reader.Close());
+  ASSERT_TRUE(dec_status);
+  for (size_t y = 0; y < kSize; ++y) {
+    const pixel_type* expected = big.channel[0].Row(y);
+    const pixel_type* actual = decoded.channel[0].Row(y);
+    for (size_t x = 0; x < kSize; ++x) {
+      ASSERT_EQ(expected[x], actual[x]) << "x=" << x << " y=" << y;
+    }
   }
 }
 

@@ -12,7 +12,7 @@
 
 #include "lib/jxl/base/compiler_specific.h"
 
-#if JXL_COMPILER_MSVC
+#if JXL_COMPILER_MSVC && !JXL_COMPILER_CLANG
 #include <intrin.h>  // _byteswap_*
 #endif
 
@@ -42,7 +42,7 @@ static inline bool SwapEndianness(JxlEndianness endianness) {
           (endianness == JXL_LITTLE_ENDIAN && !IsLittleEndian()));
 }
 
-#if JXL_COMPILER_MSVC
+#if JXL_COMPILER_MSVC && !JXL_COMPILER_CLANG
 #define JXL_BSWAP16(x) _byteswap_ushort(x)
 #define JXL_BSWAP32(x) _byteswap_ulong(x)
 #define JXL_BSWAP64(x) _byteswap_uint64(x)

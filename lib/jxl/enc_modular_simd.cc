@@ -84,11 +84,13 @@ StatusOr<float> EstimateCost(const Image& img) {
         for (uint32_t c : cutoffs) {
           ctx += (max_diff < c) ? 1 : 0;
         }
-        pixel_type res = r[x] - ClampedGradient(top, left, topleft);
+        pixel_type_w res = static_cast<pixel_type_w>(r[x]) -
+                           ClampedGradient(top, left, topleft);
         uint32_t token;
         uint32_t nbits;
         uint32_t bits;
-        config.Encode(PackSigned(res), &token, &nbits, &bits);
+        config.Encode(PackSigned(static_cast<pixel_type>(res)), &token, &nbits,
+                      &bits);
         histo[ctx].Add(token);
         extra_bits += nbits;
       }

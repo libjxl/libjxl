@@ -636,7 +636,7 @@ JxlEncoderStatus CheckValidBitdepth(uint32_t bits_per_sample,
     if (!(bits_per_sample > 0 && bits_per_sample <= 24)) {
       return JXL_API_ERROR_NOSET("Invalid value for bits_per_sample");
     }
-  } else if ((exponent_bits_per_sample > 8) ||
+  } else if ((exponent_bits_per_sample < 2) || (exponent_bits_per_sample > 8) ||
              (bits_per_sample > 24 + exponent_bits_per_sample) ||
              (bits_per_sample < 3 + exponent_bits_per_sample)) {
     return JXL_API_ERROR_NOSET(
@@ -1365,6 +1365,10 @@ jxl::Status JxlEncoder::ProcessOneEnqueuedInput() {
 
 JxlEncoderStatus JxlEncoderSetColorEncoding(JxlEncoder* enc,
                                             const JxlColorEncoding* color) {
+  if (!color) {
+    return JXL_API_ERROR(enc, JXL_ENC_ERR_API_USAGE,
+                         "Color encoding must not be null");
+  }
   if (!enc->basic_info_set) {
     return JXL_API_ERROR(enc, JXL_ENC_ERR_API_USAGE, "Basic info not yet set");
   }
@@ -1372,11 +1376,34 @@ JxlEncoderStatus JxlEncoderSetColorEncoding(JxlEncoder* enc,
     return JXL_API_ERROR(enc, JXL_ENC_ERR_API_USAGE,
                          "Color encoding is already set");
   }
-  if (!enc->metadata.m.color_encoding.FromExternal(*color)) {
+  jxl::ColorEncoding color_encoding;
+  if (!color_encoding.FromExternal(*color)) {
     return JXL_API_ERROR(enc, JXL_ENC_ERR_GENERIC, "Error in color conversion");
   }
-  if (enc->metadata.m.color_encoding.GetColorSpace() ==
-      jxl::ColorSpace::kGray) {
+  if (color_encoding.GetColorSpace() == jxl::ColorSpace::kUnknown) {
+    return JXL_API_ERROR(enc, JXL_ENC_ERR_API_USAGE,
+                         "Unknown color space requires an ICC profile");
+  }
+  if (color_encoding.GetColorSpace() == jxl::ColorSpace::kXYB) {
+    if (color_encoding.GetRenderingIntent() !=
+        jxl::RenderingIntent::kPerceptual) {
+      return JXL_API_ERROR(
+          enc, JXL_ENC_ERR_API_USAGE,
+          "XYB color encoding requires perceptual rendering intent");
+    }
+    if (!color_encoding.Tf().SetGamma(1.0 / 3)) {
+      return JXL_API_ERROR(enc, JXL_ENC_ERR_GENERIC,
+                           "Error setting implicit XYB transfer function");
+    }
+    if (!color_encoding.CreateICC()) {
+      return JXL_API_ERROR(enc, JXL_ENC_ERR_API_USAGE,
+                           "Invalid color encoding: could not create ICC");
+    }
+  } else if (color_encoding.Tf().IsUnknown()) {
+    return JXL_API_ERROR(enc, JXL_ENC_ERR_API_USAGE,
+                         "Unknown transfer function requires an ICC profile");
+  }
+  if (color_encoding.GetColorSpace() == jxl::ColorSpace::kGray) {
     if (enc->basic_info.num_color_channels != 1) {
       return JXL_API_ERROR(
           enc, JXL_ENC_ERR_API_USAGE,
@@ -1389,6 +1416,11 @@ JxlEncoderStatus JxlEncoderSetColorEncoding(JxlEncoder* enc,
           "Cannot use RGB color encoding with num_color_channels != 3");
     }
   }
+  if (color_encoding.ICC().empty()) {
+    return JXL_API_ERROR(enc, JXL_ENC_ERR_API_USAGE,
+                         "Invalid color encoding: could not create ICC");
+  }
+  enc->metadata.m.color_encoding = std::move(color_encoding);
   enc->color_encoding_set = true;
   if (!enc->intensity_target_set) {
     jxl::SetIntensityTarget(&enc->metadata.m);
@@ -1432,8 +1464,15 @@ JxlEncoderStatus JxlEncoderSetICCProfile(JxlEncoder* enc,
           enc, JXL_ENC_ERR_BAD_INPUT,
           "Cannot use RGB ICC profile with num_color_channels != 3");
     }
-    // TODO(jon): also check that a kBlack extra channel is provided in the CMYK
-    // case
+    if (enc->metadata.m.color_encoding.IsCMYK()) {
+      if (enc->basic_info.num_extra_channels < 1) {
+        return JXL_API_ERROR(
+            enc, JXL_ENC_ERR_BAD_INPUT,
+            "For CMYK there should be at least one extra channel (black)");
+        // TODO(jon): check that a kBlack extra channel is provided in the
+        // CMYK case
+      }
+    }
   }
   enc->color_encoding_set = true;
   if (!enc->intensity_target_set) {

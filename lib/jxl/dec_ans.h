@@ -79,7 +79,7 @@ struct HybridUintConfig {
       *bits = 0;
     } else {
       uint32_t n = FloorLog2Nonzero(value);
-      uint32_t m = value - (1 << n);
+      uint32_t m = value - (1u << n);
       *token = split_token +
                ((n - split_exponent) << (msb_in_token + lsb_in_token)) +
                ((m >> (n - msb_in_token)) << lsb_in_token) +
@@ -265,9 +265,14 @@ class ANSSymbolReader {
     br->Refill();  // covers ReadSymbolWithoutRefill + PeekBits
     size_t token = ReadSymbolHuffWithoutRefill(ctx, br);
     if (JXL_UNLIKELY(token >= lz77_threshold_)) {
-      *run =
-          ReadHybridUintConfig(lz77_length_uint_, token - lz77_threshold_, br) +
-          lz77_min_length_ - 1;
+      uint32_t addend =
+          ReadHybridUintConfig(lz77_length_uint_, token - lz77_threshold_, br);
+      uint32_t result = addend + lz77_min_length_ - 1;
+      *run = result;
+      if (JXL_UNLIKELY(result < addend)) {  // overflow
+        *run = 0;
+        br->MarkUnhealthy();
+      }
       return;
     }
     *value = ReadHybridUintConfig(configs[ctx], token, br);
