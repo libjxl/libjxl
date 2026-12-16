@@ -384,9 +384,12 @@ Status SetBlobsFromJpegData(const jpeg::JPEGData& jpeg_data, Blobs* blobs) {
     if (payload.size() >= sizeof kExifTag &&
         !memcmp(payload.data(), kExifTag, sizeof kExifTag)) {
       if (blobs->exif.empty()) {
-        blobs->exif.resize(payload.size() - sizeof kExifTag);
-        memcpy(blobs->exif.data(), payload.data() + sizeof kExifTag,
-               payload.size() - sizeof kExifTag);
+        const size_t exif_size = payload.size() - sizeof kExifTag;
+        if (exif_size > 0) {
+          blobs->exif.resize(exif_size);
+          memcpy(blobs->exif.data(), payload.data() + sizeof kExifTag,
+                 exif_size);
+        }
       } else {
         JXL_WARNING(
             "ReJPEG: multiple Exif blobs, storing only first one in the JPEG "
@@ -396,9 +399,11 @@ Status SetBlobsFromJpegData(const jpeg::JPEGData& jpeg_data, Blobs* blobs) {
     if (payload.size() >= sizeof kXMPTag &&
         !memcmp(payload.data(), kXMPTag, sizeof kXMPTag)) {
       if (blobs->xmp.empty()) {
-        blobs->xmp.resize(payload.size() - sizeof kXMPTag);
-        memcpy(blobs->xmp.data(), payload.data() + sizeof kXMPTag,
-               payload.size() - sizeof kXMPTag);
+        const size_t xmp_size = payload.size() - sizeof kXMPTag;
+        if (xmp_size > 0) {
+          blobs->xmp.resize(xmp_size);
+          memcpy(blobs->xmp.data(), payload.data() + sizeof kXMPTag, xmp_size);
+        }
       } else {
         JXL_WARNING(
             "ReJPEG: multiple XMP blobs, storing only first one in the JPEG "

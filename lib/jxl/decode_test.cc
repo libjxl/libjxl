@@ -5988,3 +5988,45 @@ TEST(DecodeTest, Non444AdaptiveDCSmoothing) {
                                         pixels.size()));
   EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderProcessInput(dec.get()));
 }
+
+#if JPEGXL_ENABLE_TRANSCODE_JPEG
+TEST(DecodeTest, JpegMetadataSetICCAndBlobsHandleEmptyPayloads) {
+  // 17-byte ICC APP2 marker (0 payload bytes) with empty ICC must not index
+  // app_data[i][17] or pass nullptr to memcpy.
+  {
+    jxl::jpeg::JPEGData jpg;
+    jpg.app_data.emplace_back(17, 0);
+    jpg.app_marker_type.push_back(jxl::jpeg::AppMarkerType::kICC);
+    std::vector<uint8_t> empty_icc;
+    EXPECT_TRUE(jxl::jpeg::SetJPEGDataFromICC(empty_icc, &jpg));
+  }
+
+  // APP1 markers containing only the Exif or XMP tag (0 payload bytes after the
+  // tag) must not pass nullptr to memcpy in SetBlobsFromJpegData.
+  {
+    jxl::jpeg::JPEGData jpg;
+    std::vector<uint8_t> exif_marker(3 + sizeof(jxl::jpeg::kExifTag), 0);
+    exif_marker[0] = jxl::jpeg::kApp1;
+    const uint16_t exif_len = static_cast<uint16_t>(exif_marker.size() - 1);
+    exif_marker[1] = static_cast<uint8_t>(exif_len >> 8);
+    exif_marker[2] = static_cast<uint8_t>(exif_len & 0xff);
+    memcpy(exif_marker.data() + 3, jxl::jpeg::kExifTag,
+           sizeof(jxl::jpeg::kExifTag));
+    jpg.app_data.push_back(std::move(exif_marker));
+
+    std::vector<uint8_t> xmp_marker(3 + sizeof(jxl::jpeg::kXMPTag), 0);
+    xmp_marker[0] = jxl::jpeg::kApp1;
+    const uint16_t xmp_len = static_cast<uint16_t>(xmp_marker.size() - 1);
+    xmp_marker[1] = static_cast<uint8_t>(xmp_len >> 8);
+    xmp_marker[2] = static_cast<uint8_t>(xmp_len & 0xff);
+    memcpy(xmp_marker.data() + 3, jxl::jpeg::kXMPTag,
+           sizeof(jxl::jpeg::kXMPTag));
+    jpg.app_data.push_back(std::move(xmp_marker));
+
+    jxl::jpeg::Blobs blobs;
+    EXPECT_TRUE(jxl::jpeg::SetBlobsFromJpegData(jpg, &blobs));
+    EXPECT_TRUE(blobs.exif.empty());
+    EXPECT_TRUE(blobs.xmp.empty());
+  }
+}
+#endif  // JPEGXL_ENABLE_TRANSCODE_JPEG
