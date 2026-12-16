@@ -7,13 +7,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <vector>
 
+#include "lib/jxl/base/common.h"
 #include "lib/jxl/base/compiler_specific.h"
 #include "lib/jxl/base/rect.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/dec_bit_reader.h"
 #include "lib/jxl/field_encodings.h"
@@ -38,8 +40,7 @@ Quantizer::Quantizer(const DequantMatrices& dequant, int quant_dc,
     : global_scale_(global_scale), quant_dc_(quant_dc), dequant_(&dequant) {
   RecomputeFromGlobalScale();
   inv_quant_dc_ = inv_global_scale_ / quant_dc_;
-
-  memcpy(zero_bias_, kZeroBiasDefault, sizeof(kZeroBiasDefault));
+  zero_bias_ = kZeroBiasDefault;
 }
 
 void Quantizer::ComputeGlobalScaleAndQuant(float quant_dc, float quant_median,
@@ -77,10 +78,11 @@ void Quantizer::ComputeGlobalScaleAndQuant(float quant_dc, float quant_median,
 
 void Quantizer::SetQuantFieldRect(const ImageF& qf, const Rect& rect,
                                   ImageI* JXL_RESTRICT raw_quant_field) const {
+  const size_t xsize = rect.xsize();
   for (size_t y = 0; y < rect.ysize(); ++y) {
-    const float* JXL_RESTRICT row_qf = rect.ConstRow(qf, y);
-    int32_t* JXL_RESTRICT row_qi = rect.Row(raw_quant_field, y);
-    for (size_t x = 0; x < rect.xsize(); ++x) {
+    Span<const float> row_qf(rect.ConstRow(qf, y), xsize);
+    Span<int32_t> row_qi(rect.Row(raw_quant_field, y), xsize);
+    for (size_t x = 0; x < xsize; ++x) {
       int val = ClampVal(row_qf[x] * inv_global_scale_ + 0.5f);
       row_qi[x] = val;
     }
@@ -89,9 +91,16 @@ void Quantizer::SetQuantFieldRect(const ImageF& qf, const Rect& rect,
 
 Status Quantizer::SetQuantField(const float quant_dc, const ImageF& qf,
                                 ImageI* JXL_RESTRICT raw_quant_field) {
-  std::vector<float> data(qf.xsize() * qf.ysize());
+  if (qf.xsize() == 0 || qf.ysize() == 0) {
+    return JXL_FAILURE("Empty quant field");
+  }
+  size_t num_values = 0;
+  if (!SafeMul(qf.xsize(), qf.ysize(), num_values)) {
+    return JXL_FAILURE("Quant field dimensions overflow");
+  }
+  std::vector<float> data(num_values);
   for (size_t y = 0; y < qf.ysize(); ++y) {
-    const float* JXL_RESTRICT row_qf = qf.Row(y);
+    Span<const float> row_qf(qf.Row(y), qf.xsize());
     for (size_t x = 0; x < qf.xsize(); ++x) {
       float quant = row_qf[x];
       data[qf.xsize() * y + x] = quant;
@@ -142,6 +151,9 @@ QuantizerParams Quantizer::GetParams() const {
 Status Quantizer::Decode(BitReader* reader) {
   QuantizerParams params;
   JXL_RETURN_IF_ERROR(Bundle::Read(reader, &params));
+  if (params.global_scale == 0 || params.quant_dc == 0) {
+    return JXL_FAILURE("Invalid quantizer parameters");
+  }
   global_scale_ = static_cast<int>(params.global_scale);
   quant_dc_ = static_cast<int>(params.quant_dc);
   RecomputeFromGlobalScale();
@@ -153,8 +165,9 @@ void Quantizer::DumpQuantizationMap(const ImageI& raw_quant_field) const {
          global_scale_ * 1.0 / kGlobalScaleDenom, quant_dc_);
   printf("AC quantization Map:\n");
   for (size_t y = 0; y < raw_quant_field.ysize(); ++y) {
+    Span<const int32_t> row(raw_quant_field.Row(y), raw_quant_field.xsize());
     for (size_t x = 0; x < raw_quant_field.xsize(); ++x) {
-      printf(" %3d", raw_quant_field.Row(y)[x]);
+      printf(" %3d", row[x]);
     }
     printf("\n");
   }

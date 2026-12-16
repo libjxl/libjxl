@@ -6,14 +6,16 @@
 
 #include <jxl/memory_manager.h>
 
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <vector>
 
 #include "lib/jxl/ac_strategy.h"
+#include "lib/jxl/base/common.h"
 #include "lib/jxl/base/compiler_specific.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/coeff_order_fwd.h"
 #include "lib/jxl/dct_scales.h"
@@ -35,6 +37,10 @@ namespace jxl {
 namespace HWY_NAMESPACE {
 
 // These templates are not found via ADL.
+using hwy::HWY_NAMESPACE::AllTrue;
+using hwy::HWY_NAMESPACE::And;
+using hwy::HWY_NAMESPACE::Clamp;
+using hwy::HWY_NAMESPACE::Ge;
 using hwy::HWY_NAMESPACE::Lt;
 using hwy::HWY_NAMESPACE::MulAdd;
 using hwy::HWY_NAMESPACE::Sqrt;
@@ -45,8 +51,11 @@ using hwy::HWY_NAMESPACE::Sqrt;
 
 static constexpr const float kAlmostZero = 1e-8f;
 
-void GetQuantWeightsDCT2(const QuantEncoding::DCT2Weights& dct2weights,
-                         float* weights) {
+Status GetQuantWeightsDCT2(const QuantEncoding::DCT2Weights& dct2weights,
+                           Span<float> weights) {
+  if (weights.size() < 3 * kDCTBlockSize) {
+    return JXL_FAILURE("DCT2 quant weights buffer too small");
+  }
   for (size_t c = 0; c < 3; c++) {
     size_t start = c * 64;
     weights[start] = 0xBAD;
@@ -75,28 +84,45 @@ void GetQuantWeightsDCT2(const QuantEncoding::DCT2Weights& dct2weights,
       }
     }
   }
+  return true;
 }
 
-void GetQuantWeightsIdentity(const QuantEncoding::IdWeights& idweights,
-                             float* weights) {
+Status GetQuantWeightsIdentity(const QuantEncoding::IdWeights& idweights,
+                               Span<float> weights) {
+  if (weights.size() < 3 * kDCTBlockSize) {
+    return JXL_FAILURE("Identity quant weights buffer too small");
+  }
   for (size_t c = 0; c < 3; c++) {
-    for (int i = 0; i < 64; i++) {
+    for (size_t i = 0; i < 64; i++) {
       weights[64 * c + i] = idweights[c][0];
     }
     weights[64 * c + 1] = idweights[c][1];
     weights[64 * c + 8] = idweights[c][1];
     weights[64 * c + 9] = idweights[c][2];
   }
+  return true;
 }
 
-StatusOr<float> Interpolate(float pos, float max, const float* array,
-                            size_t len) {
-  float scaled_pos = pos * (len - 1) / max;
-  size_t idx = scaled_pos;
-  JXL_ENSURE(idx + 1 < len);
+StatusOr<float> Interpolate(float pos, float max, Span<const float> array) {
+  if (array.size() < 2 || !std::isfinite(pos) || !std::isfinite(max) ||
+      max <= 0.0f || pos < 0.0f || pos >= max) {
+    return JXL_FAILURE("Invalid interpolation parameters");
+  }
+  float scaled_pos = pos * static_cast<float>(array.size() - 1) / max;
+  if (!std::isfinite(scaled_pos) || scaled_pos < 0.0f) {
+    return JXL_FAILURE("Invalid interpolation position");
+  }
+  size_t idx = static_cast<size_t>(scaled_pos);
+  if (idx + 1 >= array.size()) {
+    return JXL_FAILURE("Interpolation index out of range");
+  }
   float a = array[idx];
   float b = array[idx + 1];
-  return a * FastPowf(b / a, scaled_pos - idx);
+  if (!std::isfinite(a) || !std::isfinite(b) || a < kAlmostZero ||
+      b < kAlmostZero) {
+    return JXL_FAILURE("Invalid interpolation band values");
+  }
+  return a * FastPowf(b / a, scaled_pos - static_cast<float>(idx));
 }
 
 float Mult(float v) {
@@ -107,17 +133,19 @@ float Mult(float v) {
 using DF4 = HWY_CAPPED(float, 4);
 
 hwy::HWY_NAMESPACE::Vec<DF4> InterpolateVec(
-    hwy::HWY_NAMESPACE::Vec<DF4> scaled_pos, const float* array) {
+    hwy::HWY_NAMESPACE::Vec<DF4> scaled_pos, Span<const float> bands,
+    size_t num_bands) {
   HWY_CAPPED(int32_t, 4) di;
-
-  auto idx = ConvertTo(di, scaled_pos);
+  JXL_DASSERT(num_bands >= 2 && num_bands <= bands.size());
+  const int32_t max_idx = static_cast<int32_t>(num_bands - 2);
+  auto idx = Clamp(ConvertTo(di, scaled_pos), Zero(di), Set(di, max_idx));
 
   auto frac = Sub(scaled_pos, ConvertTo(DF4(), idx));
 
   // TODO(veluca): in theory, this could be done with 8 TableLookupBytes, but
   // it's probably slower.
-  auto a = GatherIndex(DF4(), array, idx);
-  auto b = GatherIndex(DF4(), array + 1, idx);
+  auto a = GatherIndex(DF4(), bands.data(), idx);
+  auto b = GatherIndex(DF4(), &bands[1], idx);
 
   return Mul(a, FastPowf(DF4(), Div(b, a), frac));
 }
@@ -129,30 +157,53 @@ hwy::HWY_NAMESPACE::Vec<DF4> InterpolateVec(
 Status GetQuantWeights(
     size_t ROWS, size_t COLS,
     const DctQuantWeightParams::DistanceBandsArray& distance_bands,
-    size_t num_bands, float* out) {
+    size_t num_bands, Span<float> out) {
+  if (num_bands == 0 || num_bands > DctQuantWeightParams::kMaxDistanceBands) {
+    return JXL_FAILURE("Invalid number of distance bands");
+  }
+  if (ROWS < 2 || COLS < Lanes(DF4()) || (COLS % Lanes(DF4())) != 0) {
+    return JXL_FAILURE("Invalid quantization table dimensions");
+  }
+  size_t plane_size = 0;
+  size_t total_size = 0;
+  if (!SafeMul(ROWS, COLS, plane_size) ||
+      !SafeMul(plane_size, size_t{3}, total_size) || out.size() < total_size) {
+    return JXL_FAILURE("Quantization output buffer too small");
+  }
   for (size_t c = 0; c < 3; c++) {
-    float bands[DctQuantWeightParams::kMaxDistanceBands] = {
-        distance_bands[c][0]};
-    if (bands[0] < kAlmostZero) return JXL_FAILURE("Invalid distance bands");
-    for (size_t i = 1; i < num_bands; i++) {
-      bands[i] = bands[i - 1] * Mult(distance_bands[c][i]);
-      if (bands[i] < kAlmostZero) return JXL_FAILURE("Invalid distance bands");
+    std::array<float, DctQuantWeightParams::kMaxDistanceBands> bands = {};
+    bands[0] = distance_bands[c][0];
+    if (!std::isfinite(bands[0]) || bands[0] < kAlmostZero) {
+      return JXL_FAILURE("Invalid distance bands");
     }
-    float scale = (num_bands - 1) / (kSqrt2 + 1e-6f);
-    float rcpcol = scale / (COLS - 1);
-    float rcprow = scale / (ROWS - 1);
-    JXL_ENSURE(COLS >= Lanes(DF4()));
-    HWY_ALIGN float l0123[4] = {0, 1, 2, 3};
+    for (size_t i = 1; i < num_bands; i++) {
+      if (!std::isfinite(distance_bands[c][i])) {
+        return JXL_FAILURE("Invalid distance bands");
+      }
+      bands[i] = bands[i - 1] * Mult(distance_bands[c][i]);
+      if (!std::isfinite(bands[i]) || bands[i] < kAlmostZero) {
+        return JXL_FAILURE("Invalid distance bands");
+      }
+    }
+    float scale = static_cast<float>(num_bands - 1) / (kSqrt2 + 1e-6f);
+    float rcpcol = scale / static_cast<float>(COLS - 1);
+    float rcprow = scale / static_cast<float>(ROWS - 1);
+    HWY_ALIGN std::array<float, 4> l0123 = {{0, 1, 2, 3}};
+    Span<const float> bands_span(bands.data(), num_bands);
     for (uint32_t y = 0; y < ROWS; y++) {
+      JXL_ASSIGN_OR_RETURN(
+          Span<float> out_row,
+          out.subspan(c * plane_size + static_cast<size_t>(y) * COLS, COLS));
       float dy = y * rcprow;
       float dy2 = dy * dy;
       for (uint32_t x = 0; x < COLS; x += Lanes(DF4())) {
-        auto dx =
-            Mul(Add(Set(DF4(), x), Load(DF4(), l0123)), Set(DF4(), rcpcol));
+        auto dx = Mul(Add(Set(DF4(), x), Load(DF4(), l0123.data())),
+                      Set(DF4(), rcpcol));
         auto scaled_distance = Sqrt(MulAdd(dx, dx, Set(DF4(), dy2)));
         auto weight = num_bands == 1 ? Set(DF4(), bands[0])
-                                     : InterpolateVec(scaled_distance, bands);
-        StoreU(weight, DF4(), out + c * COLS * ROWS + y * COLS + x);
+                                     : InterpolateVec(scaled_distance,
+                                                      bands_span, num_bands);
+        StoreU(weight, DF4(), &out_row[x]);
       }
     }
   }
@@ -160,43 +211,58 @@ Status GetQuantWeights(
 }
 
 // TODO(veluca): SIMD-fy. With 256x256, this is actually slow.
-Status ComputeQuantTable(const QuantEncoding& encoding,
-                         float* JXL_RESTRICT table,
-                         float* JXL_RESTRICT inv_table, size_t table_num,
-                         QuantTable kind, size_t* pos) {
+Status ComputeQuantTable(const QuantEncoding& encoding, Span<float> table,
+                         Span<float> inv_table, QuantTable kind) {
   constexpr size_t N = kBlockDim;
   size_t quant_table_idx = static_cast<size_t>(kind);
-  size_t wrows = 8 * DequantMatrices::required_size_x[quant_table_idx];
-  size_t wcols = 8 * DequantMatrices::required_size_y[quant_table_idx];
+  if (quant_table_idx >= kNumQuantTables) {
+    return JXL_FAILURE("Invalid quantization table kind");
+  }
+  size_t wrows = 8 * static_cast<size_t>(
+                         DequantMatrices::required_size_x[quant_table_idx]);
+  size_t wcols = 8 * static_cast<size_t>(
+                         DequantMatrices::required_size_y[quant_table_idx]);
   size_t num = wrows * wcols;
+  if (table.size() != 3 * num || inv_table.size() != 3 * num) {
+    return JXL_FAILURE("Quantization table slice size mismatch");
+  }
 
   std::vector<float> weights(3 * num);
+  Span<float> weights_span(weights.data(), weights.size());
 
   switch (encoding.mode) {
     case QuantEncoding::kQuantModeLibrary: {
       // Library and copy quant encoding should get replaced by the actual
       // parameters by the caller.
-      JXL_ENSURE(false);
-      break;
+      return JXL_FAILURE("Unexpected library quant encoding");
     }
     case QuantEncoding::kQuantModeID: {
-      JXL_ENSURE(num == kDCTBlockSize);
-      GetQuantWeightsIdentity(encoding.idweights, weights.data());
+      if (num != kDCTBlockSize) return JXL_FAILURE("Invalid ID quant table");
+      JXL_RETURN_IF_ERROR(
+          GetQuantWeightsIdentity(encoding.idweights, weights_span));
       break;
     }
     case QuantEncoding::kQuantModeDCT2: {
-      JXL_ENSURE(num == kDCTBlockSize);
-      GetQuantWeightsDCT2(encoding.dct2weights, weights.data());
+      if (num != kDCTBlockSize) return JXL_FAILURE("Invalid DCT2 quant table");
+      JXL_RETURN_IF_ERROR(
+          GetQuantWeightsDCT2(encoding.dct2weights, weights_span));
       break;
     }
     case QuantEncoding::kQuantModeDCT4: {
-      JXL_ENSURE(num == kDCTBlockSize);
-      float weights4x4[3 * 4 * 4];
+      if (num != kDCTBlockSize) return JXL_FAILURE("Invalid DCT4 quant table");
+      std::array<float, 3 * 4 * 4> weights4x4 = {};
       // Always use 4x4 GetQuantWeights for DCT4 quantization tables.
       JXL_RETURN_IF_ERROR(
           GetQuantWeights(4, 4, encoding.dct_params.distance_bands,
-                          encoding.dct_params.num_distance_bands, weights4x4));
+                          encoding.dct_params.num_distance_bands,
+                          Span<float>(weights4x4.data(), weights4x4.size())));
       for (size_t c = 0; c < 3; c++) {
+        if (!std::isfinite(encoding.dct4multipliers[c][0]) ||
+            !std::isfinite(encoding.dct4multipliers[c][1]) ||
+            std::abs(encoding.dct4multipliers[c][0]) < kAlmostZero ||
+            std::abs(encoding.dct4multipliers[c][1]) < kAlmostZero) {
+          return JXL_FAILURE("Invalid DCT4 multipliers");
+        }
         for (size_t y = 0; y < kBlockDim; y++) {
           for (size_t x = 0; x < kBlockDim; x++) {
             weights[c * num + y * kBlockDim + x] =
@@ -210,13 +276,20 @@ Status ComputeQuantTable(const QuantEncoding& encoding,
       break;
     }
     case QuantEncoding::kQuantModeDCT4X8: {
-      JXL_ENSURE(num == kDCTBlockSize);
-      float weights4x8[3 * 4 * 8];
+      if (num != kDCTBlockSize) {
+        return JXL_FAILURE("Invalid DCT4X8 quant table");
+      }
+      std::array<float, 3 * 4 * 8> weights4x8 = {};
       // Always use 4x8 GetQuantWeights for DCT4X8 quantization tables.
       JXL_RETURN_IF_ERROR(
           GetQuantWeights(4, 8, encoding.dct_params.distance_bands,
-                          encoding.dct_params.num_distance_bands, weights4x8));
+                          encoding.dct_params.num_distance_bands,
+                          Span<float>(weights4x8.data(), weights4x8.size())));
       for (size_t c = 0; c < 3; c++) {
+        if (!std::isfinite(encoding.dct4x8multipliers[c]) ||
+            std::abs(encoding.dct4x8multipliers[c]) < kAlmostZero) {
+          return JXL_FAILURE("Invalid DCT4X8 multiplier");
+        }
         for (size_t y = 0; y < kBlockDim; y++) {
           for (size_t x = 0; x < kBlockDim; x++) {
             weights[c * num + y * kBlockDim + x] =
@@ -230,57 +303,72 @@ Status ComputeQuantTable(const QuantEncoding& encoding,
     case QuantEncoding::kQuantModeDCT: {
       JXL_RETURN_IF_ERROR(GetQuantWeights(
           wrows, wcols, encoding.dct_params.distance_bands,
-          encoding.dct_params.num_distance_bands, weights.data()));
+          encoding.dct_params.num_distance_bands, weights_span));
       break;
     }
     case QuantEncoding::kQuantModeRAW: {
-      if (!encoding.qraw.qtable || encoding.qraw.qtable->size() != 3 * num) {
+      if (!encoding.qraw.qtable || encoding.qraw.qtable->size() != 3 * num ||
+          !std::isfinite(encoding.qraw.qtable_den) ||
+          encoding.qraw.qtable_den <= 0.0f) {
         return JXL_FAILURE("Invalid table encoding");
       }
-      int* qtable = encoding.qraw.qtable->data();
+      const std::vector<int>& qtable = *encoding.qraw.qtable;
       for (size_t i = 0; i < 3 * num; i++) {
+        if (qtable[i] <= 0) {
+          return JXL_FAILURE("Invalid raw quantization table entry");
+        }
         weights[i] = 1.f / (encoding.qraw.qtable_den * qtable[i]);
       }
       break;
     }
     case QuantEncoding::kQuantModeAFV: {
-      constexpr float kFreqs[] = {
+      if (num != kDCTBlockSize) return JXL_FAILURE("Invalid AFV quant table");
+      constexpr std::array<float, 16> kFreqs = {{
           0xBAD,
           0xBAD,
-          0.8517778890324296,
-          5.37778436506804,
+          0.8517778890324296f,
+          5.37778436506804f,
           0xBAD,
           0xBAD,
-          4.734747904497923,
-          5.449245381693219,
-          1.6598270267479331,
-          4,
-          7.275749096817861,
-          10.423227632456525,
-          2.662932286148962,
-          7.630657783650829,
-          8.962388608184032,
-          12.97166202570235,
-      };
+          4.734747904497923f,
+          5.449245381693219f,
+          1.6598270267479331f,
+          4.0f,
+          7.275749096817861f,
+          10.423227632456525f,
+          2.662932286148962f,
+          7.630657783650829f,
+          8.962388608184032f,
+          12.97166202570235f,
+      }};
 
-      float weights4x8[3 * 4 * 8];
-      JXL_RETURN_IF_ERROR((
+      std::array<float, 3 * 4 * 8> weights4x8 = {};
+      JXL_RETURN_IF_ERROR(
           GetQuantWeights(4, 8, encoding.dct_params.distance_bands,
-                          encoding.dct_params.num_distance_bands, weights4x8)));
-      float weights4x4[3 * 4 * 4];
-      JXL_RETURN_IF_ERROR((GetQuantWeights(
-          4, 4, encoding.dct_params_afv_4x4.distance_bands,
-          encoding.dct_params_afv_4x4.num_distance_bands, weights4x4)));
+                          encoding.dct_params.num_distance_bands,
+                          Span<float>(weights4x8.data(), weights4x8.size())));
+      std::array<float, 3 * 4 * 4> weights4x4 = {};
+      JXL_RETURN_IF_ERROR(
+          GetQuantWeights(4, 4, encoding.dct_params_afv_4x4.distance_bands,
+                          encoding.dct_params_afv_4x4.num_distance_bands,
+                          Span<float>(weights4x4.data(), weights4x4.size())));
 
-      constexpr float lo = 0.8517778890324296;
+      constexpr float lo = 0.8517778890324296f;
       constexpr float hi = 12.97166202570235f - lo + 1e-6f;
       for (size_t c = 0; c < 3; c++) {
-        float bands[4];
+        std::array<float, 4> bands = {};
         bands[0] = encoding.afv_weights[c][5];
-        if (bands[0] < kAlmostZero) return JXL_FAILURE("Invalid AFV bands");
+        if (!std::isfinite(bands[0]) || bands[0] < kAlmostZero) {
+          return JXL_FAILURE("Invalid AFV bands");
+        }
         for (size_t i = 1; i < 4; i++) {
+          if (!std::isfinite(encoding.afv_weights[c][i + 5])) {
+            return JXL_FAILURE("Invalid AFV bands");
+          }
           bands[i] = bands[i - 1] * Mult(encoding.afv_weights[c][i + 5]);
-          if (bands[i] < kAlmostZero) return JXL_FAILURE("Invalid AFV bands");
+          if (!std::isfinite(bands[i]) || bands[i] < kAlmostZero) {
+            return JXL_FAILURE("Invalid AFV bands");
+          }
         }
         size_t start = c * 64;
         auto set_weight = [&start, &weights](size_t x, size_t y, float val) {
@@ -296,11 +384,12 @@ Status ComputeQuantTable(const QuantEncoding& encoding,
         set_weight(2, 2, encoding.afv_weights[c][4]);
 
         // All other AFV weights.
+        Span<const float> bands_span(bands.data(), bands.size());
         for (size_t y = 0; y < 4; y++) {
           for (size_t x = 0; x < 4; x++) {
             if (x < 2 && y < 2) continue;
             JXL_ASSIGN_OR_RETURN(
-                float val, Interpolate(kFreqs[y * 4 + x] - lo, hi, bands, 4));
+                float val, Interpolate(kFreqs[y * 4 + x] - lo, hi, bands_span));
             set_weight(2 * x, 2 * y, val);
           }
         }
@@ -324,32 +413,37 @@ Status ComputeQuantTable(const QuantEncoding& encoding,
       }
       break;
     }
+    default:
+      return JXL_FAILURE("Invalid quantization table mode");
   }
-  size_t prev_pos = *pos;
   HWY_CAPPED(float, 64) d;
+  JXL_ENSURE((num * 3) % Lanes(d) == 0);
   for (size_t i = 0; i < num * 3; i += Lanes(d)) {
-    auto inv_val = LoadU(d, weights.data() + i);
-    if (JXL_UNLIKELY(!AllFalse(d, Ge(inv_val, Set(d, 1.0f / kAlmostZero))) ||
-                     !AllFalse(d, Lt(inv_val, Set(d, kAlmostZero))))) {
+    auto inv_val = LoadU(d, &weights_span[i]);
+    // Use AllTrue(Ge && Lt) rather than AllFalse(Ge || Lt) so NaN lanes are
+    // rejected as well (ordered comparisons with NaN evaluate to false).
+    if (JXL_UNLIKELY(
+            !AllTrue(d, And(Ge(inv_val, Set(d, kAlmostZero)),
+                            Lt(inv_val, Set(d, 1.0f / kAlmostZero)))))) {
       return JXL_FAILURE("Invalid quantization table");
     }
     auto val = Div(Set(d, 1.0f), inv_val);
-    StoreU(val, d, table + *pos + i);
-    StoreU(inv_val, d, inv_table + *pos + i);
+    StoreU(val, d, &table[i]);
+    StoreU(inv_val, d, &inv_table[i]);
   }
-  (*pos) += 3 * num;
 
   // Ensure that the lowest frequencies have a 0 inverse table.
   // This does not affect en/decoding, but allows AC strategy selection to be
   // slightly simpler.
-  size_t xs = DequantMatrices::required_size_x[quant_table_idx];
-  size_t ys = DequantMatrices::required_size_y[quant_table_idx];
+  size_t xs =
+      static_cast<size_t>(DequantMatrices::required_size_x[quant_table_idx]);
+  size_t ys =
+      static_cast<size_t>(DequantMatrices::required_size_y[quant_table_idx]);
   CoefficientLayout(&ys, &xs);
   for (size_t c = 0; c < 3; c++) {
     for (size_t y = 0; y < ys; y++) {
       for (size_t x = 0; x < xs; x++) {
-        inv_table[prev_pos + c * ys * xs * kDCTBlockSize + y * kBlockDim * xs +
-                  x] = 0;
+        inv_table[c * ys * xs * kDCTBlockSize + y * kBlockDim * xs + x] = 0;
       }
     }
   }
@@ -377,7 +471,8 @@ Status DecodeDctParams(BitReader* br, DctQuantWeightParams* params) {
     for (size_t i = 0; i < params->num_distance_bands; i++) {
       JXL_RETURN_IF_ERROR(F16Coder::Read(br, &params->distance_bands[c][i]));
     }
-    if (params->distance_bands[c][0] < kAlmostZero) {
+    if (!std::isfinite(params->distance_bands[c][0]) ||
+        params->distance_bands[c][0] < kAlmostZero) {
       return JXL_FAILURE("Distance band seed is too small");
     }
     params->distance_bands[c][0] *= 64.0f;
@@ -472,8 +567,13 @@ Status Decode(JxlMemoryManager* memory_manager, BitReader* br,
       break;
     }
     case QuantEncoding::kQuantModeRAW: {
-      // Set mode early, to avoid mem-leak.
+      // Set mode and null pointer early, to avoid leaks or stale union data.
+      if (encoding->mode == QuantEncoding::kQuantModeRAW &&
+          encoding->qraw.qtable) {
+        delete encoding->qraw.qtable;
+      }
       encoding->mode = QuantEncoding::kQuantModeRAW;
+      encoding->qraw.qtable = nullptr;
       JXL_RETURN_IF_ERROR(ModularFrameDecoder::DecodeQuantTable(
           memory_manager, required_size_x, required_size_y, br, encoding, idx,
           modular_frame_decoder));
@@ -513,12 +613,15 @@ Status DequantMatrices::Decode(JxlMemoryManager* memory_manager, BitReader* br,
 Status DequantMatrices::DecodeDC(BitReader* br) {
   bool all_default = static_cast<bool>(br->ReadBits(1));
   if (!br->AllReadsWithinBounds()) return JXL_FAILURE("EOS during DecodeDC");
-  if (!all_default) {
+  if (all_default) {
+    dc_quant_ = kDCQuant;
+    inv_dc_quant_ = kInvDCQuant;
+  } else {
     for (size_t c = 0; c < 3; c++) {
       JXL_RETURN_IF_ERROR(F16Coder::Read(br, &dc_quant_[c]));
       dc_quant_[c] *= 1.0f / 128.0f;
-      // Negative values and nearly zero are invalid values.
-      if (dc_quant_[c] < kAlmostZero) {
+      // Negative, non-finite, and nearly zero values are invalid.
+      if (!std::isfinite(dc_quant_[c]) || dc_quant_[c] < kAlmostZero) {
         return JXL_FAILURE("Invalid dc_quant: coefficient is too small.");
       }
       inv_dc_quant_[c] = 1.0f / dc_quant_[c];
@@ -1190,7 +1293,7 @@ const QuantEncoding* DequantMatrices::Library() {
 DequantMatrices::DequantMatrices() {
   encodings_.resize(kNumQuantTables, QuantEncoding::Library<0>());
   size_t pos = 0;
-  size_t offsets[kNumQuantTables * 3];
+  std::array<size_t, kNumQuantTables * 3> offsets = {};
   for (size_t i = 0; i < static_cast<size_t>(kNumQuantTables); i++) {
     size_t num_blocks =
         static_cast<size_t>(required_size_x[i]) * required_size_y[i];
@@ -1210,18 +1313,25 @@ DequantMatrices::DequantMatrices() {
 
 Status DequantMatrices::EnsureComputed(JxlMemoryManager* memory_manager,
                                        uint32_t acs_mask) {
-  const QuantEncoding* library = Library();
+  if (encodings_.size() != kNumQuantTables) {
+    return JXL_FAILURE("Invalid number of quant table encodings");
+  }
+  Span<const QuantEncoding> library(Library(),
+                                    kNumPredefinedTables * kNumQuantTables);
 
   if (!table_storage_) {
     size_t table_storage_bytes = 2 * kTotalTableSize * sizeof(float);
     JXL_ASSIGN_OR_RETURN(
         table_storage_,
         AlignedMemory::Create(memory_manager, table_storage_bytes));
-    table_ = table_storage_.address<float>();
-    inv_table_ = table_ + kTotalTableSize;
+    Span<const float> const_storage(table_storage_.address<float>(),
+                                    2 * kTotalTableSize);
+    JXL_ASSIGN_OR_RETURN(table_, const_storage.subspan(0, kTotalTableSize));
+    JXL_ASSIGN_OR_RETURN(
+        inv_table_, const_storage.subspan(kTotalTableSize, kTotalTableSize));
   }
 
-  size_t offsets[kNumQuantTables * 3 + 1];
+  std::array<size_t, kNumQuantTables * 3 + 1> offsets = {};
   size_t pos = 0;
   for (size_t i = 0; i < kNumQuantTables; i++) {
     size_t num_blocks =
@@ -1248,21 +1358,32 @@ Status DequantMatrices::EnsureComputed(JxlMemoryManager* memory_manager,
           1u << static_cast<uint32_t>(kAcStrategyToQuantTableMap[i]);
     }
   }
+  Span<float> full_storage(table_storage_.address<float>(),
+                           2 * kTotalTableSize);
+  JXL_ASSIGN_OR_RETURN(Span<float> mutable_table,
+                       full_storage.subspan(0, kTotalTableSize));
+  JXL_ASSIGN_OR_RETURN(Span<float> mutable_inv_table,
+                       full_storage.subspan(kTotalTableSize, kTotalTableSize));
   for (size_t table = 0; table < kNumQuantTables; table++) {
-    if ((1 << table) & computed_kind_mask) continue;
-    if ((1 << table) & ~kind_mask) continue;
-    size_t offset = offsets[table * 3];
-    float* mutable_table = table_storage_.address<float>();
-    if (encodings_[table].mode == QuantEncoding::kQuantModeLibrary) {
-      JXL_RETURN_IF_ERROR(HWY_DYNAMIC_DISPATCH(ComputeQuantTable)(
-          library[table], mutable_table, mutable_table + kTotalTableSize, table,
-          QuantTable(table), &offset));
-    } else {
-      JXL_RETURN_IF_ERROR(HWY_DYNAMIC_DISPATCH(ComputeQuantTable)(
-          encodings_[table], mutable_table, mutable_table + kTotalTableSize,
-          table, QuantTable(table), &offset));
+    if ((1u << table) & computed_kind_mask) continue;
+    if ((1u << table) & ~kind_mask) continue;
+    const size_t table_offset = offsets[table * 3];
+    const size_t table_len = offsets[table * 3 + 3] - table_offset;
+    JXL_ASSIGN_OR_RETURN(Span<float> table_slice,
+                         mutable_table.subspan(table_offset, table_len));
+    JXL_ASSIGN_OR_RETURN(Span<float> inv_table_slice,
+                         mutable_inv_table.subspan(table_offset, table_len));
+    const QuantEncoding* encoding = &encodings_[table];
+    if (encoding->mode == QuantEncoding::kQuantModeLibrary) {
+      if (encoding->predefined >= kNumPredefinedTables) {
+        return JXL_FAILURE("Invalid predefined quant table");
+      }
+      const size_t library_idx =
+          static_cast<size_t>(encoding->predefined) * kNumQuantTables + table;
+      encoding = &library[library_idx];
     }
-    JXL_ENSURE(offset == offsets[table * 3 + 3]);
+    JXL_RETURN_IF_ERROR(HWY_DYNAMIC_DISPATCH(ComputeQuantTable)(
+        *encoding, table_slice, inv_table_slice, QuantTable(table)));
   }
   computed_mask_ |= acs_mask;
 

@@ -7,6 +7,7 @@
 #define LIB_JXL_QUANTIZER_H_
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -33,7 +34,7 @@ static constexpr int kGlobalScaleDenom = 1 << 16;
 static constexpr int kGlobalScaleNumerator = 4096;
 
 // zero-biases for quantizing channels X, Y, B
-static constexpr float kZeroBiasDefault[3] = {0.5f, 0.5f, 0.5f};
+static constexpr std::array<float, 3> kZeroBiasDefault = {{0.5f, 0.5f, 0.5f}};
 
 // Returns adjusted version of a quantized integer, such that its value is
 // closer to the expected value of the original.
@@ -137,20 +138,20 @@ class Quantizer {
     return dequant_->InvDCQuant(c) * (global_scale_float_ * quant_dc_);
   }
 
-  JXL_INLINE const float* MulDC() const { return mul_dc_; }
-  JXL_INLINE const float* InvMulDC() const { return inv_mul_dc_; }
+  JXL_INLINE const float* MulDC() const { return mul_dc_.data(); }
+  JXL_INLINE const float* InvMulDC() const { return inv_mul_dc_.data(); }
 
   JXL_INLINE void ClearDCMul() {
-    std::fill(mul_dc_, mul_dc_ + 4, 1.f);
-    std::fill(inv_mul_dc_, inv_mul_dc_ + 4, 1.f);
+    mul_dc_.fill(1.f);
+    inv_mul_dc_.fill(1.f);
   }
 
   void ComputeGlobalScaleAndQuant(float quant_dc, float quant_median,
                                   float quant_median_absd);
 
  private:
-  float mul_dc_[4];
-  float inv_mul_dc_[4];
+  std::array<float, 4> mul_dc_ = {};
+  std::array<float, 4> inv_mul_dc_ = {};
 
   // These are serialized:
   int global_scale_;
@@ -161,7 +162,7 @@ class Quantizer {
   float global_scale_float_;  // reciprocal of inv_global_scale_
   float inv_quant_dc_;
 
-  float zero_bias_[3];
+  std::array<float, 3> zero_bias_ = kZeroBiasDefault;
   const DequantMatrices* dequant_;
 };
 

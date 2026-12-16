@@ -9,13 +9,14 @@
 #include <jxl/memory_manager.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <vector>
 
 #include "lib/jxl/ac_strategy.h"
 #include "lib/jxl/base/common.h"
 #include "lib/jxl/base/compiler_specific.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/dec_bit_reader.h"
 #include "lib/jxl/frame_dimensions.h"
@@ -44,11 +45,17 @@ struct DctQuantWeightParams {
       : num_distance_bands(num_dist_bands), distance_bands(dist_bands) {}
 
   template <size_t num_dist_bands>
-  explicit DctQuantWeightParams(const float dist_bands[3][num_dist_bands]) {
+  explicit DctQuantWeightParams(const float (&dist_bands)[3][num_dist_bands]) {
+    static_assert(num_dist_bands <= kMaxDistanceBands,
+                  "Too many distance bands");
     num_distance_bands = num_dist_bands;
-    for (size_t c = 0; c < 3; c++) {
-      memcpy(distance_bands[c].data(), dist_bands[c],
-             sizeof(float) * num_dist_bands);
+    size_t c = 0;
+    for (const auto& row : dist_bands) {
+      Span<const float> row_span(row);
+      for (size_t i = 0; i < num_dist_bands; i++) {
+        distance_bands[c][i] = row_span[i];
+      }
+      ++c;
     }
   }
 };
@@ -208,14 +215,29 @@ class QuantEncoding final : public QuantEncodingInternal {
     }
   }
   QuantEncoding& operator=(const QuantEncoding& other) {
+    if (this == &other) return *this;
     if (mode == kQuantModeRAW && qraw.qtable) {
       delete qraw.qtable;
+      qraw.qtable = nullptr;
     }
     *static_cast<QuantEncodingInternal*>(this) =
         QuantEncodingInternal(static_cast<const QuantEncodingInternal&>(other));
     if (mode == kQuantModeRAW && qraw.qtable) {
       // Need to make a copy of the passed *qtable.
       qraw.qtable = new std::vector<int>(*other.qraw.qtable);
+    }
+    return *this;
+  }
+  QuantEncoding& operator=(QuantEncoding&& other) noexcept {
+    if (this == &other) return *this;
+    if (mode == kQuantModeRAW && qraw.qtable) {
+      delete qraw.qtable;
+      qraw.qtable = nullptr;
+    }
+    *static_cast<QuantEncodingInternal*>(this) =
+        QuantEncodingInternal(static_cast<const QuantEncodingInternal&>(other));
+    if (mode == kQuantModeRAW) {
+      other.qraw.qtable = nullptr;
     }
     return *this;
   }
@@ -262,11 +284,14 @@ class QuantEncoding final : public QuantEncodingInternal {
   }
 
   // RAW, note that this one is not a constexpr one.
-  static QuantEncoding RAW(std::vector<int>&& qtable, int shift = 0) {
+  // Copies `qtable` rather than moving from it because existing callers read
+  // the source vector afterwards.
+  static QuantEncoding RAW(const std::vector<int>& qtable, int shift = 0) {
+    JXL_DASSERT(shift >= 0 && shift < 31);
     QuantEncoding encoding(kQuantModeRAW);
-    encoding.qraw.qtable = new std::vector<int>();
-    *encoding.qraw.qtable = qtable;
-    encoding.qraw.qtable_den = (1 << shift) * (1.f / (8 * 255));
+    encoding.qraw.qtable = new std::vector<int>(qtable);
+    encoding.qraw.qtable_den =
+        static_cast<float>(uint32_t{1} << shift) * (1.f / (8 * 255));
     return encoding;
   }
 
@@ -286,17 +311,17 @@ static_assert(sizeof(QuantEncoding) == sizeof(QuantEncodingInternal),
               "Don't add any members to QuantEncoding");
 
 // Let's try to keep these 2**N for possible future simplicity.
-const float kInvDCQuant[3] = {
+constexpr std::array<float, 3> kInvDCQuant = {{
     4096.0f,
     512.0f,
     256.0f,
-};
+}};
 
-const float kDCQuant[3] = {
+constexpr std::array<float, 3> kDCQuant = {{
     1.0f / kInvDCQuant[0],
     1.0f / kInvDCQuant[1],
     1.0f / kInvDCQuant[2],
-};
+}};
 
 class ModularFrameEncoder;
 class ModularFrameDecoder;
@@ -362,19 +387,20 @@ class DequantMatrices {
 
   // Returns aligned memory.
   JXL_INLINE const float* Matrix(AcStrategyType quant_kind, size_t c) const {
-    JXL_DASSERT((1 << static_cast<uint32_t>(quant_kind)) & computed_mask_);
-    return &table_[table_offsets_[static_cast<size_t>(quant_kind) * 3 + c]];
+    const size_t quant_table_idx = static_cast<uint32_t>(quant_kind);
+    JXL_DASSERT((1u << quant_table_idx) & computed_mask_);
+    return &table_[table_offsets_[quant_table_idx * 3 + c]];
   }
 
   JXL_INLINE const float* InvMatrix(AcStrategyType quant_kind, size_t c) const {
-    size_t quant_table_idx = static_cast<uint32_t>(quant_kind);
-    JXL_DASSERT((1 << quant_table_idx) & computed_mask_);
+    const size_t quant_table_idx = static_cast<uint32_t>(quant_kind);
+    JXL_DASSERT((1u << quant_table_idx) & computed_mask_);
     return &inv_table_[table_offsets_[quant_table_idx * 3 + c]];
   }
 
   // DC quants are used in modular mode for XYB multipliers.
   JXL_INLINE float DCQuant(size_t c) const { return dc_quant_[c]; }
-  JXL_INLINE const float* DCQuants() const { return dc_quant_; }
+  JXL_INLINE const float* DCQuants() const { return dc_quant_.data(); }
 
   JXL_INLINE float InvDCQuant(size_t c) const { return inv_dc_quant_[c]; }
 
@@ -385,7 +411,8 @@ class DequantMatrices {
   }
 
   // For encoder.
-  void SetDCQuant(const float dc[3]) {
+  void SetDCQuant(Span<const float> dc) {
+    JXL_DASSERT(dc.size() >= 3);
     for (size_t c = 0; c < 3; c++) {
       dc_quant_[c] = 1.0f / dc[c];
       inv_dc_quant_[c] = dc[c];
@@ -419,11 +446,11 @@ class DequantMatrices {
   uint32_t computed_mask_ = 0;
   // kTotalTableSize entries followed by kTotalTableSize for inv_table
   AlignedMemory table_storage_;
-  const float* table_;
-  const float* inv_table_;
-  float dc_quant_[3] = {kDCQuant[0], kDCQuant[1], kDCQuant[2]};
-  float inv_dc_quant_[3] = {kInvDCQuant[0], kInvDCQuant[1], kInvDCQuant[2]};
-  size_t table_offsets_[AcStrategy::kNumValidStrategies * 3];
+  Span<const float> table_;
+  Span<const float> inv_table_;
+  std::array<float, 3> dc_quant_ = kDCQuant;
+  std::array<float, 3> inv_dc_quant_ = kInvDCQuant;
+  std::array<size_t, AcStrategy::kNumValidStrategies * 3> table_offsets_ = {};
   std::vector<QuantEncoding> encodings_;
 };
 
