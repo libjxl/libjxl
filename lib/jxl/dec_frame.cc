@@ -175,16 +175,22 @@ Status FrameDecoder::InitFrame(BitReader* JXL_RESTRICT br, ImageBundle* decoded,
   JXL_RETURN_IF_ERROR(
       ReadToc(memory_manager, toc_entries, br, &sizes, &permutation));
   bool have_permutation = !permutation.empty();
+  if (have_permutation && permutation.size() != toc_entries) {
+    return JXL_FAILURE("Invalid TOC permutation size");
+  }
   toc_.resize(toc_entries);
   section_sizes_sum_ = 0;
   for (size_t i = 0; i < toc_entries; ++i) {
     toc_[i].size = sizes[i];
     size_t index = have_permutation ? permutation[i] : i;
+    if (index >= toc_entries) {
+      return JXL_FAILURE("Invalid TOC permutation index");
+    }
     toc_[index].id = i;
-    if (section_sizes_sum_ + toc_[i].size < section_sizes_sum_) {
+    if (!SafeAdd<uint64_t>(section_sizes_sum_, toc_[i].size,
+                           section_sizes_sum_)) {
       return JXL_FAILURE("group offset overflow");
     }
-    section_sizes_sum_ += toc_[i].size;
   }
 
   if (JXL_DEBUG_V_LEVEL >= 3) {
@@ -199,7 +205,9 @@ Status FrameDecoder::InitFrame(BitReader* JXL_RESTRICT br, ImageBundle* decoded,
   JXL_ENSURE(!toc_.empty());
 
   // Overflow check.
-  if (group_codes_begin + section_sizes_sum_ < group_codes_begin) {
+  uint64_t total_frame_bytes = 0;
+  if (!SafeAdd<uint64_t>(group_codes_begin, section_sizes_sum_,
+                         total_frame_bytes)) {
     return JXL_FAILURE("Invalid group codes");
   }
   return true;
@@ -404,13 +412,22 @@ Status FrameDecoder::ProcessACGlobal(BitReader* br) {
     dec_state_->context_map.resize(kMaxNumPasses);
     // Read coefficient orders and histograms.
     size_t max_num_bits_ac = 0;
+    const size_t coeff_order_size = dec_state_->shared_storage.coeff_order_size;
+    Span<coeff_order_t> all_coeff_orders(
+        dec_state_->shared_storage.coeff_orders.data(),
+        dec_state_->shared_storage.coeff_orders.size());
     for (size_t i = 0; i < frame_header_.passes.num_passes; i++) {
       uint16_t used_orders = U32Coder::Read(kOrderEnc, br);
-      JXL_RETURN_IF_ERROR(DecodeCoeffOrders(
-          memory_manager, used_orders, dec_state_->used_acs,
-          &dec_state_->shared_storage
-               .coeff_orders[i * dec_state_->shared_storage.coeff_order_size],
-          br));
+      size_t pass_offset = 0;
+      if (!SafeMul(i, coeff_order_size, pass_offset)) {
+        return JXL_FAILURE("Coefficient order offset overflow");
+      }
+      JXL_ASSIGN_OR_RETURN(
+          Span<coeff_order_t> pass_coeff_orders,
+          all_coeff_orders.subspan(pass_offset, coeff_order_size));
+      JXL_RETURN_IF_ERROR(DecodeCoeffOrders(memory_manager, used_orders,
+                                            dec_state_->used_acs,
+                                            pass_coeff_orders, br));
       size_t num_contexts =
           dec_state_->shared->num_histograms *
           dec_state_->shared_storage.block_ctx_map.NumACContexts();

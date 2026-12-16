@@ -14,6 +14,7 @@
 
 #include "lib/jxl/ac_strategy.h"
 #include "lib/jxl/base/bits.h"
+#include "lib/jxl/base/common.h"
 #include "lib/jxl/base/data_parallel.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/blending.h"
@@ -101,13 +102,16 @@ Status GroupDecCache::InitOnce(JxlMemoryManager* memory_manager,
 Status PassesDecoderState::InitForAC(size_t num_passes, ThreadPool* pool) {
   shared_storage.coeff_order_size = 0;
   for (uint8_t o = 0; o < AcStrategy::kNumValidStrategies; ++o) {
-    if (((1 << o) & used_acs) == 0) continue;
+    if (((1u << o) & used_acs) == 0) continue;
     uint8_t ord = kStrategyOrder[o];
     shared_storage.coeff_order_size =
         std::max(kCoeffOrderOffset[3 * (ord + 1)] * kDCTBlockSize,
                  shared_storage.coeff_order_size);
   }
-  size_t sz = num_passes * shared_storage.coeff_order_size;
+  size_t sz = 0;
+  if (!SafeMul(num_passes, shared_storage.coeff_order_size, sz)) {
+    return JXL_FAILURE("Coefficient order buffer size overflow");
+  }
   if (sz > shared_storage.coeff_orders.size()) {
     shared_storage.coeff_orders.resize(sz);
   }

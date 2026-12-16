@@ -10,6 +10,7 @@
 
 #include "lib/jxl/base/common.h"
 #include "lib/jxl/base/compiler_specific.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/coeff_order_fwd.h"
 #include "lib/jxl/enc_aux_out.h"
@@ -27,8 +28,8 @@ Status WriteTocPermutation(const std::vector<coeff_order_t>& permutation,
         if (!permutation.empty()) {
           writer->Write(1, 1);  // permutation present
           JXL_RETURN_IF_ERROR(EncodePermutation(
-              permutation.data(), /*skip=*/0, permutation.size(), writer,
-              LayerType::Header, aux_out));
+              Span<const coeff_order_t>(permutation),
+              /*skip=*/0, writer, LayerType::Header, aux_out));
         } else {
           writer->Write(1, 0);  // no permutation
         }
