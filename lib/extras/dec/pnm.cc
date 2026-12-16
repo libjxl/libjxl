@@ -3,7 +3,18 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
+// pnm.h drags in <hwy/highway.h> as a Win64 codegen workaround. That
+// third-party header is outside this translation unit's audited
+// surface, so shield its buffer-usage diagnostics at the point of
+// inclusion.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
+#endif
 #include "lib/extras/dec/pnm.h"
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
 #include <jxl/codestream_header.h>
 #include <jxl/encode.h>
@@ -15,6 +26,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -34,14 +46,14 @@ namespace {
 
 class Parser {
  public:
-  explicit Parser(const Span<const uint8_t> bytes)
-      : pos_(bytes.data()), end_(pos_ + bytes.size()) {}
+  explicit Parser(const Span<const uint8_t> bytes) : bytes_(bytes) {}
 
-  // Sets "pos" to the first non-header byte/pixel on success.
-  Status ParseHeader(HeaderPNM* header, const uint8_t** pos) {
-    if (static_cast<size_t>(end_ - pos_) < 2) return false;
-    if (pos_[0] != 'P') return false;
-    const uint8_t type = pos_[1];
+  // Sets "data" to the pixel data (everything after the header) on
+  // success.
+  Status ParseHeader(HeaderPNM* header, Span<const uint8_t>* data) {
+    if (bytes_.size() < 2) return false;
+    if (bytes_[0] != 'P') return false;
+    const uint8_t type = bytes_[1];
     pos_ += 2;
 
     switch (type) {
@@ -59,22 +71,22 @@ class Parser {
 
       case '5':
         header->is_gray = true;
-        return ParseHeaderPNM(header, pos);
+        return ParseHeaderPNM(header, data);
 
       case '6':
         header->is_gray = false;
-        return ParseHeaderPNM(header, pos);
+        return ParseHeaderPNM(header, data);
 
       case '7':
-        return ParseHeaderPAM(header, pos);
+        return ParseHeaderPAM(header, data);
 
       case 'F':
         header->is_gray = false;
-        return ParseHeaderPFM(header, pos);
+        return ParseHeaderPFM(header, data);
 
       case 'f':
         header->is_gray = true;
-        return ParseHeaderPFM(header, pos);
+        return ParseHeaderPFM(header, data);
 
       default:
         return false;
@@ -83,12 +95,16 @@ class Parser {
 
   // Exposed for testing
   Status ParseUnsigned(size_t* number) {
-    if (pos_ == end_) return JXL_FAILURE("PNM: reached end before number");
-    if (!IsDigit(*pos_)) return JXL_FAILURE("PNM: expected unsigned number");
+    if (pos_ == bytes_.size()) {
+      return JXL_FAILURE("PNM: reached end before number");
+    }
+    if (!IsDigit(bytes_[pos_])) {
+      return JXL_FAILURE("PNM: expected unsigned number");
+    }
 
     *number = 0;
-    while (pos_ < end_ && *pos_ >= '0' && *pos_ <= '9') {
-      const size_t digit = *pos_ - '0';
+    while (pos_ < bytes_.size() && IsDigit(bytes_[pos_])) {
+      const size_t digit = static_cast<size_t>(bytes_[pos_] - '0');
       if (!SafeMul(*number, static_cast<size_t>(10), *number) ||
           !SafeAdd(*number, digit, *number)) {
         return JXL_FAILURE("PNM: unsigned number too large");
@@ -100,33 +116,37 @@ class Parser {
   }
 
   Status ParseSigned(double* number) {
-    if (pos_ == end_) return JXL_FAILURE("PNM: reached end before signed");
+    if (pos_ == bytes_.size()) {
+      return JXL_FAILURE("PNM: reached end before signed");
+    }
 
-    if (*pos_ != '-' && *pos_ != '+' && !IsDigit(*pos_)) {
+    if (bytes_[pos_] != '-' && bytes_[pos_] != '+' && !IsDigit(bytes_[pos_])) {
       return JXL_FAILURE("PNM: expected signed number");
     }
 
     // Skip sign
-    const bool is_neg = *pos_ == '-';
-    if (is_neg || *pos_ == '+') {
+    const bool is_neg = bytes_[pos_] == '-';
+    if (is_neg || bytes_[pos_] == '+') {
       ++pos_;
-      if (pos_ == end_) return JXL_FAILURE("PNM: reached end before digits");
+      if (pos_ == bytes_.size()) {
+        return JXL_FAILURE("PNM: reached end before digits");
+      }
     }
 
     // Leading digits
     *number = 0.0;
-    while (pos_ < end_ && *pos_ >= '0' && *pos_ <= '9') {
+    while (pos_ < bytes_.size() && IsDigit(bytes_[pos_])) {
       *number *= 10;
-      *number += *pos_ - '0';
+      *number += bytes_[pos_] - '0';
       ++pos_;
     }
 
     // Decimal places?
-    if (pos_ < end_ && *pos_ == '.') {
+    if (pos_ < bytes_.size() && bytes_[pos_] == '.') {
       ++pos_;
       double place = 0.1;
-      while (pos_ < end_ && *pos_ >= '0' && *pos_ <= '9') {
-        *number += (*pos_ - '0') * place;
+      while (pos_ < bytes_.size() && IsDigit(bytes_[pos_])) {
+        *number += (bytes_[pos_] - '0') * place;
         place *= 0.1;
         ++pos_;
       }
@@ -144,53 +164,64 @@ class Parser {
   }
 
   Status SkipBlank() {
-    if (pos_ == end_) return JXL_FAILURE("PNM: reached end before blank");
-    const uint8_t c = *pos_;
+    if (pos_ == bytes_.size()) {
+      return JXL_FAILURE("PNM: reached end before blank");
+    }
+    const uint8_t c = bytes_[pos_];
     if (c != ' ' && c != '\n') return JXL_FAILURE("PNM: expected blank");
     ++pos_;
     return true;
   }
 
   Status SkipSingleWhitespace() {
-    if (pos_ == end_) return JXL_FAILURE("PNM: reached end before whitespace");
-    if (!IsWhitespace(*pos_)) return JXL_FAILURE("PNM: expected whitespace");
+    if (pos_ == bytes_.size()) {
+      return JXL_FAILURE("PNM: reached end before whitespace");
+    }
+    if (!IsWhitespace(bytes_[pos_])) {
+      return JXL_FAILURE("PNM: expected whitespace");
+    }
     ++pos_;
     return true;
   }
 
   Status SkipWhitespace() {
-    if (pos_ == end_) return JXL_FAILURE("PNM: reached end before whitespace");
-    if (!IsWhitespace(*pos_) && *pos_ != '#') {
+    if (pos_ == bytes_.size()) {
+      return JXL_FAILURE("PNM: reached end before whitespace");
+    }
+    if (!IsWhitespace(bytes_[pos_]) && bytes_[pos_] != '#') {
       return JXL_FAILURE("PNM: expected whitespace/comment");
     }
 
-    while (pos_ < end_ && IsWhitespace(*pos_)) {
+    while (pos_ < bytes_.size() && IsWhitespace(bytes_[pos_])) {
       ++pos_;
     }
 
     // Comment(s)
-    while (pos_ != end_ && *pos_ == '#') {
-      while (pos_ != end_ && !IsLineBreak(*pos_)) {
+    while (pos_ != bytes_.size() && bytes_[pos_] == '#') {
+      while (pos_ != bytes_.size() && !IsLineBreak(bytes_[pos_])) {
         ++pos_;
       }
       // Newline(s)
-      while (pos_ != end_ && IsLineBreak(*pos_)) pos_++;
+      while (pos_ != bytes_.size() && IsLineBreak(bytes_[pos_])) pos_++;
     }
 
-    while (pos_ < end_ && IsWhitespace(*pos_)) {
+    while (pos_ < bytes_.size() && IsWhitespace(bytes_[pos_])) {
       ++pos_;
     }
     return true;
   }
 
   Status MatchString(const char* keyword, bool skipws = true) {
-    const uint8_t* ppos = pos_;
-    const uint8_t* kw = reinterpret_cast<const uint8_t*>(keyword);
-    while (*kw) {
-      if (ppos >= end_) return JXL_FAILURE("PAM: unexpected end of input");
-      if (*kw != *ppos) return false;
-      ppos++;
-      kw++;
+    // Index the keyword through string_view: walking a raw const
+    // char* would itself be diagnosed by -Wunsafe-buffer-usage.
+    const std::string_view kw(keyword);
+    size_t ppos = pos_;
+    for (size_t i = 0; i < kw.size(); ++i) {
+      if (ppos >= bytes_.size()) {
+        return JXL_FAILURE("PAM: unexpected end of input");
+      }
+      if (static_cast<uint8_t>(kw[i]) != bytes_[ppos]) return false;
+      ++ppos;
     }
     pos_ = ppos;
     if (skipws) {
@@ -201,7 +232,7 @@ class Parser {
     return true;
   }
 
-  Status ParseHeaderPAM(HeaderPNM* header, const uint8_t** pos) {
+  Status ParseHeaderPAM(HeaderPNM* header, Span<const uint8_t>* data) {
     size_t depth = 3;
     size_t max_val = 255;
     JXL_RETURN_IF_ERROR(SkipWhitespace());
@@ -257,10 +288,14 @@ class Parser {
         }
       } else {
         constexpr size_t kMaxHeaderLength = 20;
-        char unknown_header[kMaxHeaderLength + 1];
-        size_t len = std::min<size_t>(kMaxHeaderLength, end_ - pos_);
-        strncpy(unknown_header, reinterpret_cast<const char*>(pos_), len);
-        unknown_header[len] = 0;
+        // Zero-initialized: byte `len` (<= kMaxHeaderLength) stays 0,
+        // so the %s argument is always NUL-terminated.
+        char unknown_header[kMaxHeaderLength + 1] = {};
+        const size_t len =
+            std::min<size_t>(kMaxHeaderLength, bytes_.size() - pos_);
+        JXL_ASSIGN_OR_RETURN(const Span<const uint8_t> kw_span,
+                             bytes_.subspan(pos_, len));
+        memcpy(unknown_header, kw_span.data(), len);
         return JXL_FAILURE("PAM: unknown header keyword: %s", unknown_header);
       }
     }
@@ -280,11 +315,11 @@ class Parser {
 
     header->floating_point = false;
     header->big_endian = true;
-    *pos = pos_;
+    JXL_ASSIGN_OR_RETURN(*data, bytes_.subspan(pos_));
     return true;
   }
 
-  Status ParseHeaderPNM(HeaderPNM* header, const uint8_t** pos) {
+  Status ParseHeaderPNM(HeaderPNM* header, Span<const uint8_t>* data) {
     JXL_RETURN_IF_ERROR(SkipWhitespace());
     JXL_RETURN_IF_ERROR(ParseUnsigned(&header->xsize));
 
@@ -305,11 +340,11 @@ class Parser {
 
     JXL_RETURN_IF_ERROR(SkipSingleWhitespace());
 
-    *pos = pos_;
+    JXL_ASSIGN_OR_RETURN(*data, bytes_.subspan(pos_));
     return true;
   }
 
-  Status ParseHeaderPFM(HeaderPNM* header, const uint8_t** pos) {
+  Status ParseHeaderPFM(HeaderPNM* header, Span<const uint8_t>* data) {
     JXL_RETURN_IF_ERROR(SkipSingleWhitespace());
     JXL_RETURN_IF_ERROR(ParseUnsigned(&header->xsize));
 
@@ -332,33 +367,39 @@ class Parser {
 
     JXL_RETURN_IF_ERROR(SkipSingleWhitespace());
 
-    *pos = pos_;
+    JXL_ASSIGN_OR_RETURN(*data, bytes_.subspan(pos_));
     return true;
   }
 
-  const uint8_t* pos_;
-  const uint8_t* const end_;
+  const Span<const uint8_t> bytes_;
+  size_t pos_ = 0;
 };
 
 // Netpbm requires every sample to be in [0, MaxVal]. MaxVal is 2^bits - 1, so
 // a sample is out of range iff it has a bit set at or above `bits_per_sample`.
 // Samples are big-endian, so for 16-bit storage only the first byte of each
-// sample can hold such bits. `data` holds `size` bytes of integer samples.
-Status VerifySampleRange(const uint8_t* data, size_t size,
+// sample can hold such bits. `data` holds the integer samples to check.
+Status VerifySampleRange(const Span<const uint8_t> data,
                          size_t bits_per_sample) {
   // Every value of the storage type is a valid sample.
   if (bits_per_sample == 8 || bits_per_sample == 16) return true;
+  const size_t size = data.size();
   // OR the input 8 bytes at a time: byte k of `acc` is then the OR of all
   // bytes at offsets equal to k modulo 8.
   uint64_t acc = 0;
   size_t i = 0;
   for (; i + 8 <= size; i += 8) {
     uint64_t v;
-    memcpy(&v, data + i, 8);
+    JXL_ASSIGN_OR_RETURN(const Span<const uint8_t> chunk, data.subspan(i, 8));
+    memcpy(&v, chunk.data(), 8);
     acc |= v;
   }
-  uint8_t acc_bytes[8];
-  memcpy(acc_bytes, &acc, 8);
+  uint8_t acc_storage[8];
+  memcpy(acc_storage, &acc, 8);
+  // Index through Span: direct indexing of the raw array would be
+  // diagnosed, while Span's operator[] is part of the audited
+  // interface in span.h.
+  Span<uint8_t> acc_bytes(acc_storage);
   for (; i < size; ++i) acc_bytes[i % 8] |= data[i];
   const size_t step = bits_per_sample > 8 ? 2 : 1;
   const size_t shift =
@@ -395,7 +436,16 @@ struct PNMChunkedInputFrame {
     const size_t bytes_per_pixel = num_channels * bytes_per_channel;
     *row_offset = dec->header_.xsize * bytes_per_pixel;
     const size_t offset = ypos * *row_offset + xpos * bytes_per_pixel;
-    return dec->pnm_.data() + offset + dec->data_start_;
+    // The returned pointer must stay raw (C callback API), but it is
+    // produced from a runtime-checked subspan: Init has already
+    // validated that data_start_ + the whole raster fits in the file.
+    // StatusOr has no public value() in this tree (status.h offers
+    // only the rvalue value_()), and this C callback cannot propagate
+    // a Status, hence the explicit ok() check plus move-extraction.
+    const Span<const uint8_t> file(dec->pnm_.data(), dec->pnm_.size());
+    auto rest = file.subspan(dec->data_start_ + offset);
+    if (!rest.ok()) return nullptr;
+    return std::move(rest).value_().data();
   }
 
   void GetExtraChannelPixelFormat(size_t ec_index,
@@ -430,11 +480,11 @@ StatusOr<ChunkedPNMDecoder> ChunkedPNMDecoder::Init(
   Span<const uint8_t> span(dec.pnm_.data(), hdr_buf);
   Parser parser(span);
   HeaderPNM& header = dec.header_;
-  const uint8_t* pos = nullptr;
-  if (!parser.ParseHeader(&header, &pos)) {
+  Span<const uint8_t> data;
+  if (!parser.ParseHeader(&header, &data)) {
     return StatusCode::kGenericError;
   }
-  dec.data_start_ = pos - span.data();
+  dec.data_start_ = span.size() - data.size();
 
   if (header.bits_per_sample == 0 || header.bits_per_sample > 16) {
     return JXL_FAILURE("Invalid bits_per_sample");
@@ -461,9 +511,11 @@ StatusOr<ChunkedPNMDecoder> ChunkedPNMDecoder::Init(
   if (size < required_size) {
     return JXL_FAILURE("PNM file too small");
   }
-  JXL_RETURN_IF_ERROR(VerifySampleRange(dec.pnm_.data() + dec.data_start_,
-                                        required_size - dec.data_start_,
-                                        header.bits_per_sample));
+  JXL_ASSIGN_OR_RETURN(
+      const Span<const uint8_t> sample_span,
+      Span<const uint8_t>(dec.pnm_.data(), size)
+          .subspan(dec.data_start_, required_size - dec.data_start_));
+  JXL_RETURN_IF_ERROR(VerifySampleRange(sample_span, header.bits_per_sample));
   return dec;
 }
 
@@ -506,8 +558,8 @@ Status DecodeImagePNM(const Span<const uint8_t> bytes,
                       const SizeConstraints* constraints) {
   Parser parser(bytes);
   HeaderPNM header = {};
-  const uint8_t* pos = nullptr;
-  if (!parser.ParseHeader(&header, &pos)) return false;
+  Span<const uint8_t> data;
+  if (!parser.ParseHeader(&header, &data)) return false;
   JXL_RETURN_IF_ERROR(
       VerifyDimensions(constraints, header.xsize, header.ysize));
 
@@ -583,13 +635,15 @@ Status DecodeImagePNM(const Span<const uint8_t> bytes,
       !SafeMul(required_pnm_size, header.ysize, required_pnm_size)) {
     return JXL_FAILURE("PNM image dimensions are too large");
   }
-  size_t pnm_remaining_size = bytes.data() + bytes.size() - pos;
-  if (pnm_remaining_size < required_pnm_size) {
+  if (data.size() < required_pnm_size) {
     return JXL_FAILURE("PNM file too small");
   }
   if (!header.floating_point) {
+    // Exactly the required bytes: trailing garbage stays allowed.
+    JXL_ASSIGN_OR_RETURN(const Span<const uint8_t> samples,
+                         data.subspan(0, required_pnm_size));
     JXL_RETURN_IF_ERROR(
-        VerifySampleRange(pos, required_pnm_size, header.bits_per_sample));
+        VerifySampleRange(samples, header.bits_per_sample));
   }
 
   ppf->frames.clear();
@@ -600,47 +654,61 @@ Status DecodeImagePNM(const Span<const uint8_t> bytes,
     ppf->frames.emplace_back(std::move(frame));
   }
   auto* frame = &ppf->frames.back();
-  uint8_t* out = reinterpret_cast<uint8_t*>(frame->color.pixels());
-  std::vector<uint8_t*> ec_out;
+  std::vector<PackedImage*> ec_images;
   for (size_t i = 0; i < header.ec_types.size(); ++i) {
     JXL_ASSIGN_OR_RETURN(
         PackedImage ec,
         PackedImage::Create(header.xsize, header.ysize, ec_format));
     frame->extra_channels.emplace_back(std::move(ec));
-    ec_out.emplace_back(
-        reinterpret_cast<uint8_t*>(frame->extra_channels.back().pixels()));
     JXL_DASSERT(frame->extra_channels.back().stride == header.xsize * twidth);
   }
+  // Collect the EC pointers only after all insertions: emplace_back
+  // may reallocate extra_channels, which would leave pointers taken
+  // during the loop dangling (pointing at moved-from images whose
+  // pixel buffer is null). The original code avoided this by keeping
+  // raw buffer pointers instead of object pointers.
+  for (auto& ec : frame->extra_channels) ec_images.emplace_back(&ec);
   JXL_DASSERT(frame->color.stride ==
               header.xsize * num_interleaved_channels * twidth);
-  if (ec_out.empty()) {
+  if (ec_images.empty()) {
     const bool flipped_y = (header.bits_per_sample == 32);  // PFMs are flipped
     if (!flipped_y) {
-    // When there are no EC and input is not flipped we can copy the whole
-    // image at once.
-      memcpy(out, pos, header.ysize * frame->color.stride);
+      // When there are no EC and input is not flipped we can copy the
+      // whole image at once. With no EC, required_pnm_size is exactly
+      // ysize * stride, which was size-checked above.
+      JXL_ASSIGN_OR_RETURN(const Span<const uint8_t> pixels,
+                           data.subspan(0, header.ysize * frame->color.stride));
+      memcpy(frame->color.pixels(), pixels.data(), pixels.size());
     } else {
       // Otherwise copy row-by-row.
       for (size_t y = 0; y < header.ysize; ++y) {
-        size_t y_out = header.ysize - 1 - y;
-        const uint8_t* row_in = pos + y * frame->color.stride;
-        uint8_t* row_out = out + y_out * frame->color.stride;
-        memcpy(row_out, row_in, frame->color.stride);
+        const size_t y_out = header.ysize - 1 - y;
+        JXL_ASSIGN_OR_RETURN(
+            const Span<const uint8_t> row,
+            data.subspan(y * frame->color.stride, frame->color.stride));
+        // pixels(y, x, c) is the audited address computation from
+        // packed_image.h (PR #5146); x = c = 0 is the row start.
+        memcpy(frame->color.pixels(y_out, 0, 0), row.data(), row.size());
       }
     }
   } else {
     // In case there are EC, we have to deinterleave data pixel-wise.
     JXL_RETURN_IF_ERROR(PackedImage::ValidateDataType(data_type));
     size_t color_stride = twidth * num_interleaved_channels;
+    // Total consumption is exactly required_pnm_size, size-checked
+    // above, so every subspan below is in range by construction.
+    size_t in_pos = 0;
     for (size_t y = 0; y < header.ysize; ++y) {
       for (size_t x = 0; x < header.xsize; ++x) {
-        memcpy(out, pos, frame->color.pixel_stride());
-        out += color_stride;
-        pos += color_stride;
-        for (auto& p : ec_out) {
-          memcpy(p, pos, twidth);
-          pos += twidth;
-          p += twidth;
+        JXL_ASSIGN_OR_RETURN(const Span<const uint8_t> px,
+                             data.subspan(in_pos, frame->color.pixel_stride()));
+        memcpy(frame->color.pixels(y, x, 0), px.data(), px.size());
+        in_pos += color_stride;
+        for (auto* ec : ec_images) {
+          JXL_ASSIGN_OR_RETURN(const Span<const uint8_t> ec_px,
+                               data.subspan(in_pos, twidth));
+          memcpy(ec->pixels(y, x, 0), ec_px.data(), ec_px.size());
+          in_pos += twidth;
         }
       }
     }
