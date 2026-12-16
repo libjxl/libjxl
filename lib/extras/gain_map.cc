@@ -55,7 +55,7 @@ class FixedSizeMemoryManager {
 
 JXL_BOOL JxlGainMapGetBundleSize(const JxlGainMapBundle* map_bundle,
                                  size_t* bundle_size) {
-  if (map_bundle == nullptr) return JXL_FALSE;
+  if (map_bundle == nullptr || bundle_size == nullptr) return JXL_FALSE;
 
   jxl::ColorEncoding internal_color_encoding;
   size_t color_encoding_size = 0;
@@ -85,7 +85,10 @@ JXL_BOOL JxlGainMapWriteBundle(const JxlGainMapBundle* map_bundle,
                                uint8_t* output_buffer,
                                size_t output_buffer_size,
                                size_t* bytes_written) {
-  if (map_bundle == nullptr) return JXL_FALSE;
+  // A null output buffer with a nonzero size passes the cursor bound checks
+  // below (they only compare sizes), so it must be rejected up front, like
+  // JxlGainMapReadBundle rejects a null input buffer.
+  if (map_bundle == nullptr || output_buffer == nullptr) return JXL_FALSE;
 
   uint8_t jhgm_version = map_bundle->jhgm_version;
 
