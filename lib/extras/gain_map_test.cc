@@ -172,5 +172,54 @@ JXL_GTEST_INSTANTIATE_TEST_SUITE_P(
       return name;
     });
 
+TEST(GainMapValidationTest, RejectsNullPointers) {
+  JxlGainMapBundle bundle = {};
+  size_t bundle_size = 0;
+  uint8_t out[16] = {};
+  size_t bytes_written = 0;
+
+  EXPECT_FALSE(JxlGainMapGetBundleSize(&bundle, nullptr));
+  EXPECT_FALSE(JxlGainMapGetBundleSize(nullptr, &bundle_size));
+  EXPECT_FALSE(
+      JxlGainMapWriteBundle(&bundle, nullptr, sizeof(out), &bytes_written));
+
+  // Non-zero sizes with null source pointers must fail cleanly.
+  bundle.gain_map_metadata = nullptr;
+  bundle.gain_map_metadata_size = 4;
+  EXPECT_FALSE(
+      JxlGainMapWriteBundle(&bundle, out, sizeof(out), &bytes_written));
+
+  bundle = {};
+  bundle.alt_icc = nullptr;
+  bundle.alt_icc_size = 4;
+  EXPECT_FALSE(
+      JxlGainMapWriteBundle(&bundle, out, sizeof(out), &bytes_written));
+
+  bundle = {};
+  bundle.gain_map = nullptr;
+  bundle.gain_map_size = 4;
+  EXPECT_FALSE(
+      JxlGainMapWriteBundle(&bundle, out, sizeof(out), &bytes_written));
+}
+
+TEST(GainMapValidationTest, RejectsMalformedColorEncoding) {
+  // Version 0, 0-byte metadata, 2-byte invalid color encoding
+  // (all_default=0, want_icc=0, invalid ColorSpace enum), 0-byte ICC, 0-byte
+  // gain map. Previously left BitReader unclosed on Bundle::Read failure.
+  const uint8_t invalid_enum[] = {0x00, 0x00, 0x00, 0x02, 0xFC,
+                                  0xFF, 0x00, 0x00, 0x00, 0x00};
+  JxlGainMapBundle bundle = {};
+  size_t bytes_read = 0;
+  EXPECT_FALSE(JxlGainMapReadBundle(&bundle, invalid_enum, sizeof(invalid_enum),
+                                    &bytes_read));
+
+  // Truncated 1-byte color encoding (all_default=0, want_icc=0, custom white
+  // point requiring more bits than present).
+  const uint8_t truncated[] = {0x00, 0x00, 0x00, 0x01, 0x00,
+                               0x00, 0x00, 0x00, 0x00};
+  EXPECT_FALSE(
+      JxlGainMapReadBundle(&bundle, truncated, sizeof(truncated), &bytes_read));
+}
+
 }  // namespace
 }  // namespace jxl
