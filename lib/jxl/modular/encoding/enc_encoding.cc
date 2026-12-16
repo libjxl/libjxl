@@ -726,6 +726,20 @@ Status ModularGenericCompress(const Image &image, const ModularOptions &opts,
 
   JXL_RETURN_IF_ERROR(Bundle::Write(header, &writer, layer, aux_out));
 
+  size_t num_chans = 0;
+  for (size_t i = 0; i < nb_channels; i++) {
+    const Channel& channel = image.channel[i];
+    if (i >= image.nb_meta_channels && (channel.w > options.max_chan_size ||
+                                        channel.h > options.max_chan_size)) {
+      break;
+    }
+    if (!channel.w || !channel.h) {
+      continue;  // skip empty channels
+    }
+    num_chans++;
+  }
+  if (num_chans == 0) return true;
+
   // Compute tree.
   Tree tree;
   if (options.tree_kind == ModularOptions::TreeKind::kLearn) {
