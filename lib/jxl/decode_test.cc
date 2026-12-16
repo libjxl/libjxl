@@ -48,12 +48,14 @@
 #include "lib/jxl/dec_bit_reader.h"
 #include "lib/jxl/dec_external_image.h"
 #include "lib/jxl/enc_aux_out.h"
+#include "lib/jxl/enc_bit_writer.h"
 #include "lib/jxl/enc_external_image.h"
 #include "lib/jxl/enc_fields.h"
 #include "lib/jxl/enc_frame.h"
 #include "lib/jxl/enc_icc_codec.h"
 #include "lib/jxl/enc_params.h"
 #include "lib/jxl/enc_progressive_split.h"
+#include "lib/jxl/enc_toc.h"
 #include "lib/jxl/encode_internal.h"
 #include "lib/jxl/fields.h"
 #include "lib/jxl/frame_dimensions.h"
@@ -5987,4 +5989,162 @@ TEST(DecodeTest, Non444AdaptiveDCSmoothing) {
             JxlDecoderSetImageOutBuffer(dec.get(), &format, pixels.data(),
                                         pixels.size()));
   EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderProcessInput(dec.get()));
+}
+
+TEST(DecodeTest, ReleaseInputDiscardsUnconsumedCodestream) {
+  const size_t xsize = 512;
+  const size_t ysize = 512;
+  std::vector<uint8_t> pixels = jxl::test::GetSomeTestImage(xsize, ysize, 3, 0);
+  jxl::TestCodestreamParams params;
+  params.box_format = kCSBF_None;
+  std::vector<uint8_t> compressed = jxl::CreateTestJXLCodestream(
+      jxl::Bytes(pixels.data(), pixels.size()), xsize, ysize, 3, params);
+
+  // Re-emit the valid codestream with a spec-compliant permuted TOC that places
+  // AC group 0 (logical section 3) before DC global (logical section 0).
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  jxl::CodecMetadata meta;
+  jxl::BitReader br(jxl::Bytes(compressed.data() + 2, compressed.size() - 2));
+  ASSERT_TRUE(jxl::ReadSizeHeader(&br, &meta.size));
+  ASSERT_TRUE(jxl::ReadImageMetadata(&br, &meta.m));
+  meta.transform_data.nonserialized_xyb_encoded = meta.m.xyb_encoded;
+  ASSERT_TRUE(jxl::Bundle::Read(&br, &meta.transform_data));
+  ASSERT_TRUE(br.JumpToByteBoundary());
+
+  jxl::FrameHeader fh(&meta);
+  ASSERT_TRUE(jxl::ReadFrameHeader(&br, &fh));
+  const size_t toc_bit_start = br.TotalBitsConsumed();
+  const jxl::FrameDimensions fdim = fh.ToFrameDimensions();
+  const size_t toc_entries = jxl::NumTocEntries(
+      fdim.num_groups, fdim.num_dc_groups, fh.passes.num_passes);
+  ASSERT_GT(toc_entries, 3u);
+  std::vector<uint32_t> sizes;
+  std::vector<jxl::coeff_order_t> orig_perm;
+  ASSERT_TRUE(
+      jxl::ReadToc(memory_manager, toc_entries, &br, &sizes, &orig_perm));
+  const size_t sections_byte_start = 2 + br.TotalBitsConsumed() / 8;
+  ASSERT_TRUE(br.Close());
+
+  std::vector<std::vector<uint8_t>> sec_bytes(toc_entries);
+  size_t off = sections_byte_start;
+  for (size_t i = 0; i < toc_entries; ++i) {
+    ASSERT_LE(off + sizes[i], compressed.size());
+    sec_bytes[i].assign(compressed.begin() + off,
+                        compressed.begin() + off + sizes[i]);
+    off += sizes[i];
+  }
+
+  std::vector<jxl::coeff_order_t> perm(toc_entries);
+  for (size_t i = 0; i < toc_entries; ++i) perm[i] = i;
+  std::swap(perm[0], perm[3]);
+  std::vector<size_t> phys_sizes(toc_entries);
+  for (size_t i = 0; i < toc_entries; ++i) {
+    phys_sizes[i] = sec_bytes[perm[i]].size();
+  }
+  ASSERT_GT(phys_sizes[0], 20u);
+
+  jxl::BitWriter bw(memory_manager);
+  ASSERT_TRUE(bw.WithMaxBits(
+      (2 + toc_bit_start / 8 + 16) * 8, jxl::LayerType::Header, nullptr, [&] {
+        for (size_t i = 0; i < 2 + toc_bit_start / 8; ++i) {
+          bw.Write(8, compressed[i]);
+        }
+        const size_t rem_bits = toc_bit_start % 8;
+        if (rem_bits > 0) {
+          bw.Write(rem_bits,
+                   compressed[2 + toc_bit_start / 8] & ((1u << rem_bits) - 1));
+        }
+        return true;
+      }));
+  ASSERT_TRUE(jxl::WriteTocPermutation(perm, &bw, nullptr));
+  ASSERT_TRUE(jxl::WriteTocSizes(phys_sizes, &bw, nullptr));
+  bw.ZeroPadToByte();
+
+  std::vector<uint8_t> permuted(bw.GetSpan().begin(), bw.GetSpan().end());
+  const size_t new_sections_start = permuted.size();
+  for (size_t i = 0; i < toc_entries; ++i) {
+    const auto& sb = sec_bytes[perm[i]];
+    permuted.insert(permuted.end(), sb.begin(), sb.end());
+  }
+
+  const JxlPixelFormat format = {3, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
+  std::vector<uint8_t> expected_pixels(xsize * ysize * 3, 0);
+  {
+    JxlDecoderPtr dec = JxlDecoderMake(nullptr);
+    ASSERT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSubscribeEvents(dec.get(), JXL_DEC_FULL_IMAGE));
+    ASSERT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSetInput(dec.get(), permuted.data(), permuted.size()));
+    JxlDecoderCloseInput(dec.get());
+    bool got_full = false;
+    JxlDecoderStatus status;
+    while ((status = JxlDecoderProcessInput(dec.get())) != JXL_DEC_SUCCESS) {
+      if (status == JXL_DEC_NEED_IMAGE_OUT_BUFFER) {
+        ASSERT_EQ(JXL_DEC_SUCCESS,
+                  JxlDecoderSetImageOutBuffer(dec.get(), &format,
+                                              expected_pixels.data(),
+                                              expected_pixels.size()));
+      } else if (status == JXL_DEC_FULL_IMAGE) {
+        got_full = true;
+      } else {
+        FAIL() << "Unexpected one-shot status: " << status;
+      }
+    }
+    EXPECT_TRUE(got_full);
+  }
+
+  // Stream chunk 1 partway into physical section 0 (AC group 0) so
+  // codestream_copy buffers 10 bytes, then feed chunk 2 containing the DC
+  // sections so JXL_DEC_FRAME_PROGRESSION returns with codestream_unconsumed>0.
+  std::vector<uint8_t> actual_pixels(xsize * ysize * 3, 0);
+  JxlDecoderPtr dec = JxlDecoderMake(nullptr);
+  ASSERT_EQ(JXL_DEC_SUCCESS,
+            JxlDecoderSubscribeEvents(
+                dec.get(), JXL_DEC_FRAME_PROGRESSION | JXL_DEC_FULL_IMAGE));
+
+  const size_t chunk1 = new_sections_start + 10;
+  ASSERT_EQ(JXL_DEC_SUCCESS,
+            JxlDecoderSetInput(dec.get(), permuted.data(), chunk1));
+  JxlDecoderStatus status;
+  while ((status = JxlDecoderProcessInput(dec.get())) !=
+         JXL_DEC_NEED_MORE_INPUT) {
+    ASSERT_EQ(JXL_DEC_NEED_IMAGE_OUT_BUFFER, status);
+    ASSERT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetImageOutBuffer(
+                                   dec.get(), &format, actual_pixels.data(),
+                                   actual_pixels.size()));
+  }
+  const size_t rem1 = JxlDecoderReleaseInput(dec.get());
+  const size_t pos1 = chunk1 - rem1;
+
+  const size_t chunk2 = permuted.size() - pos1 - 10;
+  ASSERT_EQ(JXL_DEC_SUCCESS,
+            JxlDecoderSetInput(dec.get(), permuted.data() + pos1, chunk2));
+  ASSERT_EQ(JXL_DEC_FRAME_PROGRESSION, JxlDecoderProcessInput(dec.get()));
+
+  // Release input at JXL_DEC_FRAME_PROGRESSION while codestream_unconsumed > 0.
+  const size_t rem2 = JxlDecoderReleaseInput(dec.get());
+  ASSERT_EQ(chunk2, rem2);
+  const size_t pos2 = pos1 + (chunk2 - rem2);
+
+  // Calling ProcessInput with no input set must not apply a stale non-zero
+  // offset to nullptr.
+  EXPECT_EQ(JXL_DEC_NEED_MORE_INPUT, JxlDecoderProcessInput(dec.get()));
+
+  // Resuming with a small chunk followed by the remaining bytes must decode
+  // cleanly and match the one-shot output byte-for-byte.
+  std::vector<uint8_t> small_chunk(permuted.begin() + pos2,
+                                   permuted.begin() + pos2 + 4);
+  ASSERT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetInput(dec.get(), small_chunk.data(),
+                                                small_chunk.size()));
+  EXPECT_EQ(JXL_DEC_NEED_MORE_INPUT, JxlDecoderProcessInput(dec.get()));
+  const size_t rem3 = JxlDecoderReleaseInput(dec.get());
+  const size_t pos3 = pos2 + (small_chunk.size() - rem3);
+
+  ASSERT_EQ(JXL_DEC_SUCCESS,
+            JxlDecoderSetInput(dec.get(), permuted.data() + pos3,
+                               permuted.size() - pos3));
+  JxlDecoderCloseInput(dec.get());
+  EXPECT_EQ(JXL_DEC_FULL_IMAGE, JxlDecoderProcessInput(dec.get()));
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderProcessInput(dec.get()));
+  EXPECT_EQ(expected_pixels, actual_pixels);
 }
