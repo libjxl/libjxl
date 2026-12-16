@@ -1192,6 +1192,10 @@ Status ComputeVarDCTEncodingData(const FrameHeader& frame_header,
   JXL_RETURN_IF_ERROR(InitializePassesEncoder(
       frame_header, *opsin, rect, cms, pool, enc_state, enc_modular, aux_out));
 
+  // The coefficients are ready. AR heuristics use orig_opsin and extra
+  // channels have their own storage, so release the processed image now.
+  *opsin = Image3F();
+
   JXL_RETURN_IF_ERROR(
       ComputeARHeuristics(frame_header, enc_state, orig_opsin, rect, pool));
 
