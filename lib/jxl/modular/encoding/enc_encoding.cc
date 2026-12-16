@@ -102,20 +102,19 @@ Tree MakeFixedTree(int property, const std::vector<int32_t> &cutoffs,
   return tree;
 }
 
-Status GatherTreeData(const Image &image, pixel_type chan, size_t group_id,
-                      const weighted::Header &wp_header,
-                      const ModularOptions &options, TreeSamples &tree_samples,
-                      size_t *total_pixels) {
+template <bool use_wp>
+Status GatherTreeDataImpl(const Image &image, pixel_type chan, size_t group_id,
+                          const ModularOptions &options,
+                          TreeSamples &tree_samples, size_t *total_pixels,
+                          Properties properties, Channel references,
+                          weighted::State *wp_state) {
   const Channel &channel = image.channel[chan];
-  JxlMemoryManager *memory_manager = channel.memory_manager();
 
   JXL_DEBUG_V(7, "Learning %" PRIuS "x%" PRIuS " channel %d", channel.w,
               channel.h, chan);
 
   std::array<pixel_type, kNumStaticProperties> static_props = {
       {chan, static_cast<int>(group_id)}};
-  Properties properties(kNumNonrefProperties +
-                        kExtraPropsPerChannel * options.max_properties);
   double pixel_fraction = std::min(1.0f, options.nb_repeats);
   // a fraction of 0 is used to disable learning entirely.
   if (pixel_fraction > 0) {
@@ -139,30 +138,25 @@ Status GatherTreeData(const Image &image, pixel_type chan, size_t group_id,
   };
 
   const ptrdiff_t onerow = channel.plane.PixelsPerRow();
-  JXL_ASSIGN_OR_RETURN(
-      Channel references,
-      Channel::Create(memory_manager, properties.size() - kNumNonrefProperties,
-                      channel.w));
-  weighted::State wp_state(wp_header, channel.w, channel.h);
   tree_samples.PrepareForSamples(pixel_fraction * channel.h * channel.w + 64);
   const bool multiple_predictors = tree_samples.NumPredictors() != 1;
   auto compute_sample = [&](const pixel_type *p, size_t x, size_t y) {
     pixel_type_w pred[kNumModularPredictors];
     if (multiple_predictors) {
-      PredictLearnAll(&properties, channel.w, p + x, onerow, x, y, references,
-                      &wp_state, pred);
+      PredictLearnAll<use_wp>(&properties, channel.w, p + x, onerow, x, y,
+                              references, wp_state, pred);
     } else {
       pred[static_cast<int>(tree_samples.PredictorFromIndex(0))] =
-          PredictLearn(&properties, channel.w, p + x, onerow, x, y,
-                       tree_samples.PredictorFromIndex(0), references,
-                       &wp_state)
+          PredictLearn<use_wp>(&properties, channel.w, p + x, onerow, x, y,
+                               tree_samples.PredictorFromIndex(0), references,
+                               wp_state)
               .guess;
     }
     (*total_pixels)++;
     if (use_sample()) {
       tree_samples.AddSample(p[x], properties, pred);
     }
-    wp_state.UpdateErrors(p[x], x, y, channel.w);
+    if (use_wp) wp_state->UpdateErrors(p[x], x, y, channel.w);
   };
 
   for (size_t y = 0; y < channel.h; y++) {
@@ -170,8 +164,6 @@ Status GatherTreeData(const Image &image, pixel_type chan, size_t group_id,
     PrecomputeReferences(channel, y, image, chan, &references);
     InitPropsRow(&properties, static_props, y);
 
-    // TODO(veluca): avoid computing WP if we don't use its property or
-    // predictions.
     if (y > 1 && channel.w > 8 && references.w == 0) {
       for (size_t x = 0; x < 2; x++) {
         compute_sample(p, x, y);
@@ -179,20 +171,20 @@ Status GatherTreeData(const Image &image, pixel_type chan, size_t group_id,
       for (size_t x = 2; x < channel.w - 2; x++) {
         pixel_type_w pred[kNumModularPredictors];
         if (multiple_predictors) {
-          PredictLearnAllNEC(&properties, channel.w, p + x, onerow, x, y,
-                             references, &wp_state, pred);
+          PredictLearnAllNEC<use_wp>(&properties, channel.w, p + x, onerow, x,
+                                     y, references, wp_state, pred);
         } else {
           pred[static_cast<int>(tree_samples.PredictorFromIndex(0))] =
-              PredictLearnNEC(&properties, channel.w, p + x, onerow, x, y,
-                              tree_samples.PredictorFromIndex(0), references,
-                              &wp_state)
+              PredictLearnNEC<use_wp>(&properties, channel.w, p + x, onerow, x,
+                                      y, tree_samples.PredictorFromIndex(0),
+                                      references, wp_state)
                   .guess;
         }
         (*total_pixels)++;
         if (use_sample()) {
           tree_samples.AddSample(p[x], properties, pred);
         }
-        wp_state.UpdateErrors(p[x], x, y, channel.w);
+        if (use_wp) wp_state->UpdateErrors(p[x], x, y, channel.w);
       }
       for (size_t x = channel.w - 2; x < channel.w; x++) {
         compute_sample(p, x, y);
@@ -204,6 +196,37 @@ Status GatherTreeData(const Image &image, pixel_type chan, size_t group_id,
     }
   }
   return true;
+}
+
+Status GatherTreeData(const Image &image, pixel_type chan, size_t group_id,
+                      const weighted::Header &wp_header,
+                      const ModularOptions &options, TreeSamples &tree_samples,
+                      size_t *total_pixels) {
+  const Channel &channel = image.channel[chan];
+  JxlMemoryManager *memory_manager = channel.memory_manager();
+  Properties properties(kNumNonrefProperties +
+                        kExtraPropsPerChannel * options.max_properties);
+  JXL_ASSIGN_OR_RETURN(
+      Channel references,
+      Channel::Create(memory_manager, properties.size() - kNumNonrefProperties,
+                      channel.w));
+
+  bool needs_wp = false;
+  for (size_t i = 0; i < tree_samples.NumPredictors(); i++) {
+    needs_wp |= tree_samples.PredictorFromIndex(i) == Predictor::Weighted;
+  }
+  for (size_t i = 0; i < tree_samples.NumProperties(); i++) {
+    needs_wp |= tree_samples.PropertyFromIndex(i) == kWPProp;
+  }
+  if (needs_wp) {
+    weighted::State wp_state(wp_header, channel.w, channel.h);
+    return GatherTreeDataImpl<true>(
+        image, chan, group_id, options, tree_samples, total_pixels,
+        std::move(properties), std::move(references), &wp_state);
+  }
+  return GatherTreeDataImpl<false>(image, chan, group_id, options, tree_samples,
+                                   total_pixels, std::move(properties),
+                                   std::move(references), nullptr);
 }
 
 StatusOr<Tree> LearnTree(
