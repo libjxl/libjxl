@@ -12,11 +12,11 @@ Please add missing software to this list.
 
 ## Browsers
 
-- Chromium: behind a flag from version 91 to 109, [tracking bug](https://bugs.chromium.org/p/chromium/issues/detail?id=1178058)
-- Firefox: behind a flag since version 90, [tracking bug](https://bugzilla.mozilla.org/show_bug.cgi?id=1539075)
+- Chromium: behind a flag from version 91 to 109, [tracking bug](https://bugs.chromium.org/p/chromium/issues/detail?id=1178058), and from version 145 to 154; supported since version 155 using [jxl-rs](https://github.com/libjxl/jxl-rs), [announcement](https://developer.chrome.com/blog/jpeg-xl-in-chrome)
+- Firefox: behind a flag from version 90 to 157, [tracking bug](https://bugzilla.mozilla.org/show_bug.cgi?id=1539075); supported since version 158 using [jxl-rs](https://github.com/libjxl/jxl-rs), [release notes](https://www.firefox.com/en-US/firefox/158.0/releasenotes/)
 - Safari: supported since version 17 [release notes](https://developer.apple.com/documentation/safari-release-notes/safari-17-release-notes), [tracking bug](https://bugs.webkit.org/show_bug.cgi?id=208235)
-- Edge: behind a flag since version 91, start with `.\msedge.exe --enable-features=JXL`
-- Opera: behind a flag since version 77.
+- Edge: behind a flag from version 91 to 109, start with `.\msedge.exe --enable-features=JXL`; not supported since version 110
+- Opera: behind a flag from version 77 to 95 and from version 132 to 138; supported since version 139
 - Basilisk: supported since version v2023.01.07, [release notes](https://www.basilisk-browser.org/releasenotes.shtml)
 - Pale Moon: supported since version 31.4.0, [release notes](https://www.palemoon.org/releasenotes-archived.shtml#v31.4.0)
 - Waterfox: [enabled by default](https://github.com/WaterfoxCo/Waterfox/pull/2936)
