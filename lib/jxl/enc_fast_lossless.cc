@@ -3802,11 +3802,11 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
   assert(height != 0);
 
   // Count colors to try palette
-  std::vector<uint32_t> palette(kHashSize);
-  std::vector<int16_t> lookup(kHashSize);
-  lookup[0] = 0;
+  std::vector<uint32_t> palette;
+  std::vector<int16_t> lookup;
   int pcolors = 0;
   bool collided = effort < 2 || bitdepth.bitdepth != 8 || !oneshot;
+  if (!collided) palette.resize(kHashSize);
   for (size_t y0 = 0; y0 < height && !collided; y0 += 256) {
     size_t ys = std::min<size_t>(height - y0, 256);
     for (size_t x0 = 0; x0 < width && !collided; x0 += 256) {
@@ -3876,6 +3876,7 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
           }
           return ay < by;  // sort on alpha*luma
         });
+    lookup.resize(kHashSize);
     for (int k = 0; k < nb_entries; k++) {
       if (palette[k] == 0) break;
       lookup[pixel_hash(palette[k])] = pcolors++;
@@ -4002,7 +4003,7 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
   frame_state->big_endian = big_endian;
   frame_state->effort = effort;
   frame_state->collided = collided;
-  frame_state->lookup = lookup;
+  frame_state->lookup.swap(lookup);
 
   frame_state->group_data = std::vector<std::array<BitWriter, 4>>(num_groups);
   frame_state->group_sizes.resize(num_groups);
