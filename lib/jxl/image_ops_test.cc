@@ -78,6 +78,55 @@ TEST(ImageTest, TestFill) {
   ASSERT_TRUE(TestFillT<float>());
 }
 
+TEST(ImageTest, ConvertLogicalRowAndClamp) {
+  JXL_TEST_ASSIGN_OR_DIE(
+      Plane<int16_t> src,
+      Plane<int16_t>::Create(jxl::test::MemoryManager(), 5, 2));
+  JXL_TEST_ASSIGN_OR_DIE(
+      Plane<uint8_t> dst,
+      Plane<uint8_t>::Create(jxl::test::MemoryManager(), 6, 2));
+  src.Row(1)[1] = -1;
+  src.Row(1)[2] = 42;
+  src.Row(1)[3] = 300;
+  FillImage(uint8_t{7}, &dst);
+  ASSERT_TRUE(dst.ShrinkTo(5, 2));
+  ASSERT_TRUE(
+      ConvertPlaneAndClamp(Rect(1, 1, 3, 1), src, Rect(2, 0, 3, 1), &dst));
+  EXPECT_EQ(7, dst.Row(0)[1]);
+  EXPECT_EQ(0, dst.Row(0)[2]);
+  EXPECT_EQ(42, dst.Row(0)[3]);
+  EXPECT_EQ(255, dst.Row(0)[4]);
+  ASSERT_TRUE(dst.ShrinkTo(6, 2));
+  EXPECT_EQ(7, dst.Row(0)[5]);
+}
+
+TEST(ImageTest, RejectOutsidePlaneBeforeWriting) {
+  JXL_TEST_ASSIGN_OR_DIE(
+      Plane<uint8_t> src,
+      Plane<uint8_t>::Create(jxl::test::MemoryManager(), 6, 3));
+  JXL_TEST_ASSIGN_OR_DIE(
+      Plane<uint8_t> dst,
+      Plane<uint8_t>::Create(jxl::test::MemoryManager(), 6, 3));
+  FillImage(uint8_t{1}, &src);
+  FillImage(uint8_t{7}, &dst);
+  ASSERT_TRUE(src.ShrinkTo(4, 2));
+  ASSERT_TRUE(dst.ShrinkTo(4, 2));
+
+  const Rect valid(1, 0, 3, 2);
+  for (const Rect& outside : {Rect(2, 0, 3, 2), Rect(0, 1, 3, 2)}) {
+    EXPECT_FALSE(CopyImageTo(outside, src, valid, &dst));
+    EXPECT_FALSE(CopyImageTo(valid, src, outside, &dst));
+    EXPECT_FALSE(ConvertPlaneAndClamp(outside, src, valid, &dst));
+    EXPECT_FALSE(ConvertPlaneAndClamp(valid, src, outside, &dst));
+  }
+  ASSERT_TRUE(dst.ShrinkTo(6, 3));
+  for (size_t y = 0; y < dst.ysize(); ++y) {
+    for (size_t x = 0; x < dst.xsize(); ++x) {
+      EXPECT_EQ(7, dst.Row(y)[x]);
+    }
+  }
+}
+
 TEST(ImageTest, CopyImageToWithPaddingTest) {
   JXL_TEST_ASSIGN_OR_DIE(
       Plane<uint32_t> src,

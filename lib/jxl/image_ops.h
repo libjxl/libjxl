@@ -18,6 +18,7 @@
 #include "lib/jxl/base/common.h"
 #include "lib/jxl/base/compiler_specific.h"
 #include "lib/jxl/base/rect.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/frame_dimensions.h"
 #include "lib/jxl/image.h"
@@ -42,18 +43,35 @@ Status CopyImageTo(const Plane<T>& from, Plane<T>* JXL_RESTRICT to) {
   return true;
 }
 
+namespace detail {
+
+// Check the logical dimensions before accessing the first row. In particular,
+// the row stride can include padding or pixels hidden by ShrinkTo().
+template <typename T>
+bool FitsInPlane(const Rect& rect, const Plane<T>& plane) {
+  return rect.x0() <= plane.xsize() &&
+         rect.xsize() <= plane.xsize() - rect.x0() &&
+         rect.y0() <= plane.ysize() &&
+         rect.ysize() <= plane.ysize() - rect.y0();
+}
+
+}  // namespace detail
+
 // Copies `from:rect_from` to `to:rect_to`.
 template <typename T>
 Status CopyImageTo(const Rect& rect_from, const Plane<T>& from,
                    const Rect& rect_to, Plane<T>* JXL_RESTRICT to) {
   JXL_ENSURE(SameSize(rect_from, rect_to));
-  JXL_ENSURE(rect_from.IsInside(from));
-  JXL_ENSURE(rect_to.IsInside(*to));
+  if (!detail::FitsInPlane(rect_from, from) ||
+      !detail::FitsInPlane(rect_to, *to)) {
+    return JXL_FAILURE("Copy rectangle outside plane");
+  }
   if (rect_from.xsize() == 0) return true;
   for (size_t y = 0; y < rect_from.ysize(); ++y) {
-    const T* JXL_RESTRICT row_from = rect_from.ConstRow(from, y);
-    T* JXL_RESTRICT row_to = rect_to.Row(to, y);
-    memcpy(row_to, row_from, rect_from.xsize() * sizeof(T));
+    const Span<const T> row_from(rect_from.ConstRow(from, y),
+                                 rect_from.xsize());
+    const Span<T> row_to(rect_to.Row(to, y), rect_to.xsize());
+    std::copy(row_from.begin(), row_from.end(), row_to.begin());
   }
   return true;
 }
@@ -74,11 +92,17 @@ template <typename T, typename U>
 Status ConvertPlaneAndClamp(const Rect& rect_from, const Plane<T>& from,
                             const Rect& rect_to, Plane<U>* JXL_RESTRICT to) {
   JXL_ENSURE(SameSize(rect_from, rect_to));
+  if (!detail::FitsInPlane(rect_from, from) ||
+      !detail::FitsInPlane(rect_to, *to)) {
+    return JXL_FAILURE("Conversion rectangle outside plane");
+  }
+  if (rect_from.xsize() == 0) return true;
   using M = decltype(T() + U());
   for (size_t y = 0; y < rect_to.ysize(); ++y) {
-    const T* JXL_RESTRICT row_from = rect_from.ConstRow(from, y);
-    U* JXL_RESTRICT row_to = rect_to.Row(to, y);
-    for (size_t x = 0; x < rect_to.xsize(); ++x) {
+    const Span<const T> row_from(rect_from.ConstRow(from, y),
+                                 rect_from.xsize());
+    const Span<U> row_to(rect_to.Row(to, y), rect_to.xsize());
+    for (size_t x = 0; x < row_to.size(); ++x) {
       row_to[x] = jxl::Clamp1<M>(row_from[x], std::numeric_limits<U>::min(),
                                  std::numeric_limits<U>::max());
     }
