@@ -1660,8 +1660,13 @@ static JxlDecoderStatus HandleBoxes(JxlDecoder* dec) {
   // Box handling loop
   for (;;) {
     if (dec->box_stage != BoxStage::kHeader) {
-      dec->AdvanceInput(dec->header_size);
-      dec->header_size = 0;
+      if (dec->header_size > 0) {
+        if (dec->avail_in < dec->header_size) {
+          return JXL_DEC_NEED_MORE_INPUT;
+        }
+        dec->AdvanceInput(dec->header_size);
+        dec->header_size = 0;
+      }
 #if JPEGXL_ENABLE_BOXES
       if ((dec->events_wanted & JXL_DEC_BOX) && dec->box_event &&
           !dec->box_out_buffer_set_current_box) {
