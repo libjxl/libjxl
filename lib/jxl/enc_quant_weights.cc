@@ -8,10 +8,12 @@
 #include <jxl/memory_manager.h>
 #include <jxl/types.h>
 
-#include <cstdlib>
+#include <array>
+#include <cstddef>
 #include <vector>
 
 #include "lib/jxl/base/common.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/enc_aux_out.h"
 #include "lib/jxl/enc_bit_writer.h"
@@ -26,7 +28,11 @@ namespace jxl {
 namespace {
 
 Status EncodeDctParams(const DctQuantWeightParams& params, BitWriter* writer) {
-  JXL_ENSURE(params.num_distance_bands >= 1);
+  if (params.num_distance_bands < 1 ||
+      params.num_distance_bands >
+          (size_t{1} << DctQuantWeightParams::kLog2MaxDistanceBands)) {
+    return JXL_FAILURE("Invalid number of distance bands");
+  }
   writer->Write(DctQuantWeightParams::kLog2MaxDistanceBands,
                 params.num_distance_bands - 1);
   for (size_t c = 0; c < 3; c++) {
@@ -130,6 +136,9 @@ Status DequantMatricesEncode(JxlMemoryManager* memory_manager,
   return writer->WithMaxBits(512 * 1024, layer, aux_out, [&]() -> Status {
     writer->Write(1, TO_JXL_BOOL(all_default));
     if (!all_default) {
+      if (encodings.size() != kNumQuantTables) {
+        return JXL_FAILURE("Invalid number of quant table encodings");
+      }
       for (size_t i = 0; i < encodings.size(); i++) {
         JXL_RETURN_IF_ERROR(EncodeQuant(memory_manager, encodings[i], i,
                                         DequantMatrices::required_size_x[i],
@@ -145,9 +154,8 @@ Status DequantMatricesEncodeDC(const DequantMatrices& matrices,
                                BitWriter* writer, LayerType layer,
                                AuxOut* aux_out) {
   bool all_default = true;
-  const float* dc_quant = matrices.DCQuants();
   for (size_t c = 0; c < 3; c++) {
-    if (dc_quant[c] != kDCQuant[c]) {
+    if (matrices.DCQuant(c) != kDCQuant[c]) {
       all_default = false;
     }
   }
@@ -156,7 +164,8 @@ Status DequantMatricesEncodeDC(const DequantMatrices& matrices,
         writer->Write(1, TO_JXL_BOOL(all_default));
         if (!all_default) {
           for (size_t c = 0; c < 3; c++) {
-            JXL_RETURN_IF_ERROR(F16Coder::Write(dc_quant[c] * 128.0f, writer));
+            JXL_RETURN_IF_ERROR(
+                F16Coder::Write(matrices.DCQuant(c) * 128.0f, writer));
           }
         }
         return true;
@@ -165,7 +174,8 @@ Status DequantMatricesEncodeDC(const DequantMatrices& matrices,
 
 Status DequantMatricesSetCustomDC(JxlMemoryManager* memory_manager,
                                   DequantMatrices* matrices, const float* dc) {
-  matrices->SetDCQuant(dc);
+  if (dc == nullptr) return JXL_FAILURE("Null DC quant pointer");
+  matrices->SetDCQuant(Span<const float>(dc, 3));
   // Roundtrip encode/decode DC to ensure same values as decoder.
   BitWriter writer{memory_manager};
   // TODO(eustas): should it be LayerType::Quant?
@@ -181,11 +191,12 @@ Status DequantMatricesSetCustomDC(JxlMemoryManager* memory_manager,
 
 Status DequantMatricesScaleDC(JxlMemoryManager* memory_manager,
                               DequantMatrices* matrices, const float scale) {
-  float dc[3];
+  std::array<float, 3> dc = {};
   for (size_t c = 0; c < 3; ++c) {
     dc[c] = matrices->InvDCQuant(c) * (1.0f / scale);
   }
-  JXL_RETURN_IF_ERROR(DequantMatricesSetCustomDC(memory_manager, matrices, dc));
+  JXL_RETURN_IF_ERROR(
+      DequantMatricesSetCustomDC(memory_manager, matrices, dc.data()));
   return true;
 }
 

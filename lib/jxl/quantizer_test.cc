@@ -95,5 +95,12 @@ TEST(QuantizerTest, BitStreamRoundtripRandomQuant) {
   EXPECT_TRUE(reader.Close());
   TestEquivalence(qxsize, qysize, quantizer1, quantizer2);
 }
+
+TEST(QuantizerTest, RejectsEmptyQuantField) {
+  DequantMatrices dequant;
+  Quantizer quantizer(dequant);
+  ImageF empty_qf;
+  EXPECT_FALSE(quantizer.SetQuantField(0.17f, empty_qf, nullptr));
+}
 }  // namespace
 }  // namespace jxl

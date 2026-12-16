@@ -8,9 +8,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <hwy/base.h>  // HWY_ALIGN_MAX
 #include <hwy/tests/hwy_gtest.h>
+#include <limits>
 #include <numeric>
 #include <utility>
 #include <vector>
@@ -20,6 +23,7 @@
 #include "lib/jxl/base/random.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/dct_for_test.h"
+#include "lib/jxl/dec_bit_reader.h"
 #include "lib/jxl/dec_transforms_testonly.h"
 #include "lib/jxl/enc_modular.h"
 #include "lib/jxl/enc_params.h"
@@ -269,6 +273,214 @@ TEST_P(QuantWeightsTargetTest, DCTUniform) {
   for (size_t i = 0; i < AcStrategy::kNumValidStrategies; i++) {
     AcStrategyType kind = static_cast<AcStrategyType>(i);
     EXPECT_NEAR(dequant_matrices->Matrix(kind, 0)[0], kUniformQuant, 1e-6);
+  }
+}
+
+TEST(QuantWeightsTest, RawSelfAssignmentAndMoveAssignment) {
+  std::vector<int> qtable(3 * kDCTBlockSize, 16);
+  qtable[0] = 42;
+  QuantEncoding enc = QuantEncoding::RAW(qtable, 1);
+
+  // Self copy-assignment must not free and dereference qraw.qtable.
+  QuantEncoding& self_ref = enc;
+  enc = self_ref;
+  ASSERT_NE(enc.qraw.qtable, nullptr);
+  ASSERT_EQ(enc.qraw.qtable->size(), 3 * kDCTBlockSize);
+  EXPECT_EQ((*enc.qraw.qtable)[0], 42);
+
+  // Move-assignment transfers ownership without leaking or dangling.
+  QuantEncoding dst =
+      QuantEncoding::RAW(std::vector<int>(3 * kDCTBlockSize, 7));
+  dst = std::move(enc);
+  ASSERT_NE(dst.qraw.qtable, nullptr);
+  EXPECT_EQ((*dst.qraw.qtable)[0], 42);
+
+  // Self move-assignment must leave qraw.qtable intact.
+  QuantEncoding& dst_ref = dst;
+  dst = std::move(dst_ref);
+  ASSERT_NE(dst.qraw.qtable, nullptr);
+  EXPECT_EQ((*dst.qraw.qtable)[0], 42);
+}
+
+TEST(QuantWeightsTest, RejectsInvalidBandsAndEncodings) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+
+  // Undersized encodings vector (< kNumQuantTables) is rejected cleanly.
+  {
+    DequantMatrices mat;
+    mat.SetEncodings(
+        std::vector<QuantEncoding>(1, QuantEncoding::Library<0>()));
+    EXPECT_FALSE(mat.EnsureComputed(
+        memory_manager, 1u << static_cast<uint32_t>(AcStrategyType::DCT16X16)));
+  }
+
+  // Out-of-range predefined library index is rejected cleanly.
+  {
+    DequantMatrices mat;
+    std::vector<QuantEncoding> encs(kNumQuantTables,
+                                    QuantEncoding::Library<0>());
+    encs[0].predefined = kNumPredefinedTables;
+    mat.SetEncodings(encs);
+    EXPECT_FALSE(mat.EnsureComputed(memory_manager, 1u));
+  }
+
+  // num_distance_bands == 0 must be rejected without underflow/OOB gather.
+  {
+    DequantMatrices mat;
+    std::vector<QuantEncoding> encs(kNumQuantTables,
+                                    QuantEncoding::Library<0>());
+    DctQuantWeightParams params;
+    params.num_distance_bands = 0;
+    for (size_t c = 0; c < 3; ++c) params.distance_bands[c][0] = 1.0f;
+    encs[0] = QuantEncoding::DCT(params);
+    mat.SetEncodings(encs);
+    EXPECT_FALSE(mat.EnsureComputed(memory_manager, 1u));
+  }
+
+  // num_distance_bands > kMaxDistanceBands must be rejected without stack OOB.
+  {
+    DequantMatrices mat;
+    std::vector<QuantEncoding> encs(kNumQuantTables,
+                                    QuantEncoding::Library<0>());
+    DctQuantWeightParams params;
+    params.num_distance_bands = DctQuantWeightParams::kMaxDistanceBands + 3;
+    for (size_t c = 0; c < 3; ++c) {
+      for (size_t i = 0; i < DctQuantWeightParams::kMaxDistanceBands; ++i) {
+        params.distance_bands[c][i] = 1.0f;
+      }
+    }
+    encs[0] = QuantEncoding::DCT(params);
+    mat.SetEncodings(encs);
+    EXPECT_FALSE(mat.EnsureComputed(memory_manager, 1u));
+  }
+
+  // num_distance_bands == 1 is the minimum valid constant-band case.
+  {
+    DequantMatrices mat;
+    std::vector<QuantEncoding> encs(kNumQuantTables,
+                                    QuantEncoding::Library<0>());
+    DctQuantWeightParams params;
+    params.num_distance_bands = 1;
+    for (size_t c = 0; c < 3; ++c) params.distance_bands[c][0] = 0.25f;
+    encs[0] = QuantEncoding::DCT(params);
+    mat.SetEncodings(encs);
+    ASSERT_TRUE(mat.EnsureComputed(memory_manager, 1u));
+    EXPECT_NEAR(mat.Matrix(AcStrategyType::DCT, 0)[1], 4.0f, 1e-6f);
+  }
+}
+
+TEST(QuantWeightsTest, RejectsNaNAndInvalidQuantTables) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  const float kNaN = std::numeric_limits<float>::quiet_NaN();
+
+  // NaN in DCT distance bands must not bypass the quantization range check.
+  {
+    DequantMatrices mat;
+    std::vector<QuantEncoding> encs(kNumQuantTables,
+                                    QuantEncoding::Library<0>());
+    DctQuantWeightParams params;
+    params.num_distance_bands = 2;
+    for (size_t c = 0; c < 3; ++c) {
+      params.distance_bands[c][0] = kNaN;
+      params.distance_bands[c][1] = 1.0f;
+    }
+    encs[0] = QuantEncoding::DCT(params);
+    mat.SetEncodings(encs);
+    EXPECT_FALSE(mat.EnsureComputed(memory_manager, 1u));
+  }
+
+  // Overflowing distance bands (+inf) are rejected cleanly.
+  {
+    DequantMatrices mat;
+    std::vector<QuantEncoding> encs(kNumQuantTables,
+                                    QuantEncoding::Library<0>());
+    DctQuantWeightParams params;
+    params.num_distance_bands = 16;
+    for (size_t c = 0; c < 3; ++c) {
+      params.distance_bands[c][0] = 65504.0f * 64.0f;
+      for (size_t i = 1; i < 16; ++i) {
+        params.distance_bands[c][i] = 65504.0f;
+      }
+    }
+    encs[0] = QuantEncoding::DCT(params);
+    mat.SetEncodings(encs);
+    EXPECT_FALSE(mat.EnsureComputed(memory_manager, 1u));
+  }
+
+  // RAW table with non-positive entry or zero denominator is rejected cleanly.
+  {
+    DequantMatrices mat;
+    std::vector<QuantEncoding> encs(kNumQuantTables,
+                                    QuantEncoding::Library<0>());
+    std::vector<int> bad_qtable(3 * kDCTBlockSize, 16);
+    bad_qtable[5] = 0;
+    encs[0] = QuantEncoding::RAW(bad_qtable, 0);
+    mat.SetEncodings(encs);
+    EXPECT_FALSE(mat.EnsureComputed(memory_manager, 1u));
+  }
+  {
+    DequantMatrices mat;
+    std::vector<QuantEncoding> encs(kNumQuantTables,
+                                    QuantEncoding::Library<0>());
+    encs[0] = QuantEncoding::RAW(std::vector<int>(3 * kDCTBlockSize, 16), 0);
+    encs[0].qraw.qtable_den = 0.0f;
+    mat.SetEncodings(encs);
+    EXPECT_FALSE(mat.EnsureComputed(memory_manager, 1u));
+  }
+
+  // DCT4 and DCT4X8 with zero/NaN multipliers are rejected cleanly.
+  {
+    DequantMatrices mat;
+    std::vector<QuantEncoding> encs(kNumQuantTables,
+                                    QuantEncoding::Library<0>());
+    DctQuantWeightParams params;
+    params.num_distance_bands = 2;
+    for (size_t c = 0; c < 3; ++c) {
+      params.distance_bands[c][0] = 1.0f;
+      params.distance_bands[c][1] = 0.0f;
+    }
+    QuantEncoding::DCT4Multipliers bad_mul = {
+        {{{0.0f, 1.0f}}, {{1.0f, 1.0f}}, {{1.0f, 1.0f}}}};
+    const size_t dct4_idx = static_cast<size_t>(QuantTable::DCT4X4);
+    encs[dct4_idx] = QuantEncoding::DCT4(params, bad_mul);
+    mat.SetEncodings(encs);
+    EXPECT_FALSE(mat.EnsureComputed(
+        memory_manager, 1u << static_cast<uint32_t>(AcStrategyType::DCT4X4)));
+  }
+  {
+    DequantMatrices mat;
+    std::vector<QuantEncoding> encs(kNumQuantTables,
+                                    QuantEncoding::Library<0>());
+    DctQuantWeightParams params;
+    params.num_distance_bands = 2;
+    for (size_t c = 0; c < 3; ++c) {
+      params.distance_bands[c][0] = 1.0f;
+      params.distance_bands[c][1] = 0.0f;
+    }
+    QuantEncoding::DCT4x8Multipliers bad_mul = {{kNaN, 1.0f, 1.0f}};
+    const size_t dct4x8_idx = static_cast<size_t>(QuantTable::DCT4X8);
+    encs[dct4x8_idx] = QuantEncoding::DCT4X8(params, bad_mul);
+    mat.SetEncodings(encs);
+    EXPECT_FALSE(mat.EnsureComputed(
+        memory_manager, 1u << static_cast<uint32_t>(AcStrategyType::DCT4X8)));
+  }
+}
+
+TEST(QuantWeightsTest, DecodeDCResetsToDefaultOnReuse) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  DequantMatrices mat;
+  const float custom_dc[3] = {100.0f, 200.0f, 300.0f};
+  ASSERT_TRUE(DequantMatricesSetCustomDC(memory_manager, &mat, custom_dc));
+  EXPECT_NE(mat.DCQuant(0), kDCQuant[0]);
+
+  // Decode a 1-bit `all_default = 1` header and verify DC quants reset.
+  const std::vector<uint8_t> default_dc_bits = {1};
+  BitReader br(default_dc_bits);
+  ASSERT_TRUE(mat.DecodeDC(&br));
+  EXPECT_TRUE(br.Close());
+  for (size_t c = 0; c < 3; ++c) {
+    EXPECT_EQ(mat.DCQuant(c), kDCQuant[c]);
+    EXPECT_EQ(mat.InvDCQuant(c), kInvDCQuant[c]);
   }
 }
 
