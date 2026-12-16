@@ -68,6 +68,11 @@ cmake --build . -- -j$(nproc)
 
 The encoder/decoder tools will be available in the `build/tools` directory.
 
+When building against libstdc++, libjxl enables its lightweight container
+assertions by default, including in release builds. Set
+`-DJPEGXL_ENABLE_LIBSTDCXX_ASSERTIONS=OFF` to manage this flag through your own
+toolchain or packaging configuration.
+
 ### ARM64 GCC 16.1 build workaround
 
 Building libjxl 0.12 on ARM64 (aarch64) with GCC 16.1 and Highway 1.4 can
