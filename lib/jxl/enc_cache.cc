@@ -114,6 +114,53 @@ Status InitializePassesEncoder(const FrameHeader& frame_header,
                                 ThreadPool::NoInit, process_group,
                                 "Compute coeffs"));
 
+  if (!(frame_header.flags & FrameHeader::kUseDcFrame) &&
+      shared.metadata->m.modular_16_bit_buffer_sufficient &&
+      (!enc_state->streaming_mode || enc_state->initialize_global_state)) {
+    const float* cfl_dc = shared.cmap.base().DCFactors();
+    float max_val[3] = {0.0f, 0.0f, 0.0f};
+    const bool is_444 = frame_header.chroma_subsampling.Is444();
+    for (size_t y = 0; y < dc.ysize(); ++y) {
+      const float* rows[3] = {dc.ConstPlaneRow(0, y), dc.ConstPlaneRow(1, y),
+                              dc.ConstPlaneRow(2, y)};
+      for (size_t x = 0; x < dc.xsize(); ++x) {
+        for (size_t c = 0; c < 3; ++c) {
+          float v = (is_444 && c != 1) ? (rows[c][x] - rows[1][x] * cfl_dc[c])
+                                       : rows[c][x];
+          if (!std::isfinite(v))
+            return JXL_FAILURE("Non-finite DC coefficient");
+          max_val[c] = std::max(max_val[c], std::abs(v));
+        }
+      }
+    }
+    if (enc_state->streaming_mode &&
+        shared.metadata->m.IntensityTarget() > 255.0f) {
+      float hdr_bound =
+          std::cbrt(shared.metadata->m.IntensityTarget() / 255.0f) * 1.2f;
+      for (size_t c = 0; c < 3; ++c) {
+        max_val[c] = std::max(max_val[c], (c == 0 ? 0.5f : 1.0f) * hdr_bound);
+      }
+    }
+    constexpr float kMaxDC16BitTarget = 30000.0f;
+    bool need_rescale = false;
+    float new_inv_dc_quant[3];
+    for (size_t c = 0; c < 3; ++c) {
+      new_inv_dc_quant[c] = shared.matrices.InvDCQuant(c);
+      float max_qdc = max_val[c] * shared.quantizer.GetInvDcStep(c);
+      if (max_qdc > kMaxDC16BitTarget) {
+        need_rescale = true;
+        new_inv_dc_quant[c] =
+            std::max(0.002f, shared.matrices.InvDCQuant(c) *
+                                 (kMaxDC16BitTarget / max_qdc));
+      }
+    }
+    if (need_rescale) {
+      JXL_RETURN_IF_ERROR(DequantMatricesSetCustomDC(
+          memory_manager, &shared.matrices, new_inv_dc_quant));
+      shared.quantizer.RecomputeFromGlobalScale();
+    }
+  }
+
   if (frame_header.flags & FrameHeader::kUseDcFrame) {
     CompressParams cparams = enc_state->cparams;
     cparams.dots = Override::kOff;

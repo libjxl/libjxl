@@ -62,6 +62,7 @@
 #include "lib/jxl/modular/options.h"
 #include "lib/jxl/modular/transform/enc_rct.h"
 #include "lib/jxl/modular/transform/enc_transform.h"
+#include "lib/jxl/modular/transform/palette.h"
 #include "lib/jxl/modular/transform/squeeze.h"
 #include "lib/jxl/modular/transform/squeeze_params.h"
 #include "lib/jxl/modular/transform/transform.h"
@@ -137,16 +138,60 @@ Status MergeTrees(const std::vector<Tree>& trees,
   return true;
 }
 
-void QuantizeChannel(Channel& ch, const int q) {
+constexpr pixel_type kMinModular16Bit = -32768;
+constexpr pixel_type kMaxModular16Bit = 32767;
+
+bool ImageFitsIn16Bit(const Image& img) {
+  for (const Channel& ch : img.channel) {
+    if (ch.w == 0 || ch.h == 0 || ch.plane.xsize() == 0 ||
+        ch.plane.ysize() == 0) {
+      continue;
+    }
+    for (size_t y = 0; y < ch.h; ++y) {
+      const pixel_type* JXL_RESTRICT row = ch.Row(y);
+      for (size_t x = 0; x < ch.w; ++x) {
+        if (row[x] < kMinModular16Bit || row[x] > kMaxModular16Bit) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+StatusOr<bool> UndoTransformsFitsIn16Bit(
+    const Image& gi, const std::vector<SqueezeParams>& applied_squeezes,
+    ThreadPool* pool) {
+  if (!ImageFitsIn16Bit(gi)) return false;
+  JXL_ASSIGN_OR_RETURN(Image copy, Image::Clone(gi));
+  for (size_t i = copy.transform.size(); i > 0; --i) {
+    Transform t = copy.transform[i - 1];
+    if (t.id == TransformId::kSqueeze) {
+      const auto& squeezes = t.squeezes.empty() ? applied_squeezes : t.squeezes;
+      for (size_t j = squeezes.size(); j > 0; --j) {
+        JXL_RETURN_IF_ERROR(InvSqueeze(copy, {squeezes[j - 1]}, pool));
+        if (!ImageFitsIn16Bit(copy)) return false;
+      }
+    } else {
+      JXL_RETURN_IF_ERROR(t.Inverse(copy, weighted::Header(), pool));
+      if (!ImageFitsIn16Bit(copy)) return false;
+    }
+  }
+  return true;
+}
+
+void QuantizeChannel(Channel& ch, const int q, bool limit_16bit) {
   if (q == 1) return;
   for (size_t y = 0; y < ch.plane.ysize(); y++) {
     pixel_type* row = ch.plane.Row(y);
     for (size_t x = 0; x < ch.plane.xsize(); x++) {
-      if (row[x] < 0) {
-        row[x] = -((-row[x] + q / 2) / q) * q;
-      } else {
-        row[x] = ((row[x] + q / 2) / q) * q;
+      int64_t val = row[x];
+      int64_t qval =
+          (val < 0) ? -((-val + q / 2) / q) * q : ((val + q / 2) / q) * q;
+      if (limit_16bit && (qval < kMinModular16Bit || qval > kMaxModular16Bit)) {
+        qval = (val / q) * q;
       }
+      row[x] = static_cast<pixel_type>(qval);
     }
   }
 }
@@ -156,18 +201,28 @@ void QuantizeChannel(Channel& ch, const int q) {
 // fit in pixel_type
 Status float_to_int(const float* const row_in, pixel_type* const row_out,
                     size_t xsize, unsigned int bits, unsigned int exp_bits,
-                    bool fp, double dfactor) {
+                    bool fp, double dfactor, bool clamp_16bit) {
   JXL_ENSURE(sizeof(pixel_type) * 8 >= bits);
   if (!fp) {
-    if (bits > 22) {
-      for (size_t x = 0; x < xsize; ++x) {
-        row_out[x] = row_in[x] * dfactor + (row_in[x] < 0 ? -0.5 : 0.5);
+    for (size_t x = 0; x < xsize; ++x) {
+      if (!std::isfinite(row_in[x])) {
+        return JXL_FAILURE("Non-finite sample value in integer modular mode");
       }
-    } else {
-      float factor = dfactor;
-      for (size_t x = 0; x < xsize; ++x) {
-        row_out[x] = row_in[x] * factor + (row_in[x] < 0 ? -0.5f : 0.5f);
+      double v = (bits > 22)
+                     ? row_in[x] * dfactor + (row_in[x] < 0 ? -0.5 : 0.5)
+                     : row_in[x] * static_cast<float>(dfactor) +
+                           (row_in[x] < 0 ? -0.5f : 0.5f);
+      if (clamp_16bit) {
+        v = Clamp1<double>(v, kMinModular16Bit, kMaxModular16Bit);
+      } else {
+        double t = std::trunc(v);
+        if (!std::isfinite(t) ||
+            t < static_cast<double>(std::numeric_limits<pixel_type>::min()) ||
+            t > static_cast<double>(std::numeric_limits<pixel_type>::max())) {
+          return JXL_FAILURE("Sample value out of range for modular buffer");
+        }
       }
+      row_out[x] = static_cast<pixel_type>(v);
     }
     return true;
   }
@@ -350,7 +405,7 @@ StatusOr<bool> maybe_do_transform(Image& image, const Transform& tr,
 
 Status try_palettes(Image& gi, int& max_bitdepth, int& maxval,
                     const CompressParams& cparams_,
-                    float channel_colors_percent,
+                    float channel_colors_percent, bool limit_16bit,
                     jxl::ThreadPool* pool = nullptr) {
   float cost_before = 0.f;
   size_t did_palette = 0;
@@ -358,13 +413,22 @@ Status try_palettes(Image& gi, int& max_bitdepth, int& maxval,
   int nb_chans = gi.channel.size() - gi.nb_meta_channels;
   // arbitrary estimate: 4.8 bpp for 8-bit RGB
   float arbitrary_bpp_estimate = 0.2f * gi.bitdepth * nb_chans;
+  bool allow_lossy_palette =
+      cparams_.lossy_palette && (!limit_16bit || max_bitdepth + 1 <= 16);
 
-  if (cparams_.palette_colors != 0 || cparams_.lossy_palette) {
+  if (cparams_.palette_colors != 0 || allow_lossy_palette) {
     // when not estimating, assume some arbitrary bpp
     if (cparams_.speed_tier <= SpeedTier::kSquirrel) {
       JXL_ASSIGN_OR_RETURN(cost_before, EstimateCost(gi));
     } else {
       cost_before = nb_pixels * arbitrary_bpp_estimate;
+    }
+    int max_palette_colors = std::abs(cparams_.palette_colors);
+    if (limit_16bit) {
+      int limit =
+          kMaxModular16Bit + 1 -
+          (allow_lossy_palette ? palette_internal::kImplicitPaletteSize : 0);
+      max_palette_colors = std::min(max_palette_colors, std::max(0, limit));
     }
     // all-channel palette (e.g. RGBA)
     if (nb_chans > 1) {
@@ -380,10 +444,10 @@ Status try_palettes(Image& gi, int& max_bitdepth, int& maxval,
       // areas), palette is less useful and may even be counterproductive.
       maybe_palette.nb_colors = std::min(
           static_cast<int>(cost_before * 0.0005f + nb_pixels / 128 + 128),
-          std::abs(cparams_.palette_colors));
+          max_palette_colors);
       maybe_palette.ordered_palette = cparams_.palette_colors >= 0;
       maybe_palette.lossy_palette =
-          (cparams_.lossy_palette && maybe_palette.num_c == 3);
+          (allow_lossy_palette && maybe_palette.num_c == 3);
       if (maybe_palette.lossy_palette) {
         maybe_palette.predictor = Predictor::Average4;
       }
@@ -402,9 +466,9 @@ Status try_palettes(Image& gi, int& max_bitdepth, int& maxval,
       maybe_palette_3.num_c = nb_chans - 1;
       maybe_palette_3.nb_colors = std::min(
           static_cast<int>(cost_before * 0.0005f + nb_pixels / 128 + 128),
-          std::abs(cparams_.palette_colors));
+          max_palette_colors);
       maybe_palette_3.ordered_palette = cparams_.palette_colors >= 0;
-      maybe_palette_3.lossy_palette = cparams_.lossy_palette;
+      maybe_palette_3.lossy_palette = allow_lossy_palette;
       if (maybe_palette_3.lossy_palette) {
         maybe_palette_3.predictor = Predictor::Average4;
       }
@@ -414,12 +478,22 @@ Status try_palettes(Image& gi, int& max_bitdepth, int& maxval,
                              cost_before, pool, cparams_.options.zero_tokens));
     }
   }
+  if (did_palette && !cparams_.options.zero_tokens) {
+    pixel_type mn;
+    pixel_type mx;
+    compute_minmax(gi.channel[gi.nb_meta_channels], &mn, &mx);
+    uint32_t mag = 0;
+    if (mx > 0) mag = static_cast<uint32_t>(mx);
+    if (mn < 0) {
+      mag = std::max(mag, static_cast<uint32_t>(-static_cast<int64_t>(mn) - 1));
+    }
+    int idx_bd = mag == 0 ? 1 : static_cast<int>(FloorLog2Nonzero(mag)) + 2;
+    max_bitdepth = std::max(max_bitdepth, idx_bd);
+  }
 
   if (channel_colors_percent > 0) {
     // single channel palette (like FLIF's ChannelCompact)
     size_t nb_channels = gi.channel.size() - gi.nb_meta_channels - did_palette;
-    int orig_bitdepth = max_bitdepth;
-    max_bitdepth = 0;
     if (nb_channels > 0 && (did_palette || cost_before == 0)) {
       if (cparams_.speed_tier < SpeedTier::kSquirrel) {
         JXL_ASSIGN_OR_RETURN(cost_before, EstimateCost(gi));
@@ -440,9 +514,12 @@ Status try_palettes(Image& gi, int& max_bitdepth, int& maxval,
       // actually occur, it is probably worth it to do a compaction
       // (but only if the channel palette is less than 6% the size of the
       // image itself)
-      const double max_colors =
-          std::min(static_cast<double>(nb_pixels) / 16.,
-                   channel_colors_percent / 100. * colors);
+      double max_colors = std::min(static_cast<double>(nb_pixels) / 16.,
+                                   channel_colors_percent / 100. * colors);
+      if (limit_16bit) {
+        max_colors =
+            std::min(max_colors, static_cast<double>(kMaxModular16Bit + 1));
+      }
       maybe_palette_1.nb_colors = static_cast<uint32_t>(std::min(
           max_colors, static_cast<double>(std::numeric_limits<int>::max())));
       JXL_ASSIGN_OR_RETURN(
@@ -453,11 +530,6 @@ Status try_palettes(Image& gi, int& max_bitdepth, int& maxval,
         // effective bit depth is lower, adjust quantization accordingly
         compute_minmax(gi.channel[gi.nb_meta_channels + i], &min, &max);
         maxval = std::min(max, maxval);
-        int ch_bitdepth =
-            (max > 0 ? CeilLog2Nonzero(static_cast<uint32_t>(max)) : 0);
-        max_bitdepth = std::max(ch_bitdepth, max_bitdepth);
-      } else {
-        max_bitdepth = orig_bitdepth;
       }
     }
   }
@@ -483,6 +555,10 @@ Status ModularFrameEncoder::Init(const FrameHeader& frame_header,
                                  bool streaming_mode) {
   frame_dim_ = frame_header.ToFrameDimensions();
   cparams_ = cparams_orig;
+  modular_16bit_buffers_ = (frame_header.nonserialized_metadata != nullptr &&
+                            frame_header.nonserialized_metadata->m
+                                .modular_16_bit_buffer_sufficient) ||
+                           cparams_.level == 5;
 
   size_t num_streams =
       ModularStreamId::Num(frame_dim_, frame_header.passes.num_passes);
@@ -502,12 +578,12 @@ Status ModularFrameEncoder::Init(const FrameHeader& frame_header,
   }
 
   if (cparams_.ModularPartIsLossless()) {
-    const auto disable_wp = [this] () {
-        cparams_.options.wp_tree_mode = ModularOptions::TreeMode::kNoWP;
-        if (cparams_.options.predictor == Predictor::Weighted) {
-          // Predictor::Best turns to Predictor::Gradient anyways.
-          cparams_.options.predictor = Predictor::Gradient;
-        }
+    const auto disable_wp = [this]() {
+      cparams_.options.wp_tree_mode = ModularOptions::TreeMode::kNoWP;
+      if (cparams_.options.predictor == Predictor::Weighted) {
+        // Predictor::Best turns to Predictor::Gradient anyways.
+        cparams_.options.predictor = Predictor::Gradient;
+      }
     };
     switch (cparams_.decoding_speed_tier) {
       case 0:
@@ -577,7 +653,9 @@ Status ModularFrameEncoder::Init(const FrameHeader& frame_header,
         cparams_.options.max_properties,
         static_cast<int>(
             frame_header.nonserialized_metadata->m.num_extra_channels) +
-            (frame_header.nonserialized_metadata->m.color_encoding.IsGray() ? 0 : 2));
+            (frame_header.nonserialized_metadata->m.color_encoding.IsGray()
+                 ? 0
+                 : 2));
     switch (cparams_.speed_tier) {
       case SpeedTier::kHare:
         cparams_.options.splitting_heuristics_properties.assign(
@@ -788,16 +866,51 @@ Status ModularFrameEncoder::ComputeEncodingData(
       cparams_.butteraugli_distance = 0;
     }
     if (cparams_.manual_xyb_factors.size() == 3) {
-      JXL_RETURN_IF_ERROR(DequantMatricesSetCustomDC(
-          memory_manager, &enc_state->shared.matrices,
-          cparams_.manual_xyb_factors.data()));
-      // TODO(jon): update max_bitdepth in this case
+      std::copy_n(cparams_.manual_xyb_factors.data(), 3, enc_factors);
     } else {
-      JXL_RETURN_IF_ERROR(DequantMatricesSetCustomDC(
-          memory_manager, &enc_state->shared.matrices, enc_factors));
       max_bitdepth = 12;
     }
+    if (do_color && modular_16bit_buffers_ && !cparams_.options.zero_tokens) {
+      double max_x = 0.0;
+      double max_yb = 0.0;
+      for (size_t y = 0; y < ysize; ++y) {
+        const float* const JXL_RESTRICT row_x =
+            color->PlaneRow(0, y + group_rect.y0()) + group_rect.x0();
+        const float* const JXL_RESTRICT row_y =
+            color->PlaneRow(1, y + group_rect.y0()) + group_rect.x0();
+        const float* const JXL_RESTRICT row_b =
+            color->PlaneRow(2, y + group_rect.y0()) + group_rect.x0();
+        for (size_t x = 0; x < xsize; ++x) {
+          if (!std::isfinite(row_x[x]) || !std::isfinite(row_y[x]) ||
+              !std::isfinite(row_b[x])) {
+            return JXL_FAILURE("Non-finite XYB sample value in modular mode");
+          }
+          max_x = std::max(max_x, std::abs(static_cast<double>(row_x[x])));
+          max_yb = std::max({max_yb, std::abs(static_cast<double>(row_y[x])),
+                             std::abs(static_cast<double>(row_b[x])),
+                             std::abs(static_cast<double>(row_b[x]) -
+                                      static_cast<double>(row_y[x]))});
+        }
+      }
+      const double target_max =
+          (!groupwise && cparams_.responsive) ? 8191.0 : 31000.0;
+      if (max_x * enc_factors[0] > target_max) {
+        enc_factors[0] =
+            std::max(0.002f, static_cast<float>(target_max / max_x));
+      }
+      if (max_yb * std::max(enc_factors[1], enc_factors[2]) > target_max) {
+        float scaled =
+            std::max(0.002f, static_cast<float>(target_max / max_yb));
+        enc_factors[1] = scaled;
+        enc_factors[2] = scaled;
+      }
+      max_bitdepth = (!groupwise && cparams_.responsive) ? 14 : 16;
+    }
+    JXL_RETURN_IF_ERROR(DequantMatricesSetCustomDC(
+        memory_manager, &enc_state->shared.matrices, enc_factors));
   }
+  const bool clamp_16bit =
+      modular_16bit_buffers_ && !cparams_.ModularPartIsLossless();
   pixel_type maxval = gi.bitdepth < 32 ? (1u << gi.bitdepth) - 1 : 0;
   if (do_color) {
     for (; c < 3; c++) {
@@ -815,13 +928,28 @@ Status ModularFrameEncoder::ComputeEncodingData(
       if (c == 2 && cparams_.color_transform == ColorTransform::kXYB) {
         JXL_ENSURE(!fp);
         for (size_t y = 0; y < ysize; ++y) {
-          const float* const JXL_RESTRICT row_in = color->PlaneRow(c, y);
+          const float* const JXL_RESTRICT row_in =
+              color->PlaneRow(c, y + group_rect.y0()) + group_rect.x0();
           pixel_type* const JXL_RESTRICT row_out = gi.channel[c_out].Row(y);
           pixel_type* const JXL_RESTRICT row_Y = gi.channel[0].Row(y);
           for (size_t x = 0; x < xsize; ++x) {
-            // TODO(eustas): check if std::roundf is appropriate
-            row_out[x] = row_in[x] * factor + 0.5f;
-            row_out[x] -= row_Y[x];
+            if (!std::isfinite(row_in[x])) {
+              return JXL_FAILURE("Non-finite sample value in XYB modular mode");
+            }
+            double scaled = std::trunc(static_cast<double>(row_in[x]) * factor +
+                                       (row_in[x] < 0 ? -0.5 : 0.5));
+            double diff = scaled - static_cast<double>(row_Y[x]);
+            if (clamp_16bit) {
+              diff = Clamp1<double>(diff, kMinModular16Bit, kMaxModular16Bit);
+            } else if (!std::isfinite(diff) ||
+                       diff < static_cast<double>(
+                                  std::numeric_limits<pixel_type>::min()) ||
+                       diff > static_cast<double>(
+                                  std::numeric_limits<pixel_type>::max())) {
+              return JXL_FAILURE(
+                  "XYB sample value out of range for modular buffer");
+            }
+            row_out[x] = static_cast<pixel_type>(diff);
           }
         }
       } else {
@@ -840,7 +968,7 @@ Status ModularFrameEncoder::ComputeEncodingData(
               color->PlaneRow(c, y + group_rect.y0()) + group_rect.x0();
           pixel_type* const JXL_RESTRICT row_out = gi.channel[c_out].Row(y);
           JXL_RETURN_IF_ERROR(float_to_int(row_in, row_out, xsize_shifted, bits,
-                                           exp_bits, fp, factor));
+                                           exp_bits, fp, factor, clamp_16bit));
           return true;
         };
         JXL_RETURN_IF_ERROR(RunOnPool(pool, 0, ysize_shifted,
@@ -874,7 +1002,7 @@ Status ModularFrameEncoder::ComputeEncodingData(
       pixel_type* const JXL_RESTRICT row_out = gi.channel[c].Row(y);
       JXL_RETURN_IF_ERROR(float_to_int(row_in, row_out,
                                        gi.channel[c].plane.xsize(), bits,
-                                       exp_bits, ec_fp, factor));
+                                       exp_bits, ec_fp, factor, clamp_16bit));
       return true;
     };
     JXL_RETURN_IF_ERROR(RunOnPool(pool, 0, gi.channel[c].plane.ysize(),
@@ -883,7 +1011,11 @@ Status ModularFrameEncoder::ComputeEncodingData(
   }
   JXL_ENSURE(c == nb_chans);
 
-  int level_max_bitdepth = (cparams_.level == 5 ? 16 : 32);
+  int level_max_bitdepth = (modular_16bit_buffers_ ? 16 : 32);
+  if (modular_16bit_buffers_ && !cparams_.options.zero_tokens &&
+      !ImageFitsIn16Bit(gi)) {
+    return JXL_FAILURE("Modular channel values exceed 16-bit buffer range");
+  }
   if (max_bitdepth > level_max_bitdepth) {
     return JXL_FAILURE(
         "Bitdepth too high for level %i (need %i bits, have only %i in this "
@@ -911,12 +1043,14 @@ Status ModularFrameEncoder::ComputeEncodingData(
        (do_color && metadata.bit_depth.bits_per_sample > 8))) {
     channel_colors_percent = cparams_.channel_colors_pre_transform_percent;
   }
-    // Global palette causes bad progressive loading due to interpolation
-    // but lossy palette is still required for JXL art.
-  if (!groupwise && (cparams_.lossy_palette ||
-      !(cparams_.responsive && cparams_.ModularPartIsLossless()))) {
+  // Global palette causes bad progressive loading due to interpolation
+  // but lossy palette is still required for JXL art.
+  if (!groupwise &&
+      (cparams_.lossy_palette ||
+       !(cparams_.responsive && cparams_.ModularPartIsLossless()))) {
     JXL_RETURN_IF_ERROR(try_palettes(gi, max_bitdepth, maxval, cparams_,
-                                     channel_colors_percent, pool));
+                                     channel_colors_percent,
+                                     modular_16bit_buffers_, pool));
   }
 
   // don't do an RCT if we're short on bits
@@ -959,9 +1093,10 @@ Status ModularFrameEncoder::ComputeEncodingData(
     }
   }
 
+  std::vector<SqueezeParams> applied_squeezes;
   // don't do squeeze if we don't have some spare bits
   if (!groupwise && cparams_.responsive && !gi.channel.empty() &&
-      max_bitdepth + 2 < level_max_bitdepth) {
+      max_bitdepth + 2 <= level_max_bitdepth) {
     Transform t(TransformId::kSqueeze);
     // Check if default squeeze parameters are ok.
     std::vector<SqueezeParams> params;
@@ -995,6 +1130,7 @@ Status ModularFrameEncoder::ComputeEncodingData(
     }
     if (!params.empty()) {
       do_transform(gi, t, weighted::Header(), pool);
+      applied_squeezes = std::move(params);
       max_bitdepth += 2;
     }
   }
@@ -1036,6 +1172,13 @@ Status ModularFrameEncoder::ComputeEncodingData(
     if (cparams_.options.nb_repeats == 0) {
       return JXL_FAILURE("nb_repeats = 0 not supported with modular lossy!");
     }
+    Image pre_quant_gi(memory_manager);
+    const bool check_post_quant_16bit = modular_16bit_buffers_ &&
+                                        !cparams_.options.zero_tokens &&
+                                        !gi.transform.empty();
+    if (check_post_quant_16bit) {
+      JXL_ASSIGN_OR_RETURN(pre_quant_gi, Image::Clone(gi));
+    }
     for (uint32_t i = gi.nb_meta_channels; i < gi.channel.size(); i++) {
       Channel& ch = gi.channel[i];
       int shift = ch.hshift + ch.vshift;  // number of pixel halvings
@@ -1057,8 +1200,29 @@ Status ModularFrameEncoder::ComputeEncodingData(
         }
       }
       q = std::max(q, 1);
-      QuantizeChannel(gi.channel[i], q);
+      QuantizeChannel(gi.channel[i], q, modular_16bit_buffers_);
       quants_[i] = q;
+    }
+    if (check_post_quant_16bit) {
+      for (;;) {
+        JXL_ASSIGN_OR_RETURN(
+            bool fits, UndoTransformsFitsIn16Bit(gi, applied_squeezes, pool));
+        if (fits) break;
+        bool reduced = false;
+        for (uint32_t i = gi.nb_meta_channels; i < gi.channel.size(); ++i) {
+          if (quants_[i] > 1) {
+            quants_[i] = std::max<uint32_t>(1, quants_[i] / 2);
+            JXL_RETURN_IF_ERROR(CopyImageTo(pre_quant_gi.channel[i].plane,
+                                            &gi.channel[i].plane));
+            QuantizeChannel(gi.channel[i], quants_[i], /*limit_16bit=*/true);
+            reduced = true;
+          }
+        }
+        if (!reduced) {
+          return JXL_FAILURE(
+              "Lossy modular transform buffers exceed 16-bit range");
+        }
+      }
     }
   }
 
@@ -1299,6 +1463,11 @@ Status ModularFrameEncoder::ComputeTokens(ThreadPool* pool) {
   const auto process_stream = [&](const uint32_t stream_id,
                                   size_t /* thread */) -> Status {
     tokens_[stream_id].clear();
+    if (modular_16bit_buffers_ && !cparams_.options.zero_tokens &&
+        !ImageFitsIn16Bit(stream_images_[stream_id])) {
+      return JXL_FAILURE(
+          "Modular stream %" PRIu32 " exceeds 16-bit buffer range", stream_id);
+    }
     JXL_RETURN_IF_ERROR(
         ModularCompress(stream_images_[stream_id], stream_options_[stream_id],
                         stream_id, tree_, stream_headers_[stream_id],
@@ -1362,6 +1531,11 @@ Status ModularFrameEncoder::EncodeStream(BitWriter* writer, AuxOut* aux_out,
     return true;  // Image with no channels, header never gets decoded.
   }
   if (tokens_.empty()) {
+    if (modular_16bit_buffers_ && !cparams_.options.zero_tokens &&
+        !ImageFitsIn16Bit(stream_images_[stream_id])) {
+      return JXL_FAILURE(
+          "Modular stream %" PRIuS " exceeds 16-bit buffer range", stream_id);
+    }
     JXL_RETURN_IF_ERROR(ModularGenericCompress(
         stream_images_[stream_id], stream_options_[stream_id], *writer, aux_out,
         layer, stream_id));
@@ -1457,9 +1631,10 @@ Status ModularFrameEncoder::PrepareStreamParams(const Rect& rect,
       int max_bitdepth = 0;
       int maxval = 0;  // don't care about that here
       float channel_color_percent = 0;
-        channel_color_percent = cparams.channel_colors_percent;
+      channel_color_percent = cparams.channel_colors_percent;
       JXL_RETURN_IF_ERROR(try_palettes(gi, max_bitdepth, maxval, cparams,
-                                       channel_color_percent));
+                                       channel_color_percent,
+                                       modular_16bit_buffers_));
     }
   }
 
@@ -1597,13 +1772,21 @@ int QuantizeWP(const int32_t* qrow, size_t onerow, size_t c, size_t x, size_t y,
 }
 
 int QuantizeGradient(const int32_t* qrow, size_t onerow, size_t c, size_t x,
-                     size_t y, size_t w, float value, float inv_factor) {
+                     size_t y, size_t w, float value, float inv_factor,
+                     bool* has_outliers) {
   float svalue = value * inv_factor;
   PredictionResult pred =
       PredictNoTreeNoWP(w, qrow + x, onerow, x, y, Predictor::Gradient);
   svalue -= pred.guess;
   if (svalue > -q_deadzone && svalue < q_deadzone) svalue = 0;
-  int residual = std::round(svalue);
+  int residual = 0;
+  if (!std::isfinite(svalue) ||
+      svalue > static_cast<float>(std::numeric_limits<int>::max()) ||
+      svalue < static_cast<float>(std::numeric_limits<int>::min())) {
+    *has_outliers = true;
+  } else {
+    residual = std::round(svalue);
+  }
   if (residual > 2 || residual < -2) residual = std::round(svalue * 0.5f) * 2;
   return residual + pred.guess;
 }
@@ -1644,6 +1827,24 @@ Status ModularFrameEncoder::AddVarDCTDC(const FrameHeader& frame_header,
       stream_images_[stream_id],
       Image::Create(memory_manager, r.xsize(), r.ysize(), 8, 3));
   const ColorCorrelation& color_correlation = enc_state->shared.cmap.base();
+  auto quantize_dc = [&](float raw_val) -> pixel_type {
+    double rounded = std::round(raw_val);
+    if (!std::isfinite(rounded) ||
+        rounded > static_cast<double>(std::numeric_limits<pixel_type>::max()) ||
+        rounded < static_cast<double>(std::numeric_limits<pixel_type>::min())) {
+      has_outliers = true;
+      return 0;
+    }
+    if (modular_16bit_buffers_) {
+      if (enc_state->streaming_mode) {
+        rounded = Clamp1<double>(rounded, kMinModular16Bit, kMaxModular16Bit);
+      } else if (rounded < kMinModular16Bit || rounded > kMaxModular16Bit) {
+        has_outliers = true;
+        return 0;
+      }
+    }
+    return static_cast<pixel_type>(rounded);
+  };
   if (nl_dc && stream_options_[stream_id].tree_kind ==
                    ModularOptions::TreeKind::kGradientFixedDC) {
     JXL_ENSURE(frame_header.chroma_subsampling.Is444());
@@ -1660,8 +1861,9 @@ Status ModularFrameEncoder::AddVarDCTDC(const FrameHeader& frame_header,
         const float* row = r.ConstPlaneRow(dc, c, y);
         if (c == 1) {
           for (size_t x = 0; x < r.xsize(); x++) {
-            quant_row[x] = QuantizeGradient(quant_row, stride, c, x, y,
-                                            r.xsize(), row[x], inv_factor);
+            quant_row[x] =
+                QuantizeGradient(quant_row, stride, c, x, y, r.xsize(), row[x],
+                                 inv_factor, &has_outliers);
           }
         } else {
           int32_t* quant_row_y =
@@ -1669,7 +1871,8 @@ Status ModularFrameEncoder::AddVarDCTDC(const FrameHeader& frame_header,
           for (size_t x = 0; x < r.xsize(); x++) {
             quant_row[x] = QuantizeGradient(
                 quant_row, stride, c, x, y, r.xsize(),
-                row[x] - quant_row_y[x] * (y_factor * cfl_factor), inv_factor);
+                row[x] - quant_row_y[x] * (y_factor * cfl_factor), inv_factor,
+                &has_outliers);
           }
         }
       }
@@ -1720,15 +1923,15 @@ Status ModularFrameEncoder::AddVarDCTDC(const FrameHeader& frame_header,
         const float* row = r.ConstPlaneRow(dc, c, y);
         if (c == 1) {
           for (size_t x = 0; x < r.xsize(); x++) {
-            quant_row[x] = std::round(row[x] * inv_factor);
+            quant_row[x] = quantize_dc(row[x] * inv_factor);
           }
         } else {
           int32_t* quant_row_y =
               stream_images_[stream_id].channel[0].plane.Row(y);
           for (size_t x = 0; x < r.xsize(); x++) {
-            quant_row[x] =
-                std::round((row[x] - quant_row_y[x] * (y_factor * cfl_factor)) *
-                           inv_factor);
+            quant_row[x] = quantize_dc(
+                (row[x] - quant_row_y[x] * (y_factor * cfl_factor)) *
+                inv_factor);
           }
         }
       }
@@ -1750,10 +1953,16 @@ Status ModularFrameEncoder::AddVarDCTDC(const FrameHeader& frame_header,
         int32_t* quant_row = ch.plane.Row(y);
         const float* row = rect.ConstPlaneRow(dc, c, y);
         for (size_t x = 0; x < xs; x++) {
-          quant_row[x] = std::round(row[x] * inv_factor);
+          quant_row[x] = quantize_dc(row[x] * inv_factor);
         }
       }
     }
+  }
+
+  if (nl_dc && modular_16bit_buffers_ &&
+      (has_outliers || !ImageFitsIn16Bit(stream_images_[stream_id]))) {
+    return AddVarDCTDC(frame_header, dc, r, group_index, /*nl_dc=*/false,
+                       enc_state, jpeg_transcode);
   }
 
   if (has_outliers) {
@@ -1882,7 +2091,14 @@ Status ModularFrameEncoder::AddQuantTable(size_t size_x, size_t size_y,
     for (size_t y = 0; y < size_y; y++) {
       int32_t* JXL_RESTRICT row = image.channel[c].Row(y);
       for (size_t x = 0; x < size_x; x++) {
-        row[x] = qtable[c * size_x * size_y + y * size_x + x];
+        int val = qtable[c * size_x * size_y + y * size_x + x];
+        if (modular_16bit_buffers_ &&
+            (val < kMinModular16Bit || val > kMaxModular16Bit)) {
+          return JXL_FAILURE(
+              "Quantization table entry %d exceeds 16-bit modular buffer range",
+              val);
+        }
+        row[x] = val;
       }
     }
   }

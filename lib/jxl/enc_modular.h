@@ -128,6 +128,7 @@ class ModularFrameEncoder {
     ModularStreamId id;
   };
   std::vector<GroupParams> stream_params_;
+  bool modular_16bit_buffers_ = false;
 };
 
 }  // namespace jxl
