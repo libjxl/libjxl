@@ -1368,8 +1368,10 @@ Status ModularFrameEncoder::EncodeStream(BitWriter* writer, AuxOut* aux_out,
   } else {
     JXL_RETURN_IF_ERROR(
         Bundle::Write(stream_headers_[stream_id], writer, layer, aux_out));
-    JXL_RETURN_IF_ERROR(
-        WriteTokens(tokens_[stream_id], code_, 0, writer, layer, aux_out));
+    if (!tokens_[stream_id].empty()) {
+      JXL_RETURN_IF_ERROR(
+          WriteTokens(tokens_[stream_id], code_, 0, writer, layer, aux_out));
+    }
   }
   return true;
 }
