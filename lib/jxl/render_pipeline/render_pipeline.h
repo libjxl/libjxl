@@ -51,8 +51,8 @@ class RenderPipelineInput {
 
  private:
   RenderPipeline* pipeline_ = nullptr;
-  size_t group_id_;
-  size_t thread_id_;
+  size_t group_id_ = 0;
+  size_t thread_id_ = 0;
   std::vector<std::pair<ImageF*, Rect>> buffers_;
   friend class RenderPipeline;
 };
