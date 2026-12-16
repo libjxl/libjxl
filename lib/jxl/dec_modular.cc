@@ -500,6 +500,12 @@ Status ModularFrameDecoder::DecodeAcMetadata(const FrameHeader& frame_header,
   JXL_RETURN_IF_ERROR(
       ConvertPlaneAndClamp(Rect(image.channel[1].plane), image.channel[1].plane,
                            cr, &dec_state->shared_storage.cmap.ytob_map));
+  JXL_ASSIGN_OR_RETURN(
+      const auto quant_field,
+      PlaneView<int32_t>::Create(dec_state->shared_storage.raw_quant_field, r));
+  JXL_ASSIGN_OR_RETURN(
+      const auto sharpness,
+      PlaneView<uint8_t>::Create(dec_state->shared_storage.epf_sharpness, r));
   size_t num = 0;
   bool is444 = frame_header.chroma_subsampling.Is444();
   auto& ac_strategy = dec_state->shared_storage.ac_strategy;
@@ -508,8 +514,8 @@ Status ModularFrameDecoder::DecodeAcMetadata(const FrameHeader& frame_header,
   uint32_t local_used_acs = 0;
   for (size_t iy = 0; iy < r.ysize(); iy++) {
     size_t y = r.y0() + iy;
-    int32_t* row_qf = r.Row(&dec_state->shared_storage.raw_quant_field, iy);
-    uint8_t* row_epf = r.Row(&dec_state->shared_storage.epf_sharpness, iy);
+    JXL_ASSIGN_OR_RETURN(const auto row_qf, quant_field.Row(iy));
+    JXL_ASSIGN_OR_RETURN(const auto row_epf, sharpness.Row(iy));
     int32_t* row_in_1 = image.channel[2].plane.Row(0);
     int32_t* row_in_2 = image.channel[2].plane.Row(1);
     int32_t* row_in_3 = image.channel[3].plane.Row(iy);

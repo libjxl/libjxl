@@ -1142,8 +1142,7 @@ Status AcStrategyHeuristics::ProcessRect(const Rect& rect,
                                          size_t thread) {
   // In Cheetah mode, use DCT8 everywhere and uniform quantization.
   if (cparams.speed_tier >= SpeedTier::kCheetah) {
-    ac_strategy->FillDCT8(rect);
-    return true;
+    return ac_strategy->FillDCT8(rect);
   }
   return HWY_DYNAMIC_DISPATCH(ProcessRectACS)(
       cparams, config, rect, cmap,

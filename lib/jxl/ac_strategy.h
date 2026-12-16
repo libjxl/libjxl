@@ -206,11 +206,11 @@ class AcStrategyImage {
   AcStrategyImage(AcStrategyImage&&) = default;
   AcStrategyImage& operator=(AcStrategyImage&&) = default;
 
-  void FillDCT8(const Rect& rect) {
-    FillPlane<uint8_t>((static_cast<uint8_t>(AcStrategyType::DCT) << 1) | 1,
-                       &layers_, rect);
+  Status FillDCT8(const Rect& rect) {
+    return FillPlane<uint8_t>(
+        (static_cast<uint8_t>(AcStrategyType::DCT) << 1) | 1, &layers_, rect);
   }
-  void FillDCT8() { FillDCT8(Rect(layers_)); }
+  Status FillDCT8() { return FillDCT8(Rect(layers_)); }
 
   void FillInvalid() { FillImage(INVALID, &layers_); }
 

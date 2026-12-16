@@ -838,7 +838,7 @@ Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
   // no-op chroma from luma
   JXL_ASSIGN_OR_RETURN(shared.cmap, ColorCorrelationMap::Create(
                                         memory_manager, xsize, ysize, false));
-  shared.ac_strategy.FillDCT8();
+  JXL_RETURN_IF_ERROR(shared.ac_strategy.FillDCT8());
   FillImage(static_cast<uint8_t>(0), &shared.epf_sharpness);
 
   enc_state->coeffs.clear();

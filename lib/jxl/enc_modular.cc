@@ -1814,11 +1814,17 @@ Status ModularFrameEncoder::AddACMetadata(const Rect& r, size_t group_index,
   JXL_RETURN_IF_ERROR(ConvertPlaneAndClamp(cr, enc_state->shared.cmap.ytob_map,
                                            Rect(image.channel[1].plane),
                                            &image.channel[1].plane));
+  JXL_ASSIGN_OR_RETURN(
+      const auto quant_field,
+      PlaneView<const int32_t>::Create(enc_state->shared.raw_quant_field, r));
+  JXL_ASSIGN_OR_RETURN(
+      const auto sharpness,
+      PlaneView<const uint8_t>::Create(enc_state->shared.epf_sharpness, r));
   size_t num = 0;
   for (size_t y = 0; y < r.ysize(); y++) {
     AcStrategyRow row_acs = enc_state->shared.ac_strategy.ConstRow(r, y);
-    const int32_t* row_qf = r.ConstRow(enc_state->shared.raw_quant_field, y);
-    const uint8_t* row_epf = r.ConstRow(enc_state->shared.epf_sharpness, y);
+    JXL_ASSIGN_OR_RETURN(const auto row_qf, quant_field.Row(y));
+    JXL_ASSIGN_OR_RETURN(const auto row_epf, sharpness.Row(y));
     int32_t* out_acs = image.channel[2].plane.Row(0);
     int32_t* out_qf = image.channel[2].plane.Row(1);
     int32_t* row_out_epf = image.channel[3].plane.Row(y);
