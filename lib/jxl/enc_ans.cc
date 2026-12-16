@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -83,7 +84,8 @@ class ANSEncodingHistogram {
   // The only way to construct valid histogram for ANS encoding
   static StatusOr<ANSEncodingHistogram> ComputeBest(
       const Histogram& histo,
-      HistogramParams::ANSHistogramStrategy ans_histogram_strategy) {
+      HistogramParams::ANSHistogramStrategy ans_histogram_strategy,
+      bool final_table = false) {
     ANSEncodingHistogram result;
 
     result.alphabet_size_ = histo.alphabet_size();
@@ -131,23 +133,61 @@ class ANSEncodingHistogram {
 
     // Here min 2 symbols
     ANSEncodingHistogram normalized = result;
+    ANSEncodingHistogram kl = result;
+    double marginal_price;
+    const uint32_t first_kl_shift = kl.NormalizeKL(histo, &marginal_price);
+    bool tried_kl = false;
+    const auto begin = histo.counts.begin();
+    const auto end = begin + result.alphabet_size_;
+    const size_t primary = std::max_element(begin, end) - begin;
+    // Spend the extra trials only on final tables at normal or high effort.
+    // Clustering uses this routine frequently and only needs a cost estimate.
+    const bool refine =
+        final_table &&
+        ans_histogram_strategy != HistogramParams::ANSHistogramStrategy::kFast;
+    size_t other = primary;
+    if (refine && symbol_count > 2) {
+      other = primary == 0 ? 1 : 0;
+      for (size_t i = 0; i < result.alphabet_size_; ++i) {
+        if (i != primary && histo.counts[i] > histo.counts[other]) other = i;
+      }
+    }
     auto try_shift = [&](uint32_t shift) -> Status {
       // `shift = 12` and `shift = 11` are the same
       normalized.method_ = std::min(shift, ANS_LOG_TAB_SIZE - 1) + 1;
 
-      if (!normalized.RebalanceHistogram(histo)) {
-        return JXL_FAILURE("Logic error: couldn't rebalance a histogram");
+      if (symbol_count == 2 || shift >= first_kl_shift) {
+        // Once legal, this table has the same payload at all higher shifts,
+        // and neither the shift prefix nor the per-bin fields get shorter.
+        if (tried_kl) return true;
+        tried_kl = true;
+        kl.method_ = symbol_count == 2 ? ANS_LOG_TAB_SIZE : normalized.method_;
+        SizeWriter writer;
+        JXL_RETURN_IF_ERROR(kl.Encode(&writer));
+        kl.cost_ = writer.size + kl.EstimateDataBits(histo);
+        if (kl.cost_ < result.cost_) result = kl;
+        return true;
       }
-      SizeWriter writer;
-      JXL_RETURN_IF_ERROR(normalized.Encode(&writer));
-      normalized.cost_ = writer.size + normalized.EstimateDataBits(histo);
-      if (normalized.cost_ < result.cost_) {
-        result = normalized;
+      auto try_omit = [&](size_t omit) -> Status {
+        if (!normalized.RebalanceHistogram(histo, kl.counts_, marginal_price,
+                                           omit)) {
+          return JXL_FAILURE("Logic error: couldn't rebalance a histogram");
+        }
+        SizeWriter writer;
+        JXL_RETURN_IF_ERROR(normalized.Encode(&writer));
+        normalized.cost_ = writer.size + normalized.EstimateDataBits(histo);
+        if (normalized.cost_ < result.cost_) result = normalized;
+        return true;
+      };
+      JXL_RETURN_IF_ERROR(try_omit(primary));
+      if (other != primary && kl.counts_[other] * 2 >= kl.counts_[primary]) {
+        JXL_RETURN_IF_ERROR(try_omit(other));
       }
       return true;
     };
 
-    switch (ans_histogram_strategy) {
+    switch (refine ? HistogramParams::ANSHistogramStrategy::kPrecise
+                   : ans_histogram_strategy) {
       case HistogramParams::ANSHistogramStrategy::kPrecise:
         for (uint32_t shift = 0; shift < ANS_LOG_TAB_SIZE; shift++) {
           JXL_RETURN_IF_ERROR(try_shift(shift));
@@ -254,37 +294,19 @@ class ANSEncodingHistogram {
     // we encode `alphabet_size_ - 3`.
     StoreVarLenUint8(alphabet_size_ - 3, writer);
 
-    // Precompute sequences for RLE encoding. Contains the number of identical
-    // values starting at a given index. Only contains that value at the first
-    // element of the series.
-    uint8_t same[ANS_MAX_ALPHABET_SIZE] = {};
-    size_t last = 0;
-    for (size_t i = 1; i <= alphabet_size_; i++) {
-      // Store the sequence length once different symbol reached, or we are
-      // near the omit_pos_, or we're at the end. We don't support including the
-      // omit_pos_ in an RLE sequence because this value may use a different
-      // amount of log2 bits than standard, it is too complex to handle in the
-      // decoder.
-      if (i == alphabet_size_ || i == omit_pos_ || i == omit_pos_ + 1 ||
-          counts_[i] != counts_[last]) {
-        same[last] = i - last;
-        last = i;
-      }
+    // The omitted bin must have the first largest width. A preceding
+    // bin contributes an extra bit to that constraint.
+    uint32_t before = 0, after = 0;
+    for (size_t i = 0; i < omit_pos_; ++i) {
+      before = std::max(before, static_cast<uint32_t>(counts_[i]));
     }
-
-    uint8_t bit_width[ANS_MAX_ALPHABET_SIZE] = {};
-    // Use shortest possible Huffman code to encode `omit_pos` (see
-    // `kBitWidthLengths`). `bit_width` value at `omit_pos` should be the
-    // first of maximal values in the whole `bit_width` array, so it can be
-    // increased without changing that property
-    int omit_width = 10;
-    for (size_t i = 0; i < alphabet_size_; ++i) {
-      if (i != omit_pos_ && counts_[i] > 0) {
-        bit_width[i] = FloorLog2Nonzero<uint32_t>(counts_[i]) + 1;
-        omit_width = std::max(omit_width, bit_width[i] + int{i < omit_pos_});
-      }
+    for (size_t i = omit_pos_ + 1; i < alphabet_size_; ++i) {
+      after = std::max(after, static_cast<uint32_t>(counts_[i]));
     }
-    bit_width[omit_pos_] = static_cast<uint8_t>(omit_width);
+    const uint32_t omit_width = std::max<uint32_t>(
+        10,
+        FloorLog2Nonzero(std::max<uint32_t>(1, std::max(2 * before, after))) +
+            1);
 
     // The bit widths are encoded with a static Huffman code.
     // The last symbol is used as RLE sequence.
@@ -296,32 +318,47 @@ class ANSEncodingHistogram {
     };
     constexpr uint8_t kMinReps = 5;
     constexpr size_t rep = ANS_LOG_TAB_SIZE + 1;
-    // Encode count bit widths
-    for (size_t i = 0; i < alphabet_size_; ++i) {
-      writer->Write(kBitWidthLengths[bit_width[i]],
-                    kBitWidthSymbols[bit_width[i]]);
-      if (same[i] >= kMinReps) {
-        // Encode the RLE symbol and skip the repeated ones.
+    const uint32_t shift = method_ - 1;
+    auto visit_runs = [&](auto visit) {
+      for (size_t i = 0; i < alphabet_size_;) {
+        const size_t limit = i < omit_pos_    ? omit_pos_
+                             : i == omit_pos_ ? i + 1
+                                              : alphabet_size_;
+        size_t end = i + 1;
+        while (end < limit && counts_[end] == counts_[i]) ++end;
+        const uint32_t width = i == omit_pos_ ? omit_width
+                               : counts_[i]
+                                   ? FloorLog2Nonzero<uint32_t>(counts_[i]) + 1
+                                   : 0;
+        visit(i, end - i, width);
+        i = end;
+      }
+    };
+    auto write_precision = [&](size_t i, size_t run, uint32_t width) {
+      if (!shift || width < 2 || i == omit_pos_) return;
+      const uint32_t bits = GetPopulationCountPrecision(width - 1, shift);
+      const uint32_t drop = width - 1 - bits;
+      JXL_DASSERT((counts_[i] & ((1 << drop) - 1)) == 0);
+      const size_t value = (counts_[i] >> drop) - (1 << bits);
+      for (size_t n = run >= kMinReps ? 1 : run; n; --n) {
+        writer->Write(bits, value);
+      }
+    };
+    visit_runs([&](size_t i, size_t run, uint32_t width) {
+      for (size_t n = run >= kMinReps ? 1 : run; n; --n) {
+        writer->Write(kBitWidthLengths[width], kBitWidthSymbols[width]);
+      }
+      if (run >= kMinReps) {
         writer->Write(kBitWidthLengths[rep], kBitWidthSymbols[rep]);
-        StoreVarLenUint8(same[i] - kMinReps, writer);
-        i += same[i] - 1;
+        StoreVarLenUint8(run - kMinReps, writer);
       }
-    }
-    // Encode additional bits of accuracy
-    uint32_t shift = method_ - 1;
-    if (shift != 0) {  // otherwise `bitcount = 0`
-      for (size_t i = 0; i < alphabet_size_; ++i) {
-        if (bit_width[i] > 1 && i != omit_pos_) {
-          int bitcount = GetPopulationCountPrecision(bit_width[i] - 1, shift);
-          int drop_bits = bit_width[i] - 1 - bitcount;
-          JXL_DASSERT((counts_[i] & ((1 << drop_bits) - 1)) == 0);
-          writer->Write(bitcount, (counts_[i] >> drop_bits) - (1 << bitcount));
-        }
-        if (same[i] >= kMinReps) {
-          // Skip symbols encoded by RLE.
-          i += same[i] - 1;
-        }
+      // A size calculation can count the precision bits on the same pass.
+      if constexpr (std::is_same<Writer, SizeWriter>::value) {
+        write_precision(i, run, width);
       }
+    });
+    if constexpr (!std::is_same<Writer, SizeWriter>::value) {
+      if (shift) visit_runs(write_precision);
     }
     return true;
   }
@@ -374,6 +411,147 @@ class ANSEncodingHistogram {
     return ldexpf(histo.total_count * flat_bits, -31);
   }
 
+  // Positive integer allocation minimizing KL at full table precision.
+  // At a common price T/M, independently accept each symbol's marginal
+  // gains c*ln(j/(j-1)). Restore the exact budget with the best remaining
+  // increments or cheapest accepted decrements (arXiv:2605.00579).
+  // Generate round(2^64 * ln(j/(j-1))) without depending on the precision
+  // of long double. With d = 2*j-1 the log is 2*(1/d + 1/(3*d^3) + ...).
+  // Carry 32 guard bits through the series and round once at the end.
+  static uint64_t LogGainQ64(uint32_t j) {
+    using Words = std::array<uint32_t, 3>;  // Most significant word first.
+    auto divide = [](Words words, uint32_t divisor, uint64_t carry = 0) {
+      for (auto& word : words) {
+        const uint64_t value = (carry << 32) | word;
+        word = static_cast<uint32_t>(value / divisor);
+        carry = value % divisor;
+      }
+      return words;
+    };
+    const uint32_t d = 2 * j - 1;
+    Words power = divide({}, d, 2);  // 2/d in Q96.
+    uint64_t high = 0;
+    uint64_t low = uint64_t{1} << 31;  // Half a Q64 unit.
+    for (uint32_t odd = 1; power != Words{}; odd += 2) {
+      const Words term = divide(power, odd);
+      high += (uint64_t{term[0]} << 32) | term[1];
+      low += term[2];
+      power = divide(power, d * d);
+    }
+    return high + (low >> 32);
+  }
+
+  using WideCost = std::pair<uint32_t, uint64_t>;
+  static WideCost Marginal(uint32_t count, uint64_t log) {
+    const uint64_t lo = static_cast<uint32_t>(log) * uint64_t{count};
+    const uint64_t hi = (log >> 32) * count;
+    const uint64_t merged = lo + (hi << 32);
+    return {static_cast<uint32_t>((hi >> 32) + (merged < lo)), merged};
+  }
+
+  static uint32_t RequiredShift(uint32_t count) {
+    const uint32_t bits = FloorLog2Nonzero(count);
+    const uint32_t precision = bits - Num0BitsBelowLS1Bit_Nonzero(count);
+    return precision ? precision + ((ANS_LOG_TAB_SIZE - bits) >> 1) : 0;
+  }
+
+  uint32_t NormalizeKL(const Histogram& histo, double* marginal_price) {
+    static const std::array<double, ANS_TAB_SIZE + 1> gains = [] {
+      std::array<double, ANS_TAB_SIZE + 1> table{};
+      for (size_t j = 2; j < table.size(); ++j) {
+        table[j] = std::log1p(1.0 / (j - 1));
+      }
+      return table;
+    }();
+    constexpr double guard = 16 * std::numeric_limits<double>::epsilon();
+    const uint64_t total = histo.total_count;
+    const double price = static_cast<double>(total) / ANS_TAB_SIZE;
+    const double scale = 1.0 / price;
+    std::array<uint16_t, ANS_MAX_ALPHABET_SIZE> heap;
+    size_t active = 0;
+    int allocated = 0;
+    for (size_t i = 0; i < alphabet_size_; ++i) {
+      const auto c = static_cast<uint32_t>(histo.counts[i]);
+      if (c == 0) {
+        counts_[i] = 0;
+        continue;
+      }
+      heap[active++] = static_cast<uint16_t>(i);
+      int n = static_cast<int>(c * scale);
+      if (n == 0) {
+        n = 1;
+      } else {
+        const double gain = c * gains[n + 1];
+        if (std::abs(gain - price) <= price * guard) {
+          const WideCost exact_price(
+              static_cast<uint32_t>(total >> ANS_LOG_TAB_SIZE),
+              total << (64 - ANS_LOG_TAB_SIZE));
+          n += Marginal(c, LogGainQ64(n + 1)) > exact_price;
+        } else {
+          n += gain > price;
+        }
+      }
+      counts_[i] = n;
+      allocated += n;
+    }
+
+    if (allocated != ANS_TAB_SIZE) {
+      const bool add = allocated < ANS_TAB_SIZE;
+      const int step = add ? 1 : -1;
+      std::array<double, ANS_MAX_ALPHABET_SIZE> costs;
+      size_t size = 0;
+      for (size_t k = 0; k < active; ++k) {
+        const size_t i = heap[k];
+        if (!add && counts_[i] == 1) continue;
+        heap[size++] = static_cast<uint16_t>(i);
+        costs[i] = histo.counts[i] * gains[counts_[i] + add];
+      }
+      auto less = [&](size_t i, size_t j) {
+        const double diff = costs[i] - costs[j];
+        if (std::abs(diff) > guard * std::max(costs[i], costs[j])) {
+          return add ? diff < 0 : diff > 0;
+        }
+        if (counts_[i] == counts_[j] && histo.counts[i] == histo.counts[j]) {
+          return add ? i < j : i > j;
+        }
+        const auto a = Marginal(histo.counts[i], LogGainQ64(counts_[i] + add));
+        const auto b = Marginal(histo.counts[j], LogGainQ64(counts_[j] + add));
+        if (a == b) return add ? i < j : i > j;
+        return add ? a < b : a > b;
+      };
+      std::make_heap(heap.begin(), heap.begin() + size, less);
+      do {
+        std::pop_heap(heap.begin(), heap.begin() + size, less);
+        const size_t i = heap[--size];
+        counts_[i] += step;
+        allocated += step;
+        if (allocated == ANS_TAB_SIZE) break;
+        if (add || counts_[i] > 1) {
+          costs[i] = histo.counts[i] * gains[counts_[i] + add];
+          ++size;
+          std::push_heap(heap.begin(), heap.begin() + size, less);
+        }
+      } while (true);
+    }
+
+    const auto end = counts_.begin() + alphabet_size_;
+    omit_pos_ = std::max_element(counts_.begin(), end) - counts_.begin();
+    // Use the largest excluded gain as the common price when projecting
+    // this allocation onto JPEG XL's coarser frequency grids.
+    double cutoff = 0;
+    uint32_t min_shift = 0;
+    for (size_t i = 0; i < alphabet_size_; ++i) {
+      if (counts_[i] == 0) continue;
+      cutoff = std::max(cutoff, histo.counts[i] * gains[counts_[i] + 1]);
+      if (i == omit_pos_) continue;
+      min_shift = std::max(min_shift, RequiredShift(counts_[i]));
+    }
+    // Units match CountsEntropy::delta_lg2.
+    *marginal_price =
+        std::ldexp(cutoff / (std::log(2.0) * ANS_LOG_TAB_SIZE), 31);
+    return min_shift;
+  }
+
   struct CountsEntropy {
     ANSHistBin count : 16;     // allowed value of counts in a histogram bin
     ANSHistBin step_log : 16;  // log2 of increase step size (can use 5 bits)
@@ -405,7 +583,7 @@ class ANSEncodingHistogram {
   // We are growing/reducing histogram step by step trying to maximize total
   // entropy i.e. sum of `freq[n] * log[counts[n]]` with a given sum of
   // `counts[n]` chosen from `allowed_counts[shift]`. This sum is balanced by
-  // the `counts[omit_pos_]` in the highest bin of histogram. We start from
+  // the count in the chosen remainder bin. We start from
   // close to correct solution and each time a step with maximum entropy
   // increase per unit of bin change is chosen. This greedy scheme is not
   // guaranteed to achieve the global maximum, but cannot produce invalid
@@ -413,14 +591,16 @@ class ANSEncodingHistogram {
   // arithmetic is integer besides initial approximation. Sum of `freq` and each
   // of `lg2[counts]` are supposed to be limited to `int32_t` range, so that the
   // sum of their products should not exceed `int64_t`.
-  bool RebalanceHistogram(const Histogram& histo) {
+  bool RebalanceHistogram(const Histogram& histo,
+                          const std::vector<ANSHistBin>& kl_counts,
+                          double marginal_price, size_t remainder_pos) {
     constexpr ANSHistBin table_size = ANS_TAB_SIZE;
     uint32_t shift = method_ - 1;
 
     struct EntropyDelta {
-      ANSHistBin freq;   // initial count
-      size_t count_ind;  // index of current bin value in `allowed_counts`
-      size_t bin_ind;    // index of current bin in `counts`
+      ANSHistBin freq;     // initial count
+      uint16_t count_ind;  // index of current bin value in `allowed_counts`
+      uint16_t bin_ind;    // index of current bin in `counts`
     };
     // Penalties corresponding to different step sizes - entropy decrease in
     // balancing bin, step of size (1 << ANS_LOG_TAB_SIZE - 1) is not possible
@@ -441,56 +621,48 @@ class ANSEncodingHistogram {
       return a.freq * int64_t{ac[a.count_ind + 1].delta_lg2} -
              balance_dec[ac[a.count_ind + 1].step_log];
     };
-    // Compare steps by entropy increase per unit of histogram bin change.
-    // Truncation is OK here, accuracy is anyway better than float
-    const auto IncLess = [&](const EntropyDelta& a, const EntropyDelta& b) {
-      return delta_entropy_inc(a) >> ac[a.count_ind].step_log <
-             delta_entropy_inc(b) >> ac[b.count_ind].step_log;
-    };
-    const auto DecLess = [&](const EntropyDelta& a, const EntropyDelta& b) {
-      return delta_entropy_dec(a) >> ac[a.count_ind + 1].step_log <
-             delta_entropy_dec(b) >> ac[b.count_ind + 1].step_log;
-    };
-    // Vector of adjustable bins from `allowed_counts`
-    std::vector<EntropyDelta> bins;
-    bins.reserve(256);
-
-    double norm = double{table_size} / histo.total_count;
-
-    size_t remainder_pos = 0;  // highest balancing bin in the histogram
-    int64_t max_freq = 0;
-    ANSHistBin rest = table_size;  // reserve of histogram counts to distribute
+    std::array<EntropyDelta, ANS_MAX_ALPHABET_SIZE> bins;
+    size_t num_bins = 0;
+    const int64_t balance_freq = histo.counts[remainder_pos];
+    ANSHistBin rest = table_size;
+    // Leave the balancing bin at least half its unconstrained allocation.
+    // On coarse grids many bins can round up in the same direction.
+    ANSHistBin round_up_budget = kl_counts[remainder_pos] / 2;
     for (size_t n = 0; n < alphabet_size_; ++n) {
       ANSHistBin freq = histo.counts[n];
-      if (freq > max_freq) {
-        remainder_pos = n;
-        max_freq = freq;
+
+      // Compare the average gain of crossing the next legal grid step
+      // against the same price used for every symbol. The omitted bin
+      // absorbs the residual and the existing legal-step search refines it.
+      ANSHistBin count = kl_counts[n];
+      if (count > 1) {
+        const auto step = ANSHistBin{1} << SmallestIncrementLog(count, shift);
+        const auto lower = count & ~(step - 1);
+        if (lower != count) {
+          const auto& entry = ac[ai[lower]];
+          count = lower;
+          const auto extra = lower + step - kl_counts[n];
+          if (n != remainder_pos && extra <= round_up_budget &&
+              freq * static_cast<double>(entry.delta_lg2) >
+                  marginal_price * step) {
+            count += step;
+            round_up_budget -= extra;
+          }
+        }
       }
-
-      double target = freq * norm;  // rounding
-      // Keep zeros and clamp nonzero freq counts to [1, table_size)
-      ANSHistBin count = std::max<ANSHistBin>(round(target), freq > 0);
-      count = std::min<ANSHistBin>(count, table_size - 1);
-      uint32_t step_log = SmallestIncrementLog(count, shift);
-      ANSHistBin inc = 1 << step_log;
-      count &= ~(inc - 1);
-
       counts_[n] = count;
       rest -= count;
-      if (target > 1.0) {
-        bins.push_back({freq, ai[count], n});
+      if (n != remainder_pos &&
+          freq * uint64_t{ANS_TAB_SIZE} > histo.total_count) {
+        bins[num_bins++] = {freq, ai[count], static_cast<uint16_t>(n)};
       }
     }
 
-    // Delete the highest balancing bin from adjustable by `allowed_counts`
-    bins.erase(std::find_if(
-        bins.begin(), bins.end(),
-        [&](const EntropyDelta& a) { return a.bin_ind == remainder_pos; }));
     // From now on `rest` is the height of balancing bin,
     // here it can be negative, but will be tracted into positive domain later
     rest += counts_[remainder_pos];
 
-    if (!bins.empty()) {
+    if (num_bins != 0) {
       const uint32_t max_log = ac[1].step_log;
       while (true) {
         // Update balancing bin penalties setting guards and tractors
@@ -504,11 +676,11 @@ class ANSEncodingHistogram {
             // `rest` is OK, put guards against non-possible steps
             balance_inc[log] =
                 rest > delta  // possible step
-                    ? max_freq * int64_t{lg2[rest] - lg2[rest - delta]}
+                    ? balance_freq * int64_t{lg2[rest] - lg2[rest - delta]}
                     : std::numeric_limits<int64_t>::max();  // forbidden
             balance_dec[log] =
                 rest + delta < table_size  // possible step
-                    ? max_freq * int64_t{lg2[rest + delta] - lg2[rest]}
+                    ? balance_freq * int64_t{lg2[rest + delta] - lg2[rest]}
                     : 0;  // forbidden
           } else {
             // Tract negative or zero `rest` into positive:
@@ -518,25 +690,35 @@ class ANSEncodingHistogram {
             balance_dec[log] = std::numeric_limits<int64_t>::max();
           }
         }
-        // Try to increase entropy
-        auto best_bin_inc = std::max_element(bins.begin(), bins.end(), IncLess);
-        if (delta_entropy_inc(*best_bin_inc) > 0) {
-          // Grow the bin with the best histogram entropy increase
-          rest -= 1 << ac[best_bin_inc->count_ind--].step_log;
+        // Cache the winning score; recomputing it for each comparison
+        // repeats the same table lookups and multiplications.
+        auto best_step = [&](auto delta, size_t offset) {
+          auto score_of = [&](const EntropyDelta& bin) {
+            return delta(bin) >> ac[bin.count_ind + offset].step_log;
+          };
+          size_t best = 0;
+          int64_t score = score_of(bins[0]);
+          for (size_t i = 1; i < num_bins; ++i) {
+            const int64_t candidate = score_of(bins[i]);
+            if (offset ? candidate < score : candidate > score) {
+              score = candidate;
+              best = i;
+            }
+          }
+          return best;
+        };
+        auto& inc = bins[best_step(delta_entropy_inc, 0)];
+        if (delta_entropy_inc(inc) > 0) {
+          rest -= 1 << ac[inc.count_ind--].step_log;
         } else {
-          // This still implies that entropy is strictly increasing each step
-          // (or `rest` is tracted into positive domain), so we cannot loop
-          // infinitely
-          auto best_bin_dec =
-              std::min_element(bins.begin(), bins.end(), DecLess);
-          // Break if no reverse steps can grow entropy (or valid)
-          if (delta_entropy_dec(*best_bin_dec) >= 0) break;
-          // Decrease the bin with the best histogram entropy increase
-          rest += 1 << ac[++best_bin_dec->count_ind].step_log;
+          auto& dec = bins[best_step(delta_entropy_dec, 1)];
+          if (delta_entropy_dec(dec) >= 0) break;
+          rest += 1 << ac[++dec.count_ind].step_log;
         }
       }
-      // Set counts besides the balancing bin
-      for (auto& a : bins) counts_[a.bin_ind] = ac[a.count_ind].count;
+      for (size_t i = 0; i < num_bins; ++i) {
+        counts_[bins[i].bin_ind] = ac[bins[i].count_ind].count;
+      }
 
       // The scheme works fine if we have room to grow `bit_width` of balancing
       // bin, otherwise we need to put balancing bin to the first bin of 12 bit
@@ -672,7 +854,8 @@ StatusOr<size_t> EntropyEncodingData::BuildAndStoreANSEncodingData(
   }
   JXL_ASSIGN_OR_RETURN(
       ANSEncodingHistogram normalized,
-      ANSEncodingHistogram::ComputeBest(histogram, ans_histogram_strategy));
+      ANSEncodingHistogram::ComputeBest(histogram, ans_histogram_strategy,
+                                        /*final_table=*/true));
 
   // TODO(eustas): fix: 2KiB on stack
   AliasTable::Entry a[ANS_MAX_ALPHABET_SIZE];
