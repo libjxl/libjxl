@@ -868,7 +868,7 @@ SerializationStatus JXL_NOINLINE DoEncodeScan(const JPEGData& jpg,
               ++ss.extra_zero_runs_pos;
               ss.next_extra_zero_run_index = get_next_extra_zero_run_index();
             }
-            const coeff_t* coeffs = &c.coeffs[block_idx << 6];
+            const coeff_t* coeffs = c.CoeffsData() + (block_idx << 6);
             bool ok;
             if (kMode == 0) {
               ok = EncodeDCTBlockSequential(coeffs, dc_huff, ac_huff,

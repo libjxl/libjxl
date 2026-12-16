@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "lib/jxl/base/status.h"
@@ -18,6 +19,7 @@
 #include "lib/jxl/field_encodings.h"
 #include "lib/jxl/fields.h"
 #include "lib/jxl/frame_dimensions.h"
+#include "lib/jxl/memory_manager_internal.h"
 
 namespace jxl {
 namespace jpeg {
@@ -152,8 +154,20 @@ struct JPEGComponent {
   uint32_t width_in_blocks;
   uint32_t height_in_blocks;
   // The DCT coefficients of this component, laid out block-by-block, divided
-  // through the quantization matrix values.
+  // through the quantization matrix values. The encoder stores them in coeffs,
+  // the decoder in managed_coeffs, which it allocates through its memory
+  // manager. CoeffsData() refers to whichever of the two holds them.
   std::vector<coeff_t> coeffs;
+  // A shared_ptr keeps JPEGData copyable for ImageBundle::Copy, and the copies
+  // share the buffer.
+  std::shared_ptr<AlignedMemory> managed_coeffs;
+
+  coeff_t* CoeffsData() {
+    return managed_coeffs ? managed_coeffs->address<coeff_t>() : coeffs.data();
+  }
+  const coeff_t* CoeffsData() const {
+    return managed_coeffs ? managed_coeffs->address<coeff_t>() : coeffs.data();
+  }
 };
 
 enum class AppMarkerType : uint32_t {

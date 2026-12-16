@@ -912,7 +912,7 @@ Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
             &shared.raw_quant_field);
 
   auto jpeg_row = [&](size_t c, size_t y) {
-    return jpeg_data.components[jpeg_c_map[c]].coeffs.data() +
+    return jpeg_data.components[jpeg_c_map[c]].CoeffsData() +
            jpeg_data.components[jpeg_c_map[c]].width_in_blocks * kDCTBlockSize *
                y;
   };

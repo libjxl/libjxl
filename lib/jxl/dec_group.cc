@@ -302,7 +302,7 @@ Status DecodeGroupImpl(const FrameHeader& frame_header,
       if (jpeg_data) {
         auto& component = jpeg_data->components[jpeg_c_map[c]];
         jpeg_row[c] =
-            component.coeffs.data() +
+            component.CoeffsData() +
             (component.width_in_blocks * (r[c].y0() + sby[c]) + r[c].x0()) *
                 kDCTBlockSize;
       }
