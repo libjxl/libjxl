@@ -784,6 +784,390 @@ TEST(CodecTest, DecodeTruncatedPNGLeavesMissingRowsZero) {
   }
 }
 
+// Minimal PNG / APNG writer for the APNG decoder tests below. Chunks get valid
+// CRCs and the image data is kept in a stored (uncompressed) deflate block, so
+// every sample of every frame is spelled out by the test.
+void AppendBE32(uint32_t value, std::vector<uint8_t>* out) {
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    out->push_back(static_cast<uint8_t>(value >> shift));
+  }
+}
+
+void AppendChunk(const char* type, const std::vector<uint8_t>& payload,
+                 std::vector<uint8_t>* png) {
+  AppendBE32(static_cast<uint32_t>(payload.size()), png);
+  const size_t crc_start = png->size();
+  png->insert(png->end(), type, type + 4);
+  png->insert(png->end(), payload.begin(), payload.end());
+  uint32_t crc = 0xFFFFFFFF;
+  for (size_t i = crc_start; i < png->size(); ++i) {
+    crc ^= (*png)[i];
+    for (int bit = 0; bit < 8; ++bit) {
+      crc = (crc >> 1) ^ (0xEDB88320 & (0 - (crc & 1)));
+    }
+  }
+  AppendBE32(crc ^ 0xFFFFFFFF, png);
+}
+
+std::vector<uint8_t> Ramp(uint8_t first, size_t count) {
+  std::vector<uint8_t> ramp(count);
+  for (size_t i = 0; i < count; ++i) ramp[i] = static_cast<uint8_t>(first + i);
+  return ramp;
+}
+
+// zlib stream of 8-bit grayscale rows of `xsize` samples, filter type "None".
+std::vector<uint8_t> GrayZlib(size_t xsize,
+                              const std::vector<uint8_t>& samples) {
+  std::vector<uint8_t> raw;
+  for (size_t y = 0; y * xsize < samples.size(); ++y) {
+    raw.push_back(0);
+    raw.insert(raw.end(), samples.begin() + y * xsize,
+               samples.begin() + (y + 1) * xsize);
+  }
+  // zlib header, then one final stored block: LEN and NLEN (little endian),
+  // the data, and the Adler-32 of the data.
+  const uint16_t len = static_cast<uint16_t>(raw.size());
+  const uint16_t nlen = static_cast<uint16_t>(~len);
+  std::vector<uint8_t> zlib = {0x78, 0x01, 0x01};
+  for (uint16_t v : {len, nlen}) {
+    zlib.push_back(static_cast<uint8_t>(v & 0xFF));
+    zlib.push_back(static_cast<uint8_t>(v >> 8));
+  }
+  zlib.insert(zlib.end(), raw.begin(), raw.end());
+  uint32_t a = 1;
+  uint32_t b = 0;
+  for (uint8_t c : raw) {
+    a = (a + c) % 65521;
+    b = (b + a) % 65521;
+  }
+  AppendBE32((b << 16) | a, &zlib);
+  return zlib;
+}
+
+// Signature and IHDR of an 8-bit grayscale, non-interlaced PNG.
+std::vector<uint8_t> GrayPngStart(uint32_t xsize, uint32_t ysize) {
+  std::vector<uint8_t> png = {137, 'P', 'N', 'G', '\r', '\n', 26, '\n'};
+  std::vector<uint8_t> ihdr;
+  AppendBE32(xsize, &ihdr);
+  AppendBE32(ysize, &ihdr);
+  ihdr.insert(ihdr.end(), {8, 0, 0, 0, 0});
+  AppendChunk("IHDR", ihdr, &png);
+  return png;
+}
+
+struct TestChunk {
+  const char* type;
+  std::vector<uint8_t> payload;
+};
+
+// 1x1 grayscale PNG with `chunks` placed before its IDAT.
+std::vector<uint8_t> GrayPng(const std::vector<TestChunk>& chunks) {
+  std::vector<uint8_t> png = GrayPngStart(1, 1);
+  for (const TestChunk& chunk : chunks) {
+    AppendChunk(chunk.type, chunk.payload, &png);
+  }
+  AppendChunk("IDAT", GrayZlib(1, {128}), &png);
+  AppendChunk("IEND", {}, &png);
+  return png;
+}
+
+constexpr uint8_t kDisposeNone = 0;
+constexpr uint8_t kDisposeBackground = 1;
+constexpr uint8_t kBlendSource = 0;
+constexpr uint8_t kBlendOver = 1;
+
+struct TestFrame {
+  uint32_t x0;
+  uint32_t y0;
+  uint32_t xsize;
+  uint32_t ysize;
+  uint8_t delay;  // In 1/10 s.
+  uint8_t dispose_op;
+  uint8_t blend_op;
+  std::vector<uint8_t> samples;
+};
+
+std::vector<uint8_t> FctlPayload(uint32_t sequence, const TestFrame& frame) {
+  std::vector<uint8_t> fctl;
+  for (uint32_t v : {sequence, frame.xsize, frame.ysize, frame.x0, frame.y0}) {
+    AppendBE32(v, &fctl);
+  }
+  fctl.insert(fctl.end(),
+              {0, frame.delay, 0, 10, frame.dispose_op, frame.blend_op});
+  return fctl;
+}
+
+// Grayscale APNG; `frames[0]` is the default image and covers the canvas.
+std::vector<uint8_t> GrayApng(uint32_t xsize, uint32_t ysize,
+                              const std::vector<TestFrame>& frames) {
+  std::vector<uint8_t> png = GrayPngStart(xsize, ysize);
+  std::vector<uint8_t> actl;
+  AppendBE32(static_cast<uint32_t>(frames.size()), &actl);
+  AppendBE32(0, &actl);  // Loop forever.
+  AppendChunk("acTL", actl, &png);
+  uint32_t sequence = 0;
+  for (size_t i = 0; i < frames.size(); ++i) {
+    AppendChunk("fcTL", FctlPayload(sequence++, frames[i]), &png);
+    const std::vector<uint8_t> data =
+        GrayZlib(frames[i].xsize, frames[i].samples);
+    if (i == 0) {
+      AppendChunk("IDAT", data, &png);
+    } else {
+      std::vector<uint8_t> fdat;
+      AppendBE32(sequence++, &fdat);
+      fdat.insert(fdat.end(), data.begin(), data.end());
+      AppendChunk("fdAT", fdat, &png);
+    }
+  }
+  AppendChunk("IEND", {}, &png);
+  return png;
+}
+
+std::vector<uint8_t> FrameSamples(const PackedFrame& frame) {
+  const auto* pixels = static_cast<const uint8_t*>(frame.color.pixels());
+  return std::vector<uint8_t>(pixels, pixels + frame.color.pixels_size);
+}
+
+// Exercises fcTL / fdAT parsing, the per-frame IHDR patching and both
+// composition paths that copy or clear pixel rows.
+TEST(CodecTest, APNGDecodeComposesSubRectFrames) {
+  if (!CanDecode(Codec::kPNG)) {
+    fprintf(stderr, "Skipping test because of missing codec support.\n");
+    return;
+  }
+  // Frame 2 lies inside frame 1, which is disposed to the background, so it
+  // is padded to the rect of frame 1. Frame 3 only overlaps the disposed
+  // frame 2, so a blank placeholder clears frame 2 first.
+  const std::vector<TestFrame> frames = {
+      {0, 0, 4, 4, 1, kDisposeNone, kBlendSource, Ramp(1, 16)},
+      {0, 0, 4, 4, 2, kDisposeBackground, kBlendSource, Ramp(101, 16)},
+      {1, 1, 2, 2, 3, kDisposeBackground, kBlendOver, Ramp(201, 4)},
+      {2, 2, 2, 2, 4, kDisposeNone, kBlendOver, Ramp(211, 4)},
+  };
+  const std::vector<uint8_t> apng = GrayApng(4, 4, frames);
+  PackedPixelFile ppf;
+  ASSERT_TRUE(DecodeBytes(Bytes(apng), ColorHints(), &ppf));
+  EXPECT_EQ(ppf.info.xsize, 4u);
+  EXPECT_EQ(ppf.info.ysize, 4u);
+  EXPECT_TRUE(ppf.info.have_animation);
+  ASSERT_EQ(ppf.frames.size(), 5u);
+
+  const std::vector<uint8_t> padded = {0, 0,   0,   0, 0, 201, 202, 0,
+                                       0, 203, 204, 0, 0, 0,   0,   0};
+  const std::vector<uint8_t> expected_samples[] = {
+      Ramp(1, 16), Ramp(101, 16), padded, std::vector<uint8_t>(4, 0),
+      Ramp(211, 4)};
+  const uint32_t expected_rect[][4] = {
+      {0, 0, 4, 4}, {0, 0, 4, 4}, {0, 0, 4, 4}, {1, 1, 2, 2}, {2, 2, 2, 2}};
+  const uint32_t expected_duration[] = {100, 200, 300, 0, 400};
+  const JxlBlendMode expected_blend[] = {JXL_BLEND_REPLACE, JXL_BLEND_REPLACE,
+                                         JXL_BLEND_REPLACE, JXL_BLEND_REPLACE,
+                                         JXL_BLEND_BLEND};
+  for (size_t i = 0; i < ppf.frames.size(); ++i) {
+    const JxlFrameHeader& header = ppf.frames[i].frame_info;
+    const JxlLayerInfo& layer = header.layer_info;
+    EXPECT_EQ(FrameSamples(ppf.frames[i]), expected_samples[i]) << i;
+    EXPECT_EQ(static_cast<uint32_t>(layer.crop_x0), expected_rect[i][0]) << i;
+    EXPECT_EQ(static_cast<uint32_t>(layer.crop_y0), expected_rect[i][1]) << i;
+    EXPECT_EQ(layer.xsize, expected_rect[i][2]) << i;
+    EXPECT_EQ(layer.ysize, expected_rect[i][3]) << i;
+    EXPECT_EQ(layer.have_crop, i < 3 ? JXL_FALSE : JXL_TRUE) << i;
+    EXPECT_EQ(layer.blend_info.blendmode, expected_blend[i]) << i;
+    EXPECT_EQ(header.duration, expected_duration[i]) << i;
+    EXPECT_EQ(header.is_last, i == 4 ? JXL_TRUE : JXL_FALSE) << i;
+  }
+}
+
+// Text chunk body of a raw profile, as written by the PNG encoder:
+// "\n<type>\n<count>", hex digits in lines of up to 72, then "\n".
+std::string RawProfileText(const char* type, const std::vector<uint8_t>& bytes,
+                           size_t count) {
+  char header[32];
+  snprintf(header, sizeof(header), "\n%s\n%8u", type,
+           static_cast<unsigned>(count));
+  std::string text = header;
+  const char kHexDigits[] = "0123456789abcdef";
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    if (i % 36 == 0) text += '\n';
+    text += kHexDigits[bytes[i] >> 4];
+    text += kHexDigits[bytes[i] & 15];
+  }
+  return text + "\n";
+}
+
+std::vector<uint8_t> TextPayload(const std::string& key,
+                                 const std::string& text) {
+  std::vector<uint8_t> payload(key.begin(), key.end());
+  payload.push_back(0);
+  payload.insert(payload.end(), text.begin(), text.end());
+  return payload;
+}
+
+TEST(CodecTest, APNGDecodeMetadataChunks) {
+  if (!CanDecode(Codec::kPNG)) {
+    fprintf(stderr, "Skipping test because of missing codec support.\n");
+    return;
+  }
+  const std::vector<uint8_t> exif = Ramp(0x40, 10);
+  // 40 bytes take two lines of the hex encoding.
+  const std::vector<uint8_t> xmp = Ramp(0x20, 40);
+  {
+    std::vector<uint8_t> chrm;
+    for (uint32_t v : {31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000}) {
+      AppendBE32(v, &chrm);
+    }
+    std::vector<uint8_t> gama;
+    AppendBE32(45455, &gama);
+    const std::vector<uint8_t> png = GrayPng(
+        {{"cHRM", chrm},
+         {"gAMA", gama},
+         {"eXIf", exif},
+         {"tEXt", TextPayload("Raw profile type xmp",
+                              RawProfileText("xmp", xmp, xmp.size()))}});
+    PackedPixelFile ppf;
+    ASSERT_TRUE(DecodeBytes(Bytes(png), ColorHints(), &ppf));
+    EXPECT_EQ(ppf.metadata.exif, exif);
+    EXPECT_EQ(ppf.metadata.xmp, xmp);
+    const JxlColorEncoding& c = ppf.color_encoding;
+    EXPECT_EQ(c.transfer_function, JXL_TRANSFER_FUNCTION_GAMMA);
+    EXPECT_DOUBLE_EQ(c.gamma, 45455 * 1E-5);
+    EXPECT_EQ(c.white_point, JXL_WHITE_POINT_CUSTOM);
+    EXPECT_DOUBLE_EQ(c.white_point_xy[0], 31270 * 1E-5);
+    EXPECT_DOUBLE_EQ(c.white_point_xy[1], 32900 * 1E-5);
+    EXPECT_EQ(c.primaries, JXL_PRIMARIES_CUSTOM);
+    EXPECT_DOUBLE_EQ(c.primaries_red_xy[0], 64000 * 1E-5);
+    EXPECT_DOUBLE_EQ(c.primaries_red_xy[1], 33000 * 1E-5);
+    EXPECT_DOUBLE_EQ(c.primaries_green_xy[0], 30000 * 1E-5);
+    EXPECT_DOUBLE_EQ(c.primaries_green_xy[1], 60000 * 1E-5);
+    EXPECT_DOUBLE_EQ(c.primaries_blue_xy[0], 15000 * 1E-5);
+    EXPECT_DOUBLE_EQ(c.primaries_blue_xy[1], 6000 * 1E-5);
+  }
+  {
+    // cICP for BT.2100 PQ keeps the cLLi intensity target (MaxCLL is stored
+    // in units of 0.0001 cd/m^2). A raw "exif" profile loses its "Exif\0\0"
+    // prefix.
+    std::vector<uint8_t> clli;
+    AppendBE32(4000 * 10000, &clli);
+    AppendBE32(0, &clli);
+    std::vector<uint8_t> raw_exif = {'E', 'x', 'i', 'f', 0, 0};
+    raw_exif.insert(raw_exif.end(), exif.begin(), exif.end());
+    const std::vector<uint8_t> png = GrayPng(
+        {{"cICP", {9, 16, 0, 1}},
+         {"cLLi", clli},
+         {"tEXt",
+          TextPayload("Raw profile type exif",
+                      RawProfileText("exif", raw_exif, raw_exif.size()))}});
+    PackedPixelFile ppf;
+    ASSERT_TRUE(DecodeBytes(Bytes(png), ColorHints(), &ppf));
+    EXPECT_EQ(ppf.color_encoding.primaries, JXL_PRIMARIES_2100);
+    EXPECT_EQ(ppf.color_encoding.transfer_function, JXL_TRANSFER_FUNCTION_PQ);
+    EXPECT_EQ(ppf.info.intensity_target, 4000.f);
+    EXPECT_EQ(ppf.metadata.exif, exif);
+  }
+}
+
+#if (!JXL_CRASH_ON_ERROR)
+TEST(CodecTest, APNGRejectsMalformedChunks) {
+  if (!CanDecode(Codec::kPNG)) {
+    fprintf(stderr, "Skipping test because of missing codec support.\n");
+    return;
+  }
+  const auto decodes = [](const std::vector<uint8_t>& png) -> bool {
+    PackedPixelFile ppf;
+    return static_cast<bool>(DecodeBytes(Bytes(png), ColorHints(), &ppf));
+  };
+  const std::vector<TestFrame> frames = {
+      {0, 0, 2, 2, 1, kDisposeNone, kBlendSource, Ramp(1, 4)},
+      {1, 1, 1, 1, 1, kDisposeNone, kBlendSource, Ramp(5, 1)},
+  };
+  const TestFrame& full = frames[0];
+  const TestFrame& corner = frames[1];
+  // 2x2 APNG whose second frame is built from the given fcTL / fdAT.
+  const auto apng =
+      [&full](const std::vector<uint8_t>& fctl,
+              const std::vector<uint8_t>& fdat) -> std::vector<uint8_t> {
+    std::vector<uint8_t> png = GrayPngStart(2, 2);
+    AppendChunk("acTL", {0, 0, 0, 2, 0, 0, 0, 0}, &png);
+    AppendChunk("fcTL", FctlPayload(0, full), &png);
+    AppendChunk("IDAT", GrayZlib(2, full.samples), &png);
+    AppendChunk("fcTL", fctl, &png);
+    AppendChunk("fdAT", fdat, &png);
+    AppendChunk("IEND", {}, &png);
+    return png;
+  };
+  const std::vector<uint8_t> fctl = FctlPayload(1, corner);
+  std::vector<uint8_t> fdat = {0, 0, 0, 2};
+  const std::vector<uint8_t> corner_data = GrayZlib(1, corner.samples);
+  fdat.insert(fdat.end(), corner_data.begin(), corner_data.end());
+  const std::vector<uint8_t> valid = apng(fctl, fdat);
+  ASSERT_TRUE(decodes(valid));
+
+  // Cut anywhere inside the last chunk.
+  for (size_t cut = 1; cut < 12; ++cut) {
+    EXPECT_FALSE(
+        decodes(std::vector<uint8_t>(valid.begin(), valid.end() - cut)))
+        << cut;
+  }
+  // Chunk length past the end of the input, or over the 1 GiB limit.
+  for (uint32_t length : {1u, 0x40000001u, 0xFFFFFFFFu}) {
+    std::vector<uint8_t> png = valid;
+    StoreBE32(length, &png[png.size() - 12]);
+    EXPECT_FALSE(decodes(png)) << length;
+  }
+  std::vector<uint8_t> trailing = valid;
+  trailing.push_back(0);
+  EXPECT_FALSE(decodes(trailing));
+
+  // fdAT shorter than its sequence number; fcTL of the wrong size; frame
+  // outside of the canvas.
+  EXPECT_FALSE(decodes(apng(fctl, {0, 0, 2})));
+  EXPECT_FALSE(
+      decodes(apng(std::vector<uint8_t>(fctl.begin(), fctl.end() - 1), fdat)));
+  std::vector<uint8_t> long_fctl = fctl;
+  long_fctl.push_back(0);
+  EXPECT_FALSE(decodes(apng(long_fctl, fdat)));
+  TestFrame outside = corner;
+  outside.x0 = 2;
+  EXPECT_FALSE(decodes(apng(FctlPayload(1, outside), fdat)));
+
+  // IHDR of the wrong size.
+  std::vector<uint8_t> short_ihdr = {137, 'P', 'N', 'G', '\r', '\n', 26, '\n'};
+  AppendChunk("IHDR", {0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0}, &short_ihdr);
+  AppendChunk("IDAT", GrayZlib(1, {128}), &short_ihdr);
+  AppendChunk("IEND", {}, &short_ihdr);
+  EXPECT_FALSE(decodes(short_ihdr));
+}
+
+// Malformed hex-encoded profiles are skipped: the image still decodes and no
+// partial metadata is kept.
+TEST(CodecTest, APNGIgnoresMalformedRawProfiles) {
+  if (!CanDecode(Codec::kPNG)) {
+    fprintf(stderr, "Skipping test because of missing codec support.\n");
+    return;
+  }
+  const std::vector<uint8_t> exif = Ramp(0x41, 40);
+  const std::string good = RawProfileText("exif", exif, exif.size());
+  std::string bad_digit = good;
+  bad_digit[bad_digit.size() - 2] = 'g';
+  const std::string bad_texts[] = {
+      good.substr(1),                    // No leading newline.
+      good.substr(0, good.size() - 1),   // No final newline.
+      good + "0",                        // Trailing digit.
+      bad_digit,                         // Not a hex digit.
+      RawProfileText("exif", exif, 41),  // Count above the encoded bytes.
+      RawProfileText("exif", exif, 39),  // Count below the encoded bytes.
+      "\nexif\n123456789\n",             // Count with more than 8 digits.
+  };
+  for (const std::string& text : bad_texts) {
+    const std::vector<uint8_t> png =
+        GrayPng({{"tEXt", TextPayload("Raw profile type exif", text)}});
+    PackedPixelFile ppf;
+    ASSERT_TRUE(DecodeBytes(Bytes(png), ColorHints(), &ppf)) << text;
+    EXPECT_TRUE(ppf.metadata.exif.empty()) << text;
+  }
+}
+#endif
+
 // Frame names are arbitrary bytes from the codestream. The NumPy metadata
 // writer must produce valid JSON for them: a raw '"' in a name used to
 // terminate the JSON string early, which both broke parsing and allowed a

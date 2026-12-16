@@ -67,8 +67,8 @@ Status DecodeImageAPNG(const Span<const uint8_t> bytes,
 #include <array>
 #include <atomic>
 #include <csetjmp>
+#include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -90,6 +90,35 @@ constexpr std::array<uint8_t, 8> kPngSignature = {137,  'P',  'N', 'G',
 
 // Returns floating-point value from the PNG encoding (times 10^5).
 double F64FromU32(const uint32_t x) { return static_cast<int32_t>(x) * 1E-5; }
+
+// Bounds-checked accessors for the fixed-offset big-endian fields of PNG
+// chunks: the whole field must lie inside `data`, otherwise they fail instead
+// of touching memory outside of it.
+StatusOr<uint32_t> LoadBE16At(const Bytes data, const size_t offset) {
+  JXL_ASSIGN_OR_RETURN(const Bytes field, data.subspan(offset, 2));
+  return LoadBE16(field.data());
+}
+
+StatusOr<uint32_t> LoadBE32At(const Bytes data, const size_t offset) {
+  JXL_ASSIGN_OR_RETURN(const Bytes field, data.subspan(offset, 4));
+  return LoadBE32(field.data());
+}
+
+Status StoreBE32At(const Span<uint8_t> data, const size_t offset,
+                   const uint32_t value) {
+  JXL_ASSIGN_OR_RETURN(const Span<uint8_t> field, data.subspan(offset, 4));
+  StoreBE32(value, field.data());
+  return true;
+}
+
+// Stores a CIE xy pair into one of the `double[2]` fields of
+// JxlColorEncoding, indexing through a Span that takes its extent from the
+// array type.
+void SetXy(double (&field)[2], const double x, const double y) {
+  const Span<double> xy(field);
+  xy[0] = x;
+  xy[1] = y;
+}
 
 /** Extract information from 'sRGB' chunk. */
 Status DecodeSrgbChunk(const Bytes payload, JxlColorEncoding* color_encoding) {
@@ -122,47 +151,33 @@ Status DecodeCicpChunk(const Bytes payload, JxlColorEncoding* color_encoding) {
   } else if (payload[0] == 4) {
     // Rec. ITU-R BT.470-6 System M
     color_enc.primaries = JXL_PRIMARIES_CUSTOM;
-    color_enc.primaries_red_xy[0] = 0.67;
-    color_enc.primaries_red_xy[1] = 0.33;
-    color_enc.primaries_green_xy[0] = 0.21;
-    color_enc.primaries_green_xy[1] = 0.71;
-    color_enc.primaries_blue_xy[0] = 0.14;
-    color_enc.primaries_blue_xy[1] = 0.08;
+    SetXy(color_enc.primaries_red_xy, 0.67, 0.33);
+    SetXy(color_enc.primaries_green_xy, 0.21, 0.71);
+    SetXy(color_enc.primaries_blue_xy, 0.14, 0.08);
     color_enc.white_point = JXL_WHITE_POINT_CUSTOM;
-    color_enc.white_point_xy[0] = 0.310;
-    color_enc.white_point_xy[1] = 0.316;
+    SetXy(color_enc.white_point_xy, 0.310, 0.316);
   } else if (payload[0] == 5) {
     // Rec. ITU-R BT.1700-0 625 PAL and 625 SECAM
     color_enc.primaries = JXL_PRIMARIES_CUSTOM;
-    color_enc.primaries_red_xy[0] = 0.64;
-    color_enc.primaries_red_xy[1] = 0.33;
-    color_enc.primaries_green_xy[0] = 0.29;
-    color_enc.primaries_green_xy[1] = 0.60;
-    color_enc.primaries_blue_xy[0] = 0.15;
-    color_enc.primaries_blue_xy[1] = 0.06;
+    SetXy(color_enc.primaries_red_xy, 0.64, 0.33);
+    SetXy(color_enc.primaries_green_xy, 0.29, 0.60);
+    SetXy(color_enc.primaries_blue_xy, 0.15, 0.06);
     color_enc.white_point = JXL_WHITE_POINT_D65;
   } else if (payload[0] == 6 || payload[0] == 7) {
     // SMPTE ST 170 (2004) / SMPTE ST 240 (1999)
     color_enc.primaries = JXL_PRIMARIES_CUSTOM;
-    color_enc.primaries_red_xy[0] = 0.630;
-    color_enc.primaries_red_xy[1] = 0.340;
-    color_enc.primaries_green_xy[0] = 0.310;
-    color_enc.primaries_green_xy[1] = 0.595;
-    color_enc.primaries_blue_xy[0] = 0.155;
-    color_enc.primaries_blue_xy[1] = 0.070;
+    SetXy(color_enc.primaries_red_xy, 0.630, 0.340);
+    SetXy(color_enc.primaries_green_xy, 0.310, 0.595);
+    SetXy(color_enc.primaries_blue_xy, 0.155, 0.070);
     color_enc.white_point = JXL_WHITE_POINT_D65;
   } else if (payload[0] == 8) {
     // Generic film (colour filters using Illuminant C)
     color_enc.primaries = JXL_PRIMARIES_CUSTOM;
-    color_enc.primaries_red_xy[0] = 0.681;
-    color_enc.primaries_red_xy[1] = 0.319;
-    color_enc.primaries_green_xy[0] = 0.243;
-    color_enc.primaries_green_xy[1] = 0.692;
-    color_enc.primaries_blue_xy[0] = 0.145;
-    color_enc.primaries_blue_xy[1] = 0.049;
+    SetXy(color_enc.primaries_red_xy, 0.681, 0.319);
+    SetXy(color_enc.primaries_green_xy, 0.243, 0.692);
+    SetXy(color_enc.primaries_blue_xy, 0.145, 0.049);
     color_enc.white_point = JXL_WHITE_POINT_CUSTOM;
-    color_enc.white_point_xy[0] = 0.310;
-    color_enc.white_point_xy[1] = 0.316;
+    SetXy(color_enc.white_point_xy, 0.310, 0.316);
   } else if (payload[0] == 9) {
     // Rec. ITU-R BT.2100-2
     color_enc.primaries = JXL_PRIMARIES_2100;
@@ -170,12 +185,9 @@ Status DecodeCicpChunk(const Bytes payload, JxlColorEncoding* color_encoding) {
   } else if (payload[0] == 10) {
     // CIE 1931 XYZ
     color_enc.primaries = JXL_PRIMARIES_CUSTOM;
-    color_enc.primaries_red_xy[0] = 1;
-    color_enc.primaries_red_xy[1] = 0;
-    color_enc.primaries_green_xy[0] = 0;
-    color_enc.primaries_green_xy[1] = 1;
-    color_enc.primaries_blue_xy[0] = 0;
-    color_enc.primaries_blue_xy[1] = 0;
+    SetXy(color_enc.primaries_red_xy, 1, 0);
+    SetXy(color_enc.primaries_green_xy, 0, 1);
+    SetXy(color_enc.primaries_blue_xy, 0, 0);
     color_enc.white_point = JXL_WHITE_POINT_E;
   } else if (payload[0] == 11) {
     // SMPTE RP 431-2 (2011)
@@ -187,12 +199,9 @@ Status DecodeCicpChunk(const Bytes payload, JxlColorEncoding* color_encoding) {
     color_enc.white_point = JXL_WHITE_POINT_D65;
   } else if (payload[0] == 22) {
     color_enc.primaries = JXL_PRIMARIES_CUSTOM;
-    color_enc.primaries_red_xy[0] = 0.630;
-    color_enc.primaries_red_xy[1] = 0.340;
-    color_enc.primaries_green_xy[0] = 0.295;
-    color_enc.primaries_green_xy[1] = 0.605;
-    color_enc.primaries_blue_xy[0] = 0.155;
-    color_enc.primaries_blue_xy[1] = 0.077;
+    SetXy(color_enc.primaries_red_xy, 0.630, 0.340);
+    SetXy(color_enc.primaries_green_xy, 0.295, 0.605);
+    SetXy(color_enc.primaries_blue_xy, 0.155, 0.077);
     color_enc.white_point = JXL_WHITE_POINT_D65;
   } else {
     JXL_WARNING("Unsupported primaries specified in cICP chunk: %d",
@@ -249,27 +258,28 @@ Status DecodeGamaChunk(Bytes payload, JxlColorEncoding* color_encoding) {
 /** Extract information from 'cHRM' chunk. */
 Status DecodeChrmChunk(Bytes payload, JxlColorEncoding* color_encoding) {
   if (payload.size() != 32) return JXL_FAILURE("Wrong cHRM size");
-  const uint8_t* data = payload.data();
+  // White point, then red, green and blue primaries; x before y.
+  std::array<double, 8> xy;
+  for (size_t i = 0; i < xy.size(); ++i) {
+    JXL_ASSIGN_OR_RETURN(const uint32_t value, LoadBE32At(payload, 4 * i));
+    xy[i] = F64FromU32(value);
+  }
   color_encoding->white_point = JXL_WHITE_POINT_CUSTOM;
-  color_encoding->white_point_xy[0] = F64FromU32(LoadBE32(data + 0));
-  color_encoding->white_point_xy[1] = F64FromU32(LoadBE32(data + 4));
+  SetXy(color_encoding->white_point_xy, xy[0], xy[1]);
 
   color_encoding->primaries = JXL_PRIMARIES_CUSTOM;
-  color_encoding->primaries_red_xy[0] = F64FromU32(LoadBE32(data + 8));
-  color_encoding->primaries_red_xy[1] = F64FromU32(LoadBE32(data + 12));
-  color_encoding->primaries_green_xy[0] = F64FromU32(LoadBE32(data + 16));
-  color_encoding->primaries_green_xy[1] = F64FromU32(LoadBE32(data + 20));
-  color_encoding->primaries_blue_xy[0] = F64FromU32(LoadBE32(data + 24));
-  color_encoding->primaries_blue_xy[1] = F64FromU32(LoadBE32(data + 28));
+  SetXy(color_encoding->primaries_red_xy, xy[2], xy[3]);
+  SetXy(color_encoding->primaries_green_xy, xy[4], xy[5]);
+  SetXy(color_encoding->primaries_blue_xy, xy[6], xy[7]);
   return true;
 }
 
 /** Extracts information from 'cLLi' chunk. */
 Status DecodeClliChunk(Bytes payload, float* max_content_light_level) {
   if (payload.size() != 8) return JXL_FAILURE("Wrong cLLi size");
-  const uint8_t* data = payload.data();
+  JXL_ASSIGN_OR_RETURN(const uint32_t maxcll, LoadBE32At(payload, 0));
   const uint32_t maxcll_png =
-      Clamp1(png_get_uint_32(data), uint32_t{0}, uint32_t{10000 * 10000});
+      Clamp1(maxcll, uint32_t{0}, uint32_t{10000 * 10000});
   // Ignore MaxFALL value.
   *max_content_light_level = static_cast<float>(maxcll_png) / 10000.f;
   return true;
@@ -289,13 +299,13 @@ JXL_INLINE Status DecodeHexNibble(const char c, uint32_t* JXL_RESTRICT nibble) {
   return true;
 }
 
-/** Returns false if invalid. */
-JXL_INLINE Status DecodeDecimal(const char** pos, const char* end,
+/** Returns false if invalid. Advances `*pos` past the digits it consumed. */
+JXL_INLINE Status DecodeDecimal(const Span<const char> text, size_t* pos,
                                 uint32_t* JXL_RESTRICT value) {
   size_t len = 0;
   *value = 0;
-  while (*pos < end) {
-    char next = **pos;
+  while (*pos < text.size()) {
+    char next = text[*pos];
     if (next >= '0' && next <= '9') {
       *value = (*value * 10) + static_cast<uint32_t>(next - '0');
       len++;
@@ -314,21 +324,47 @@ JXL_INLINE Status DecodeDecimal(const char** pos, const char* end,
   return true;
 }
 
+// Key prefix of the text chunks that carry hex-encoded metadata.
+constexpr char kRawProfileKey[] = "Raw profile type ";
+
+/** Views a NUL-terminated string handed out by libpng, without the NUL. */
+Span<const char> CStringSpan(const char* str) {
+  if (str == nullptr) return Span<const char>();
+  return Span<const char>(str, std::char_traits<char>::length(str));
+}
+
+/** Views a string literal, without its terminating NUL. */
+template <size_t N>
+Span<const char> LiteralSpan(const char (&literal)[N]) {
+  static_assert(N > 0, "a string literal includes its terminating NUL");
+  return Span<const char>(literal, N - 1);
+}
+
+bool StartsWith(const Span<const char> text, const Span<const char> prefix) {
+  return text.size() >= prefix.size() &&
+         std::equal(prefix.begin(), prefix.end(), text.begin());
+}
+
+bool Contains(const Span<const char> text, const Span<const char> needle) {
+  return std::search(text.begin(), text.end(), needle.begin(), needle.end()) !=
+         text.end();
+}
+
 /**
  * Parses a PNG text chunk with key of the form "Raw profile type ####", with
  * #### a type.
  *
- * Returns whether it could successfully parse the content.
- * We trust key and encoded are null-terminated because they come from
- * libpng.
+ * Returns whether it could successfully parse the content. Every access to
+ * `encoded` is an index checked against its size.
  */
-Status MaybeDecodeBase16(const char* key, const char* encoded,
-                         std::string* type, std::vector<uint8_t>* bytes) {
-  const char* encoded_end = encoded + strlen(encoded);
-
-  const char* kKey = "Raw profile type ";
-  if (strncmp(key, kKey, strlen(kKey)) != 0) return false;
-  *type = key + strlen(kKey);
+Status MaybeDecodeBase16(const Span<const char> key,
+                         const Span<const char> encoded, std::string* type,
+                         std::vector<uint8_t>* bytes) {
+  const Span<const char> prefix = LiteralSpan(kRawProfileKey);
+  if (!StartsWith(key, prefix)) return false;
+  JXL_ASSIGN_OR_RETURN(const Span<const char> type_name,
+                       key.subspan(prefix.size()));
+  type->assign(type_name.begin(), type_name.end());
   const size_t kMaxTypeLen = 20;
   if (type->length() > kMaxTypeLen) return false;  // Type too long
 
@@ -339,26 +375,27 @@ Status MaybeDecodeBase16(const char* key, const char* encoded,
   //       40\n               (the number of bytes after hex-decoding)
   // 01234566789abcdef....\n  (72 bytes per line max).
   // 012345667\n              (last line)
-  const char* pos = encoded;
+  const size_t end = encoded.size();
+  size_t pos = 0;
 
-  if (*(pos++) != '\n') return false;
-  while (pos < encoded_end && *pos != '\n') {
+  if (pos == end || encoded[pos++] != '\n') return false;
+  while (pos < end && encoded[pos] != '\n') {
     pos++;
   }
-  if (pos == encoded_end) return false;
+  if (pos == end) return false;
   // We parsed so far a \n, some number of non \n characters and are now
   // pointing at a \n.
-  if (*(pos++) != '\n') return false;
+  if (encoded[pos++] != '\n') return false;
   // Skip leading spaces
-  while (pos < encoded_end && *pos == ' ') {
+  while (pos < end && encoded[pos] == ' ') {
     pos++;
   }
   uint32_t bytes_to_decode = 0;
-  JXL_RETURN_IF_ERROR(DecodeDecimal(&pos, encoded_end, &bytes_to_decode));
+  JXL_RETURN_IF_ERROR(DecodeDecimal(encoded, &pos, &bytes_to_decode));
 
   // We need 2*bytes for the hex values plus 1 byte every 36 values,
   // plus terminal \n for length.
-  size_t tail = static_cast<size_t>(encoded_end - pos);
+  size_t tail = end - pos;
   bool ok = ((tail / 2) >= bytes_to_decode);
   if (ok) tail -= 2 * static_cast<size_t>(bytes_to_decode);
   ok = ok && (tail == 1 + DivCeil(bytes_to_decode, 36));
@@ -373,32 +410,32 @@ Status MaybeDecodeBase16(const char* key, const char* encoded,
   // pos points to the \n before the first line of hex values.
   for (size_t i = 0; i < bytes_to_decode; ++i) {
     if (i % 36 == 0) {
-      if (pos + 1 >= encoded_end) return false;  // Truncated base16 1
-      if (*pos != '\n') return false;            // Expected newline
+      if (pos + 1 >= end) return false;        // Truncated base16 1
+      if (encoded[pos] != '\n') return false;  // Expected newline
       ++pos;
     }
 
-    if (pos + 2 >= encoded_end) return false;  // Truncated base16 2;
+    if (pos + 2 >= end) return false;  // Truncated base16 2;
     uint32_t nibble0;
     uint32_t nibble1;
-    JXL_RETURN_IF_ERROR(DecodeHexNibble(pos[0], &nibble0));
-    JXL_RETURN_IF_ERROR(DecodeHexNibble(pos[1], &nibble1));
+    JXL_RETURN_IF_ERROR(DecodeHexNibble(encoded[pos], &nibble0));
+    JXL_RETURN_IF_ERROR(DecodeHexNibble(encoded[pos + 1], &nibble1));
     bytes->push_back(static_cast<uint8_t>((nibble0 << 4) + nibble1));
     pos += 2;
   }
-  if (pos + 1 != encoded_end) return false;  // Too many encoded bytes
-  if (pos[0] != '\n') return false;          // Incorrect metadata terminator
+  if (pos + 1 != end) return false;        // Too many encoded bytes
+  if (encoded[pos] != '\n') return false;  // Incorrect metadata terminator
   return true;
 }
 
 /** Retrieves XMP and EXIF/IPTC from itext and text. */
 Status DecodeBlob(const png_text_struct& info, PackedMetadata* metadata) {
-  // We trust these are properly null-terminated by libpng.
-  const char* key = info.key;
-  const char* value = info.text;
-  if (strstr(key, "XML:com.adobe.xmp")) {
-    metadata->xmp.resize(strlen(value));  // safe, see above
-    memcpy(metadata->xmp.data(), value, metadata->xmp.size());
+  // We trust these are properly null-terminated by libpng; their extent is
+  // derived here once, and only the bounded views are used below.
+  const Span<const char> key = CStringSpan(info.key);
+  const Span<const char> value = CStringSpan(info.text);
+  if (Contains(key, LiteralSpan("XML:com.adobe.xmp"))) {
+    metadata->xmp.assign(value.begin(), value.end());
   }
 
   std::string type;
@@ -406,8 +443,7 @@ Status DecodeBlob(const png_text_struct& info, PackedMetadata* metadata) {
 
   // Handle text chunks annotated with key "Raw profile type ####", with
   // #### a type, which may contain metadata.
-  const char* kKey = "Raw profile type ";
-  if (strncmp(key, kKey, strlen(kKey)) != 0) return false;
+  if (!StartsWith(key, LiteralSpan(kRawProfileKey))) return false;
 
   if (!MaybeDecodeBase16(key, value, &type, &bytes)) {
     JXL_WARNING("Couldn't parse 'Raw format type' text chunk");
@@ -417,7 +453,7 @@ Status DecodeBlob(const png_text_struct& info, PackedMetadata* metadata) {
     // Remove prefix if present.
     constexpr std::array<uint8_t, 6> kExifPrefix = {'E', 'x', 'i', 'f', 0, 0};
     if (bytes.size() >= kExifPrefix.size() &&
-        memcmp(bytes.data(), kExifPrefix.data(), kExifPrefix.size()) == 0) {
+        std::equal(kExifPrefix.begin(), kExifPrefix.end(), bytes.begin())) {
       bytes.erase(bytes.begin(), bytes.begin() + kExifPrefix.size());
     }
     if (!metadata->exif.empty()) {
@@ -462,18 +498,27 @@ struct Pixels {
   // data) are copied to the output as well.
   std::vector<uint8_t> pixels_storage;
   size_t pixels_size = 0;
-  std::vector<uint8_t*> rows;
+  // Views of the rows in `pixels_storage`; each carries its own length.
+  std::vector<Span<uint8_t> > rows;
+  // Bytes libpng writes per row of the (sub)frame being decoded, as reported
+  // after png_read_update_info(); 0 until the info callback of the current
+  // decoder has run.
+  size_t png_row_bytes = 0;
   std::atomic<uint32_t> has_error{0};
 
   Status Resize(size_t row_bytes, size_t num_rows) {
-    size_t new_size = row_bytes * num_rows;  // it is assumed size is sane
+    size_t new_size;
+    if (!SafeMul(row_bytes, num_rows, new_size)) {
+      return JXL_FAILURE("Image too big");
+    }
     if (new_size > pixels_size) {
       pixels_storage.resize(new_size);
       pixels_size = new_size;
     }
+    const Span<uint8_t> storage(pixels_storage.data(), pixels_storage.size());
     rows.resize(num_rows);
     for (size_t y = 0; y < num_rows; y++) {
-      rows[y] = pixels_storage.data() + y * row_bytes;
+      JXL_ASSIGN_OR_RETURN(rows[y], storage.subspan(y * row_bytes, row_bytes));
     }
     return true;
   }
@@ -486,37 +531,39 @@ struct Reader {
   explicit Reader(Span<const uint8_t> data) : data_(data) {}
 
   const Span<const uint8_t> data_;
-  size_t offset_ = 0;
+  size_t offset_ = 0;  // Invariant: offset_ <= data_.size().
 
-  Bytes Peek(size_t len) const {
+  // Returns the next `len` bytes, or all remaining ones if there are fewer.
+  StatusOr<Bytes> Peek(size_t len) const {
     size_t cap = data_.size() - offset_;
-    size_t to_copy = std::min(cap, len);
-    return {data_.data() + offset_, to_copy};
+    return data_.subspan(offset_, std::min(cap, len));
   }
 
-  Bytes Read(size_t len) {
-    Bytes result = Peek(len);
+  StatusOr<Bytes> Read(size_t len) {
+    JXL_ASSIGN_OR_RETURN(Bytes result, Peek(len));
     offset_ += result.size();
     return result;
   }
 
-  /* Returns empty Span on error. */
-  Bytes ReadChunk() {
-    Bytes len = Peek(4);
+  // Returns the whole chunk: length, type, payload and CRC.
+  StatusOr<Bytes> ReadChunk() {
+    JXL_ASSIGN_OR_RETURN(Bytes len, Peek(4));
     if (len.size() != 4) {
-      return Bytes();
+      return JXL_FAILURE("Truncated PNG chunk length");
     }
-    const auto size = png_get_uint_32(len.data());
+    JXL_ASSIGN_OR_RETURN(const uint32_t size, LoadBE32At(len, 0));
     // NB: specification allows 2^31 - 1
     constexpr size_t kMaxPNGChunkSize = 1u << 30;  // 1 GB
     // Check first, to avoid overflow.
     if (size > kMaxPNGChunkSize) {
-      JXL_WARNING("APNG chunk size is too big");
-      return Bytes();
+      return JXL_FAILURE("APNG chunk size is too big");
     }
     size_t full_size = size + 12;  // size does not include itself, tag and CRC.
-    Bytes result = Read(full_size);
-    return (result.size() == full_size) ? result : Bytes();
+    JXL_ASSIGN_OR_RETURN(Bytes result, Read(full_size));
+    if (result.size() != full_size) {
+      return JXL_FAILURE("Truncated PNG chunk");
+    }
+    return result;
   }
 
   bool Eof() const { return offset_ == data_.size(); }
@@ -528,6 +575,8 @@ void ProgressiveRead_OnInfo(png_structp png_ptr, png_infop info_ptr) {
   png_set_tRNS_to_alpha(png_ptr);
   (void)png_set_interlace_handling(png_ptr);
   png_read_update_info(png_ptr, info_ptr);
+  Pixels* frame = reinterpret_cast<Pixels*>(png_get_progressive_ptr(png_ptr));
+  if (frame) frame->png_row_bytes = png_get_rowbytes(png_ptr, info_ptr);
 }
 
 void ProgressiveRead_OnRow(png_structp png_ptr, png_bytep new_row,
@@ -541,7 +590,13 @@ void ProgressiveRead_OnRow(png_structp png_ptr, png_bytep new_row,
     frame->has_error = 1;
     return;
   }
-  png_progressive_combine_row(png_ptr, frame->rows[row_num], new_row);
+  const Span<uint8_t> row = frame->rows[row_num];
+  // libpng writes `png_row_bytes` bytes without knowing the row length.
+  if (frame->png_row_bytes == 0 || frame->png_row_bytes > row.size()) {
+    frame->has_error = 1;
+    return;
+  }
+  png_progressive_combine_row(png_ptr, row.data(), new_row);
 }
 
 // Holds intermediate state during parsing APNG file.
@@ -585,6 +640,8 @@ struct Context {
                                 static_cast<int>(kIgnoredChunks.size() / 5));
 
     png_set_crc_action(png_ptr, PNG_CRC_QUIET_USE, PNG_CRC_QUIET_USE);
+    // Rows are accepted only after the info callback of this decoder has run.
+    frameRaw.png_row_bytes = 0;
     png_set_progressive_read_fn(png_ptr, static_cast<void*>(&frameRaw),
                                 ProgressiveRead_OnInfo, ProgressiveRead_OnRow,
                                 nullptr);
@@ -594,8 +651,11 @@ struct Context {
                      kPngSignature.size());
 
     // Patch dimensions.
-    png_save_uint_32(ihdr.data() + 8, static_cast<uint32_t>(viewport.xsize()));
-    png_save_uint_32(ihdr.data() + 12, static_cast<uint32_t>(viewport.ysize()));
+    const Span<uint8_t> ihdr_bytes(ihdr.data(), ihdr.size());
+    if (!StoreBE32At(ihdr_bytes, 8, static_cast<uint32_t>(viewport.xsize())) ||
+        !StoreBE32At(ihdr_bytes, 12, static_cast<uint32_t>(viewport.ysize()))) {
+      return false;
+    }
     png_process_data(png_ptr, info_ptr, ihdr.data(), ihdr.size());
 
     for (const auto& chunk : chunksInfo) {
@@ -641,10 +701,12 @@ struct Context {
     // before destroying: check if we encountered any metadata chunks
     png_textp text_ptr = nullptr;
     int num_text = 0;
-    if (png_get_text(png_ptr, info_ptr, &text_ptr, &num_text) != 0) {
-      msan::UnpoisonMemory(text_ptr, sizeof(png_text_struct) * num_text);
-      for (int i = 0; i < num_text; i++) {
-        Status result = DecodeBlob(text_ptr[i], metadata);
+    if (png_get_text(png_ptr, info_ptr, &text_ptr, &num_text) != 0 &&
+        text_ptr != nullptr && num_text > 0) {
+      const Span<const png_text> texts(text_ptr, static_cast<size_t>(num_text));
+      msan::UnpoisonMemory(texts.data(), sizeof(png_text) * texts.size());
+      for (const png_text& text : texts) {
+        Status result = DecodeBlob(text, metadata);
         // Ignore unknown / malformed blob.
         (void)result;
       }
@@ -687,6 +749,12 @@ struct Frame {
   PackedImage pixels;
   FrameControl metadata;
 };
+
+// The whole pixel buffer of `image`, as a bounds-carrying span.
+Span<uint8_t> PixelBytes(const PackedImage& image) {
+  return Span<uint8_t>(static_cast<uint8_t*>(image.pixels()),
+                       image.pixels_size);
+}
 
 bool ValidateViewport(const RectT<uint64_t>& r) {
   constexpr uint32_t kMaxPngDim = 1000000UL;
@@ -816,25 +884,27 @@ Status DecodeImageAPNG(const Span<const uint8_t> bytes,
   Reader input(bytes);
 
   // Check signature.
-  Bytes sig = input.Read(kPngSignature.size());
-  if (sig.size() != 8 ||
-      memcmp(sig.data(), kPngSignature.data(), kPngSignature.size()) != 0) {
+  JXL_ASSIGN_OR_RETURN(Bytes sig, input.Read(kPngSignature.size()));
+  if (sig.size() != kPngSignature.size() ||
+      !std::equal(kPngSignature.begin(), kPngSignature.end(), sig.begin())) {
     return false;  // Return silently if it is not a PNG
   }
 
   // Check IHDR chunk.
   Context ctx;
-  Bytes ihdr = input.ReadChunk();
+  JXL_ASSIGN_OR_RETURN(Bytes ihdr, input.ReadChunk());
   if (ihdr.size() != ctx.ihdr.size()) {
     return JXL_FAILURE("Unexpected first chunk payload size");
   }
-  memcpy(ctx.ihdr.data(), ihdr.data(), ihdr.size());
-  uint32_t id = LoadLE32(ihdr.data() + 4);
+  std::copy(ihdr.begin(), ihdr.end(), ctx.ihdr.begin());
+  JXL_ASSIGN_OR_RETURN(Bytes ihdr_type, ihdr.subspan(4, 4));
+  uint32_t id = LoadLE32(ihdr_type.data());
   if (id != MakeTag('I', 'H', 'D', 'R')) {
     return JXL_FAILURE("First chunk is not IHDR");
   }
-  const RectT<uint64_t> image_rect(0, 0, png_get_uint_32(ihdr.data() + 8),
-                                   png_get_uint_32(ihdr.data() + 12));
+  JXL_ASSIGN_OR_RETURN(const uint32_t ihdr_xsize, LoadBE32At(ihdr, 8));
+  JXL_ASSIGN_OR_RETURN(const uint32_t ihdr_ysize, LoadBE32At(ihdr, 12));
+  const RectT<uint64_t> image_rect(0, 0, ihdr_xsize, ihdr_ysize);
   if (!ValidateViewport(image_rect)) {
     return JXL_FAILURE("PNG image dimensions are too large");
   }
@@ -886,10 +956,17 @@ Status DecodeImageAPNG(const Span<const uint8_t> bytes,
     JXL_ENSURE(ysize <= ctx.frameRaw.rows.size());
     JXL_ASSIGN_OR_RETURN(PackedImage image,
                          PackedImage::Create(xsize, ysize, format));
+    size_t row_size;
+    if (!SafeMul(bytes_per_pixel, xsize, row_size)) {
+      return JXL_FAILURE("Image too big");
+    }
+    const Span<uint8_t> image_bytes = PixelBytes(image);
     for (size_t y = 0; y < ysize; ++y) {
-      // TODO(eustas): ensure multiplication is safe
-      memcpy(static_cast<uint8_t*>(image.pixels()) + image.stride * y,
-             ctx.frameRaw.rows[y], bytes_per_pixel * xsize);
+      JXL_ASSIGN_OR_RETURN(const Span<uint8_t> src,
+                           ctx.frameRaw.rows[y].subspan(0, row_size));
+      JXL_ASSIGN_OR_RETURN(const Span<uint8_t> dst,
+                           image_bytes.subspan(image.stride * y, row_size));
+      std::copy(src.begin(), src.end(), dst.begin());
     }
     frames.push_back(Frame{std::move(image), current_frame});
     seen_pixel_data = false;
@@ -900,10 +977,7 @@ Status DecodeImageAPNG(const Span<const uint8_t> bytes,
     if (seen_iend) {
       return JXL_FAILURE("Exuberant input after IEND chunk");
     }
-    Bytes chunk = input.ReadChunk();
-    if (chunk.empty()) {
-      return JXL_FAILURE("Malformed chunk");
-    }
+    JXL_ASSIGN_OR_RETURN(Bytes chunk, input.ReadChunk());
     JXL_ASSIGN_OR_RETURN(Bytes type, chunk.subspan(4, 4));
     id = LoadLE32(type.data());
     // Cut 'size' and 'type' at front and 'CRC' at the end.
@@ -950,11 +1024,14 @@ Status DecodeImageAPNG(const Span<const uint8_t> bytes,
         seen_fctl = true;
 
         // TODO(eustas): check order?
-        // sequence_number = png_get_uint_32(payload.data());
-        RectT<uint64_t> raw_viewport(png_get_uint_32(payload.data() + 12),
-                                     png_get_uint_32(payload.data() + 16),
-                                     png_get_uint_32(payload.data() + 4),
-                                     png_get_uint_32(payload.data() + 8));
+        // sequence_number = LoadBE32At(payload, 0);
+        JXL_ASSIGN_OR_RETURN(const uint32_t fctl_xsize, LoadBE32At(payload, 4));
+        JXL_ASSIGN_OR_RETURN(const uint32_t fctl_ysize, LoadBE32At(payload, 8));
+        JXL_ASSIGN_OR_RETURN(const uint32_t fctl_x0, LoadBE32At(payload, 12));
+        JXL_ASSIGN_OR_RETURN(const uint32_t fctl_y0, LoadBE32At(payload, 16));
+        JXL_ASSIGN_OR_RETURN(const uint32_t delay_num, LoadBE16At(payload, 20));
+        JXL_ASSIGN_OR_RETURN(const uint32_t delay_den, LoadBE16At(payload, 22));
+        RectT<uint64_t> raw_viewport(fctl_x0, fctl_y0, fctl_xsize, fctl_ysize);
         uint8_t dispose_op = payload[24];
         if (dispose_op > kLastDisposeOp) {
           return JXL_FAILURE("Invalid DisposeOp");
@@ -963,10 +1040,9 @@ Status DecodeImageAPNG(const Span<const uint8_t> bytes,
         if (blend_op > kLastBlendOp) {
           return JXL_FAILURE("Invalid BlendOp");
         }
-        FrameControl next_frame = {
-            /*delay_num=*/png_get_uint_16(payload.data() + 20),
-            /*delay_den=*/png_get_uint_16(payload.data() + 22), raw_viewport,
-            static_cast<DisposeOp>(dispose_op), static_cast<BlendOp>(blend_op)};
+        FrameControl next_frame = {delay_num, delay_den, raw_viewport,
+                                   static_cast<DisposeOp>(dispose_op),
+                                   static_cast<BlendOp>(blend_op)};
 
         if (!raw_viewport.IsInside(image_rect)) {
           // Cropping happened.
@@ -1059,9 +1135,11 @@ Status DecodeImageAPNG(const Span<const uint8_t> bytes,
           return JXL_FAILURE("Corrupted fdAT chunk");
         }
         // Turn 'fdAT' to 'IDAT' by cutting sequence number and replacing tag.
-        std::array<uint8_t, 8> preamble;
-        png_save_uint_32(preamble.data(), payload.size() - 4);
-        memcpy(preamble.data() + 4, "IDAT", 4);
+        std::array<uint8_t, 8> preamble = {0, 0, 0, 0, 'I', 'D', 'A', 'T'};
+        // ReadChunk() caps chunks at 1 GiB, so the length fits in 32 bits.
+        JXL_RETURN_IF_ERROR(
+            StoreBE32At(Span<uint8_t>(preamble.data(), preamble.size()), 0,
+                        static_cast<uint32_t>(payload.size() - 4)));
         // Cut-off 'size', 'type' and 'sequence_number'
         JXL_ASSIGN_OR_RETURN(Bytes chunk_tail, chunk.subspan(12));
         if (!ctx.FeedChunks(Bytes(preamble), chunk_tail)) {
@@ -1107,7 +1185,8 @@ Status DecodeImageAPNG(const Span<const uint8_t> bytes,
         if (!ok || !profile_len) {
           return JXL_FAILURE("Malformed / incomplete iCCP chunk");
         }
-        ppf->icc.assign(profile, profile + profile_len);
+        const Bytes icc(profile, profile_len);
+        ppf->icc.assign(icc.begin(), icc.end());
         ppf->primary_color_representation = PackedPixelFile::kIccIsPrimary;
         color_info_type = ColorInfoType::ICCP;
         continue;
@@ -1162,8 +1241,7 @@ Status DecodeImageAPNG(const Span<const uint8_t> bytes,
 
       case MakeTag('e', 'X', 'I', 'f'):
         // TODO(eustas): next eXIF chunk overwrites current; is it ok?
-        ppf->metadata.exif.resize(payload.size());
-        memcpy(ppf->metadata.exif.data(), payload.data(), payload.size());
+        ppf->metadata.exif.assign(payload.begin(), payload.end());
         continue;
 
       default:
@@ -1236,18 +1314,25 @@ Status DecodeImageAPNG(const Span<const uint8_t> bytes,
         // new frame with zeros and not blend.
         JXL_ASSIGN_OR_RETURN(PackedImage new_data,
                              PackedImage::Create(pxs, pys, pixels.format));
-        memset(new_data.pixels(), 0, new_data.pixels_size);
+        const Span<uint8_t> new_bytes = PixelBytes(new_data);
+        std::fill(new_bytes.begin(), new_bytes.end(), 0);
+        JXL_RETURN_IF_ERROR(
+            PackedImage::ValidateDataType(new_data.format.data_type));
+        size_t bytes_per_sample =
+            PackedImage::BitsPerChannel(new_data.format.data_type) / 8;
+        size_t pixel_stride = bytes_per_sample * new_data.format.num_channels;
+        const size_t row_size = xsize * pixel_stride;
+        const Span<uint8_t> frame_bytes = PixelBytes(pixels);
         for (size_t y = 0; y < ysize; y++) {
-          JXL_RETURN_IF_ERROR(
-              PackedImage::ValidateDataType(new_data.format.data_type));
-          size_t bytes_per_sample =
-              PackedImage::BitsPerChannel(new_data.format.data_type) / 8;
-          size_t pixel_stride = bytes_per_sample * new_data.format.num_channels;
-          memcpy(
-              static_cast<uint8_t*>(new_data.pixels()) +
+          JXL_ASSIGN_OR_RETURN(
+              const Span<uint8_t> src,
+              frame_bytes.subspan(pixels.stride * y, row_size));
+          JXL_ASSIGN_OR_RETURN(
+              const Span<uint8_t> dst,
+              new_bytes.subspan(
                   new_data.stride * (y + y0 - py0) + pixel_stride * (x0 - px0),
-              static_cast<const uint8_t*>(pixels.pixels()) + pixels.stride * y,
-              xsize * pixel_stride);
+                  row_size));
+          std::copy(src.begin(), src.end(), dst.begin());
         }
 
         x0 = px0;
@@ -1260,7 +1345,8 @@ Status DecodeImageAPNG(const Span<const uint8_t> bytes,
         // If all else fails, insert a placeholder blank frame with kReplace.
         JXL_ASSIGN_OR_RETURN(PackedImage blank,
                              PackedImage::Create(pxs, pys, pixels.format));
-        memset(blank.pixels(), 0, blank.pixels_size);
+        const Span<uint8_t> blank_bytes = PixelBytes(blank);
+        std::fill(blank_bytes.begin(), blank_bytes.end(), 0);
         ppf->frames.emplace_back(std::move(blank));
         auto& pframe = ppf->frames.back();
         pframe.frame_info.layer_info.crop_x0 = px0;
