@@ -86,6 +86,90 @@ std::vector<float> ComputeKernel(float sigma) {
   return kernel;
 }
 
+// The build enables tiling only with the tested Clang Release settings.
+#if defined(JXL_ENABLE_TILED_BLUR) && defined(__clang__) &&   \
+    !defined(__FAST_MATH__) && !defined(__OPTIMIZE_SIZE__) && \
+    (defined(__aarch64__) || defined(__SSE2__))
+#if __has_builtin(__builtin_shufflevector)
+#define JXL_BLUR_VECTOR4 1
+#endif
+#endif
+
+#if defined(JXL_BLUR_VECTOR4)
+// Keep the scalar arithmetic of each filter, including its four independent
+// accumulators. Changing the association can change the encoded quantization.
+template <size_t Radius, class Sample>
+JXL_INLINE auto WindowSum(const Sample& p, const float* weights)
+    -> decltype(p(0)) {
+  auto pair = [&](size_t i) { return (p(i) + p(2 * Radius - i)) * weights[i]; };
+  auto sum0 = pair(0);
+  auto sum1 = pair(1);
+  auto sum2 = pair(2);
+  if (Radius == 3) {
+    return p(3) * weights[3] + sum0 + sum1 + sum2;
+  }
+  auto sum3 = pair(3);
+  for (size_t j = 4; j < Radius; j += 4) {
+    sum0 += (p(j) + p(2 * Radius - j)) * weights[j];
+    if (j + 1 < Radius)
+      sum1 += (p(j + 1) + p(2 * Radius - j - 1)) * weights[j + 1];
+    if (j + 2 < Radius)
+      sum2 += (p(j + 2) + p(2 * Radius - j - 2)) * weights[j + 2];
+    if (j + 3 < Radius)
+      sum3 += (p(j + 3) + p(2 * Radius - j - 3)) * weights[j + 3];
+  }
+  const auto center = p(Radius) * weights[Radius];
+  return center + sum0 + sum1 + sum2 + sum3;
+}
+
+using FourFloats = float __attribute__((vector_size(16)));
+JXL_INLINE FourFloats ReadFour(const float* p) {
+  FourFloats v;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+JXL_INLINE void WriteFour(float* p, FourFloats v) { memcpy(p, &v, sizeof(v)); }
+template <int Radius>
+void TileMiddle(const ImageF& in, const float* scaled, ImageF* out) {
+  const size_t begin = Radius;
+  const size_t end = in.xsize() > Radius ? in.xsize() - Radius : 0;
+  if (end <= begin) return;
+  size_t y = 0;
+  for (; y + 4 <= in.ysize(); y += 4) {
+    const float* p[4] = {in.Row(y), in.Row(y + 1), in.Row(y + 2),
+                         in.Row(y + 3)};
+    size_t x = begin;
+    for (; x + 4 <= end; x += 4) {
+      FourFloats v[4];
+      for (size_t r = 0; r < 4; ++r) {
+        v[r] = WindowSum<Radius>(
+            [&](size_t j) { return ReadFour(p[r] + x - Radius + j); }, scaled);
+      }
+      auto a = __builtin_shufflevector(v[0], v[1], 0, 4, 1, 5);
+      auto b = __builtin_shufflevector(v[0], v[1], 2, 6, 3, 7);
+      auto c = __builtin_shufflevector(v[2], v[3], 0, 4, 1, 5);
+      auto d = __builtin_shufflevector(v[2], v[3], 2, 6, 3, 7);
+      WriteFour(out->Row(x) + y, __builtin_shufflevector(a, c, 0, 1, 4, 5));
+      WriteFour(out->Row(x + 1) + y, __builtin_shufflevector(a, c, 2, 3, 6, 7));
+      WriteFour(out->Row(x + 2) + y, __builtin_shufflevector(b, d, 0, 1, 4, 5));
+      WriteFour(out->Row(x + 3) + y, __builtin_shufflevector(b, d, 2, 3, 6, 7));
+    }
+    for (; x < end; ++x) {
+      for (size_t r = 0; r < 4; ++r)
+        out->Row(x)[y + r] = WindowSum<Radius>(
+            [&](size_t j) { return p[r][x - Radius + j]; }, scaled);
+    }
+  }
+  for (; y < in.ysize(); ++y) {
+    const float* row = in.Row(y);
+    for (size_t x = begin; x < end; ++x)
+      out->Row(x)[y] = WindowSum<Radius>(
+          [&](size_t j) { return row[x - Radius + j]; }, scaled);
+  }
+}
+
+#endif  // JXL_BLUR_VECTOR4
+
 void ConvolveBorderColumn(const ImageF& in, const std::vector<float>& kernel,
                           const size_t x, float* BUTTERAUGLI_RESTRICT row_out) {
   const size_t offset = kernel.size() / 2;
@@ -126,8 +210,21 @@ Status ConvolutionWithTranspose(const ImageF& in,
     scaled_kernel[i] = kernel[i] * scale_no_border;
   }
 
-  // middle
   switch (len) {
+#if defined(JXL_BLUR_VECTOR4)
+    case 7:
+      TileMiddle<3>(in, scaled_kernel.data(), out);
+      break;
+    case 13:
+      TileMiddle<6>(in, scaled_kernel.data(), out);
+      break;
+    case 15:
+      TileMiddle<7>(in, scaled_kernel.data(), out);
+      break;
+    case 33:
+      TileMiddle<16>(in, scaled_kernel.data(), out);
+      break;
+#else
     case 7: {
       const float sk0 = scaled_kernel[0];
       const float sk1 = scaled_kernel[1];
@@ -207,6 +304,7 @@ Status ConvolutionWithTranspose(const ImageF& in,
       }
       break;
     }
+#endif
     default:
       return JXL_UNREACHABLE("kernel size %d not implemented",
                              static_cast<int>(len));
@@ -222,6 +320,8 @@ Status ConvolutionWithTranspose(const ImageF& in,
   }
   return true;
 }
+
+#undef JXL_BLUR_VECTOR4
 
 // A blur somewhat similar to a 2D Gaussian blur.
 // See: https://en.wikipedia.org/wiki/Gaussian_blur
