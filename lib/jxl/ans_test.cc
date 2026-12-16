@@ -92,6 +92,31 @@ TEST(ANSTest, EmptyRoundtrip) {
   RoundtripTestcase(2, ANS_MAX_ALPHABET_SIZE, std::vector<Token>());
 }
 
+TEST(ANSTest, ZeroLiteralAndZeroLength) {
+  EntropyEncodingData codes;
+  codes.use_prefix_code = false;
+  codes.lz77.enabled = true;
+  codes.lz77.min_symbol = 224;
+  std::vector<Token> tokens(8, Token(0, 0));
+  tokens.back().is_lz77_length = true;
+
+  // Include an extra zero in the initial histogram. Only the seven
+  // literal zeros in the token stream should count during the search.
+  Histogram builder = Histogram::Flat(1, 8);
+  builder.Add(codes.lz77.min_symbol);
+
+  JXL_TEST_ASSIGN_OR_DIE(size_t cost,
+                         codes.BuildAndStoreEntropyCodes(
+                             test::MemoryManager(), HistogramParams(), {tokens},
+                             {builder}, nullptr, LayerType::Header, nullptr));
+  (void)cost;
+  ASSERT_EQ(1u, codes.encoding_info.size());
+  const auto& info = codes.encoding_info[0];
+  ASSERT_EQ(codes.lz77.min_symbol + 1, info.size());
+  EXPECT_EQ(7 * ANS_TAB_SIZE / 8, info[0].freq_);
+  EXPECT_EQ(ANS_TAB_SIZE / 8, info[codes.lz77.min_symbol].freq_);
+}
+
 TEST(ANSTest, SingleSymbolRoundtrip) {
   for (uint32_t i = 0; i < ANS_MAX_ALPHABET_SIZE; i++) {
     RoundtripTestcase(2, ANS_MAX_ALPHABET_SIZE, {{0, i}});
