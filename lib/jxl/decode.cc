@@ -65,6 +65,10 @@ bool OutOfBounds(size_t a, size_t b, size_t size) {
   return false;
 }
 
+// Worst-case amount of bytes for basic info of the JPEG XL codestream header,
+// that is all information up to and including extra_channel_bits.
+constexpr size_t kMaxCodestreamBasicInfoSize = 50;
+
 JXL_INLINE size_t InitialBasicInfoSizeHint() {
   // Amount of bytes before the start of the codestream in the container format,
   // assuming that the codestream is the first box after the signature and
@@ -78,9 +82,8 @@ JXL_INLINE size_t InitialBasicInfoSizeHint() {
   // bytes rest of ImageMetadata + 5 bytes part of ImageMetadata2.
   // TODO(lode): recompute and update this value when alpha_bits is moved to
   // extra channels info.
-  const size_t max_codestream_basic_info_size = 50;
 
-  return container_header_size + max_codestream_basic_info_size;
+  return container_header_size + kMaxCodestreamBasicInfoSize;
 }
 
 // Debug-printing failure macro similar to JXL_FAILURE, but for the status code
@@ -1832,8 +1835,11 @@ static JxlDecoderStatus HandleBoxes(JxlDecoder* dec) {
                          dec->box_type, &box_size, &header_size);
       if (status != JXL_DEC_SUCCESS) {
         if (status == JXL_DEC_NEED_MORE_INPUT) {
-          dec->basic_info_size_hint =
-              InitialBasicInfoSizeHint() + header_size - dec->file_pos;
+          // The hint counts bytes starting at next_in, so it must be computed
+          // from the remaining box header size rather than from the absolute
+          // file position, which underflows once the box starts beyond the
+          // initial hint.
+          dec->basic_info_size_hint = kMaxCodestreamBasicInfoSize + header_size;
         }
         return status;
       }
@@ -2128,8 +2134,7 @@ static JxlDecoderStatus HandleBoxes(JxlDecoder* dec) {
       size_t remaining = dec->box_contents_end - dec->file_pos;
       if (dec->avail_in < remaining) {
         // Indicate how many more bytes needed starting from next_in.
-        dec->basic_info_size_hint =
-            InitialBasicInfoSizeHint() + dec->box_contents_end - dec->file_pos;
+        dec->basic_info_size_hint = kMaxCodestreamBasicInfoSize + remaining;
         // Don't have the full box yet, skip all we have so far
         dec->AdvanceInput(dec->avail_in);
         return JXL_DEC_NEED_MORE_INPUT;

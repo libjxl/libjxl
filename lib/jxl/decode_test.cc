@@ -984,7 +984,29 @@ std::vector<uint8_t> GetIccTestHeader(const jxl::IccBytes& icc_profile,
                        /*insert_extra_box=*/false, icc_profile);
 }
 
+TEST(DecodeTest, BasicInfoSizeHintNoUnderflowTest) {
+  // The size hint counts bytes starting at next_in, so a box header that starts
+  // beyond the initial hint must not make the hint wrap around.
+  std::vector<uint8_t> data = GetTestHeader(
+      50, 50, 16, 1, 0, false, /*have_container=*/true,
+      /*metadata_default=*/false, /*insert_extra_box=*/true, {});
+  // Signature box (12) + ftyp box (20) + extra box (255) + 4 bytes of the next
+  // box header: the truncated header starts at offset 287, well past the
+  // initial hint of 98 bytes.
+  ASSERT_GT(data.size(), 12u + 20u + 255u + 4u);
+  data.resize(12 + 20 + 255 + 4);
+
+  JxlDecoder* dec = JxlDecoderCreate(nullptr);
+  ASSERT_NE(nullptr, dec);
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSubscribeEvents(dec, JXL_DEC_BASIC_INFO));
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetInput(dec, data.data(), data.size()));
+  EXPECT_EQ(JXL_DEC_NEED_MORE_INPUT, JxlDecoderProcessInput(dec));
+  EXPECT_LT(JxlDecoderSizeHintBasicInfo(dec), data.size() + 1024);
+  JxlDecoderDestroy(dec);
+}
+
 // Tests the case where pixels and metadata ICC profile are the same
+
 TEST(DecodeTest, IccProfileTestOriginal) {
   jxl::IccBytes icc_profile = GetIccTestProfile();
   bool xyb_encoded = false;
