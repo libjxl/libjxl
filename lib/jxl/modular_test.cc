@@ -8,6 +8,7 @@
 #include <jxl/memory_manager.h>
 #include <jxl/types.h>
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -50,6 +51,7 @@
 #include "lib/jxl/image_metadata.h"
 #include "lib/jxl/image_ops.h"
 #include "lib/jxl/image_test_utils.h"
+#include "lib/jxl/modular/encoding/context_predict.h"
 #include "lib/jxl/modular/encoding/enc_encoding.h"
 #include "lib/jxl/modular/encoding/encoding.h"
 #include "lib/jxl/modular/modular_image.h"
@@ -111,7 +113,8 @@ void TestLarge(size_t dim, size_t co_dim, size_t group_size_shift) {
     JXL_TEST_ASSIGN_OR_DIE(auto frame, t.AddFrame());
     frame.ZeroFill();
     extras::JXLCompressParams cparams;
-    cparams.AddOption(JXL_ENC_FRAME_SETTING_MODULAR_GROUP_SIZE, group_size_shift);
+    cparams.AddOption(JXL_ENC_FRAME_SETTING_MODULAR_GROUP_SIZE,
+                      group_size_shift);
     cparams.AddOption(JXL_ENC_FRAME_SETTING_EFFORT, 1);
     cparams.AddOption(JXL_ENC_FRAME_SETTING_MODULAR, 1);
     extras::JXLDecompressParams dparams;
@@ -122,29 +125,17 @@ void TestLarge(size_t dim, size_t co_dim, size_t group_size_shift) {
   }
 }
 
-TEST(ModularTest, LargeGss0) {
-  TestLarge(514 * 1024, 1, 0);
-}
+TEST(ModularTest, LargeGss0) { TestLarge(514 * 1024, 1, 0); }
 
-TEST(ModularTest, LargeGss1) {
-  TestLarge(514 * 1024, 1, 1);
-}
+TEST(ModularTest, LargeGss1) { TestLarge(514 * 1024, 1, 1); }
 
-TEST(ModularTest, LargeGss2) {
-  TestLarge(514 * 1024, 1, 2);
-}
+TEST(ModularTest, LargeGss2) { TestLarge(514 * 1024, 1, 2); }
 
-TEST(ModularTest, LargeGss3) {
-  TestLarge(514 * 1024, 1, 3);
-}
+TEST(ModularTest, LargeGss3) { TestLarge(514 * 1024, 1, 3); }
 
-TEST(ModularTest, LargeMixedGss0) {
-  TestLarge(65 * 1024, 17, 0);
-}
+TEST(ModularTest, LargeMixedGss0) { TestLarge(65 * 1024, 17, 0); }
 
-TEST(ModularTest, LargeDcGss0) {
-  TestLarge(129 * 1024, 64, 0);
-}
+TEST(ModularTest, LargeDcGss0) { TestLarge(129 * 1024, 64, 0); }
 
 /* DISABLED: uses 10+GiB memory */
 /*
@@ -862,6 +853,38 @@ TEST(ModularTest, GradientFastPathProperty9Wrap) {
       ASSERT_EQ(expected[x], actual[x]) << "x=" << x << " y=" << y;
     }
   }
+}
+
+TEST(ModularTest, WeightedPredictorOverflowAndErrorClamp) {
+  weighted::Header wp_header;
+  constexpr size_t kWidth = 4;
+  constexpr size_t kHeight = 4;
+  weighted::State wp_state(wp_header, kWidth, kHeight);
+
+  const pixel_type_w pos_preds[weighted::kNumPredictors] = {
+      int64_t{1} << 44, int64_t{1} << 44, int64_t{1} << 44, int64_t{1} << 44};
+  const std::array<uint32_t, weighted::kNumPredictors> weights = {16, 16, 16,
+                                                                  16};
+  const pixel_type_w pos_avg = wp_state.WeightedAverage(pos_preds, weights);
+  EXPECT_GE(pos_avg, (int64_t{1} << 44) - 1);
+  EXPECT_LE(pos_avg, (int64_t{1} << 44) + 1);
+
+  const pixel_type_w neg_preds[weighted::kNumPredictors] = {
+      -(int64_t{1} << 44), -(int64_t{1} << 44), -(int64_t{1} << 44),
+      -(int64_t{1} << 44)};
+  const pixel_type_w neg_avg = wp_state.WeightedAverage(neg_preds, weights);
+  EXPECT_GE(neg_avg, -(int64_t{1} << 44) - 1);
+  EXPECT_LE(neg_avg, -(int64_t{1} << 44) + 1);
+
+  wp_state.pred = 0;
+  wp_state.UpdateErrors(int64_t{1} << 40, /*x=*/0, /*y=*/0, kWidth);
+  EXPECT_EQ(wp_state.error[kWidth + 2 + 0],
+            std::numeric_limits<int32_t>::min());
+
+  wp_state.pred = 0;
+  wp_state.UpdateErrors(-(int64_t{1} << 40), /*x=*/1, /*y=*/0, kWidth);
+  EXPECT_EQ(wp_state.error[kWidth + 2 + 1],
+            std::numeric_limits<int32_t>::max());
 }
 
 }  // namespace
