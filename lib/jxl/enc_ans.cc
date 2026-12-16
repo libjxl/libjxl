@@ -783,7 +783,6 @@ Status EntropyEncodingData::ChooseUintConfigs(
   }
 
   size_t num_histo = clustered_histograms.size();
-  std::vector<uint8_t> is_valid(num_histo);
   std::vector<size_t> histo_volume(2 * num_histo);
   std::vector<size_t> histo_offset(2 * num_histo + 1);
   std::vector<uint32_t> max_value_per_histo(2 * num_histo);
