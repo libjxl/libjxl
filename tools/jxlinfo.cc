@@ -113,7 +113,7 @@ static int PrintBasicInfo(FILE* file, int verbose) {
     return 0;
   }
 
-  JxlBasicInfo info;
+  JxlBasicInfo info = {};
   int seen_basic_info = 0;
   JxlFrameHeader frame_header;
   int framecount = 0;
