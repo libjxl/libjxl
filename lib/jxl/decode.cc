@@ -2419,7 +2419,8 @@ namespace {
 // Returns the amount of bits needed for getting memory buffer size, and does
 // all error checking required for size checking and format validity.
 JxlDecoderStatus PrepareSizeCheck(const JxlDecoder* dec,
-                                  const JxlPixelFormat* format, size_t* bits) {
+                                  const JxlPixelFormat* format, size_t* bits,
+                                  bool validate_channel_count) {
   if (!dec->got_basic_info) {
     // Don't know image dimensions yet, cannot check for valid size.
     return JXL_DEC_NEED_MORE_INPUT;
@@ -2428,8 +2429,9 @@ JxlDecoderStatus PrepareSizeCheck(const JxlDecoder* dec,
       (!dec->frame_header || dec->frame_stage == FrameStage::kHeader)) {
     return JXL_API_ERROR("Don't know frame dimensions yet");
   }
-  if (format->num_channels > 4) {
-    return JXL_API_ERROR("More than 4 channels not supported");
+  if (format->num_channels > 4 ||
+      (validate_channel_count && format->num_channels == 0)) {
+    return JXL_API_ERROR("Unsupported number of channels");
   }
 
   *bits = BitsPerChannel(format->data_type);
@@ -2486,7 +2488,8 @@ static JxlDecoderStatus GetMinSize(const JxlDecoder* dec,
                                    size_t num_channels, size_t* min_size,
                                    bool preview) {
   size_t bits;
-  JxlDecoderStatus status = PrepareSizeCheck(dec, format, &bits);
+  JxlDecoderStatus status = PrepareSizeCheck(
+      dec, format, &bits, /*validate_channel_count=*/num_channels == 0);
   if (status != JXL_DEC_SUCCESS) return status;
   size_t xsize;
   size_t ysize;
@@ -2686,7 +2689,8 @@ JxlDecoderStatus JxlDecoderSetMultithreadedImageOutCallback(
 
   // Perform error checking for invalid format.
   size_t bits_sink;
-  JxlDecoderStatus status = PrepareSizeCheck(dec, format, &bits_sink);
+  JxlDecoderStatus status = PrepareSizeCheck(dec, format, &bits_sink,
+                                             /*validate_channel_count=*/true);
   if (status != JXL_DEC_SUCCESS) return status;
 
   ResetImageOut(dec, /*clear_ec=*/false);
