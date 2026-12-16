@@ -113,5 +113,78 @@ TEST(TocTest, Test) {
   }
 }
 
+TEST(TocTest, RejectsInvalidEntryCounts) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  const std::vector<uint8_t> bytes(16, 0);
+  std::vector<uint32_t> sizes;
+  std::vector<uint64_t> offsets;
+  std::vector<coeff_order_t> permutation;
+  uint64_t total_size = 0;
+
+  {
+    BitReader reader(bytes);
+    EXPECT_FALSE(ReadToc(memory_manager, /*toc_entries=*/0, &reader, &sizes,
+                         &permutation));
+    EXPECT_TRUE(reader.Close());
+  }
+  {
+    BitReader reader(bytes);
+    EXPECT_FALSE(ReadGroupOffsets(memory_manager, /*toc_entries=*/0, &reader,
+                                  &offsets, &sizes, &total_size));
+    EXPECT_TRUE(reader.Close());
+  }
+  {
+    BitReader reader(bytes);
+    EXPECT_FALSE(ReadToc(memory_manager, /*toc_entries=*/65537, &reader, &sizes,
+                         &permutation));
+    EXPECT_TRUE(reader.Close());
+  }
+}
+
+TEST(TocTest, ClearsStalePermutationWhenNotPresent) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  BitWriter writer{memory_manager};
+  AuxOut aux_out;
+  const std::vector<coeff_order_t> no_perm;
+  const std::vector<size_t> group_sizes = {10, 20};
+  ASSERT_TRUE(WriteTocPermutation(no_perm, &writer, &aux_out));
+  ASSERT_TRUE(WriteTocSizes(group_sizes, &writer, &aux_out));
+
+  // Pre-populate permutation with stale out-of-range values to verify ReadToc
+  // clears it when the bitstream does not signal a permutation.
+  std::vector<uint32_t> decoded_sizes;
+  std::vector<coeff_order_t> decoded_permutation = {99, 100, 101};
+  BitReader reader(writer.GetSpan());
+  ASSERT_TRUE(ReadToc(memory_manager, group_sizes.size(), &reader,
+                      &decoded_sizes, &decoded_permutation));
+  EXPECT_TRUE(reader.Close());
+  EXPECT_TRUE(decoded_permutation.empty());
+  ASSERT_EQ(decoded_sizes.size(), group_sizes.size());
+  EXPECT_EQ(decoded_sizes[0], 10u);
+  EXPECT_EQ(decoded_sizes[1], 20u);
+}
+
+TEST(TocTest, RejectsTruncatedToc) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  const std::vector<uint8_t> one_byte = {0};
+  std::vector<uint32_t> sizes;
+  std::vector<uint64_t> offsets;
+  std::vector<coeff_order_t> permutation;
+  uint64_t total_size = 0;
+
+  {
+    BitReader reader(one_byte);
+    EXPECT_FALSE(ReadToc(memory_manager, /*toc_entries=*/4, &reader, &sizes,
+                         &permutation));
+    EXPECT_TRUE(reader.Close());
+  }
+  {
+    BitReader reader(one_byte);
+    EXPECT_FALSE(ReadGroupOffsets(memory_manager, /*toc_entries=*/4, &reader,
+                                  &offsets, &sizes, &total_size));
+    EXPECT_TRUE(reader.Close());
+  }
+}
+
 }  // namespace
 }  // namespace jxl

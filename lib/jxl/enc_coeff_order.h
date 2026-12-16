@@ -12,6 +12,7 @@
 
 #include "lib/jxl/base/compiler_specific.h"
 #include "lib/jxl/base/rect.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/coeff_order_fwd.h"
 #include "lib/jxl/common.h"
@@ -46,12 +47,10 @@ Status EncodeCoeffOrders(uint16_t used_orders,
                          BitWriter* writer, LayerType layer,
                          AuxOut* JXL_RESTRICT aux_out);
 
-// Encoding/decoding of a single permutation. `size`: number of elements in the
-// permutation. `skip`: number of elements to skip from the *beginning* of the
-// permutation.
-Status EncodePermutation(const coeff_order_t* JXL_RESTRICT order, size_t skip,
-                         size_t size, BitWriter* writer, LayerType layer,
-                         AuxOut* aux_out);
+// Encoding of a single permutation. `skip`: number of elements to skip from the
+// *beginning* of the permutation.
+Status EncodePermutation(Span<const coeff_order_t> order, size_t skip,
+                         BitWriter* writer, LayerType layer, AuxOut* aux_out);
 
 }  // namespace jxl
 

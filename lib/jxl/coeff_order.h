@@ -13,6 +13,7 @@
 #include <cstdint>
 
 #include "lib/jxl/base/compiler_specific.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/coeff_order_fwd.h"
 #include "lib/jxl/frame_dimensions.h"
@@ -51,11 +52,11 @@ constexpr JXL_MAYBE_UNUSED uint32_t kPermutationContexts = 8;
 uint32_t CoeffOrderContext(uint32_t val);
 
 Status DecodeCoeffOrders(JxlMemoryManager* memory_manager, uint16_t used_orders,
-                         uint32_t used_acs, coeff_order_t* order,
+                         uint32_t used_acs, Span<coeff_order_t> order,
                          BitReader* br);
 
 Status DecodePermutation(JxlMemoryManager* memory_manager, size_t skip,
-                         size_t size, coeff_order_t* order, BitReader* br);
+                         Span<coeff_order_t> order, BitReader* br);
 
 }  // namespace jxl
 

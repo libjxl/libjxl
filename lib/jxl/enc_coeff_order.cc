@@ -17,6 +17,7 @@
 #include "lib/jxl/ac_strategy.h"
 #include "lib/jxl/base/compiler_specific.h"
 #include "lib/jxl/base/rect.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/coeff_order.h"
 #include "lib/jxl/coeff_order_fwd.h"
@@ -238,17 +239,22 @@ Status ComputeCoeffOrder(SpeedTier speed, const ACImage& ac_image,
 
 namespace {
 
-Status TokenizePermutation(const coeff_order_t* JXL_RESTRICT order, size_t skip,
-                           size_t size, std::vector<Token>* tokens) {
+Status TokenizePermutation(Span<const coeff_order_t> order, size_t skip,
+                           std::vector<Token>* tokens) {
+  const size_t size = order.size();
+  if (size == 0 || size > kMaxLehmerN || skip > size) {
+    return JXL_FAILURE("Invalid permutation parameters");
+  }
   std::vector<LehmerT> lehmer(size);
   std::vector<uint32_t> temp(size + 1);
   JXL_RETURN_IF_ERROR(
-      ComputeLehmerCode(order, temp.data(), size, lehmer.data()));
+      ComputeLehmerCode(order, Span<uint32_t>(temp.data(), temp.size()),
+                        Span<LehmerT>(lehmer.data(), lehmer.size())));
   size_t end = size;
   while (end > skip && lehmer[end - 1] == 0) {
     --end;
   }
-  tokens->emplace_back(CoeffOrderContext(size),
+  tokens->emplace_back(CoeffOrderContext(static_cast<uint32_t>(size)),
                        static_cast<uint32_t>(end - skip));
   uint32_t last = 0;
   for (size_t i = skip; i < end; ++i) {
@@ -260,12 +266,11 @@ Status TokenizePermutation(const coeff_order_t* JXL_RESTRICT order, size_t skip,
 
 }  // namespace
 
-Status EncodePermutation(const coeff_order_t* JXL_RESTRICT order, size_t skip,
-                         size_t size, BitWriter* writer, LayerType layer,
-                         AuxOut* aux_out) {
+Status EncodePermutation(Span<const coeff_order_t> order, size_t skip,
+                         BitWriter* writer, LayerType layer, AuxOut* aux_out) {
   JxlMemoryManager* memory_manager = writer->memory_manager();
   std::vector<std::vector<Token>> tokens(1);
-  JXL_RETURN_IF_ERROR(TokenizePermutation(order, skip, size, tokens.data()));
+  JXL_RETURN_IF_ERROR(TokenizePermutation(order, skip, tokens.data()));
   EntropyEncodingData codes;
   JXL_ASSIGN_OR_RETURN(
       size_t cost, BuildAndEncodeHistograms(memory_manager, HistogramParams(),
@@ -277,15 +282,25 @@ Status EncodePermutation(const coeff_order_t* JXL_RESTRICT order, size_t skip,
 }
 
 namespace {
-Status EncodeCoeffOrder(const coeff_order_t* JXL_RESTRICT order, AcStrategy acs,
-                        std::vector<Token>* tokens, coeff_order_t* order_zigzag,
-                        std::vector<coeff_order_t>& natural_order_lut) {
+Status EncodeCoeffOrder(Span<const coeff_order_t> order, AcStrategy acs,
+                        std::vector<Token>* tokens,
+                        Span<coeff_order_t> order_zigzag,
+                        Span<const coeff_order_t> natural_order_lut) {
   const size_t llf = acs.covered_blocks_x() * acs.covered_blocks_y();
   const size_t size = kDCTBlockSize * llf;
+  JXL_ENSURE(order.size() >= size);
+  JXL_ENSURE(order_zigzag.size() >= size);
+  JXL_ENSURE(natural_order_lut.size() >= size);
   for (size_t i = 0; i < size; ++i) {
+    if (order[i] >= natural_order_lut.size()) {
+      return JXL_FAILURE("Invalid coefficient order index");
+    }
     order_zigzag[i] = natural_order_lut[order[i]];
   }
-  JXL_RETURN_IF_ERROR(TokenizePermutation(order_zigzag, llf, size, tokens));
+  JXL_ASSIGN_OR_RETURN(Span<coeff_order_t> zigzag_slice,
+                       order_zigzag.subspan(0, size));
+  JXL_RETURN_IF_ERROR(TokenizePermutation(
+      Span<const coeff_order_t>(zigzag_slice), llf, tokens));
   return true;
 }
 }  // namespace
@@ -298,23 +313,30 @@ Status EncodeCoeffOrders(uint16_t used_orders,
   size_t mem_bytes = AcStrategy::kMaxCoeffArea * sizeof(coeff_order_t);
   JXL_ASSIGN_OR_RETURN(auto mem,
                        AlignedMemory::Create(memory_manager, mem_bytes));
+  Span<coeff_order_t> order_zigzag(mem.address<coeff_order_t>(),
+                                   AcStrategy::kMaxCoeffArea);
+  Span<const coeff_order_t> order_span(order, kCoeffOrderMaxSize);
   uint16_t computed = 0;
   std::vector<std::vector<Token>> tokens(1);
   std::vector<coeff_order_t> natural_order_lut;
   for (uint8_t o = 0; o < AcStrategy::kNumValidStrategies; ++o) {
     uint8_t ord = kStrategyOrder[o];
-    if (computed & (1 << ord)) continue;
-    computed |= 1 << ord;
-    if ((used_orders & (1 << ord)) == 0) continue;
+    if (computed & (1u << ord)) continue;
+    computed |= static_cast<uint16_t>(1u << ord);
+    if ((used_orders & (1u << ord)) == 0) continue;
     AcStrategy acs = AcStrategy::FromRawStrategy(o);
     const size_t llf = acs.covered_blocks_x() * acs.covered_blocks_y();
     const size_t size = kDCTBlockSize * llf;
     if (natural_order_lut.size() < size) natural_order_lut.resize(size);
     acs.ComputeNaturalCoeffOrderLut(natural_order_lut.data());
+    JXL_ASSIGN_OR_RETURN(
+        Span<const coeff_order_t> lut_slice,
+        Span<const coeff_order_t>(natural_order_lut).subspan(0, size));
     for (size_t c = 0; c < 3; c++) {
-      JXL_RETURN_IF_ERROR(
-          EncodeCoeffOrder(&order[CoeffOrderOffset(ord, c)], acs, tokens.data(),
-                           mem.address<coeff_order_t>(), natural_order_lut));
+      JXL_ASSIGN_OR_RETURN(Span<const coeff_order_t> coeff_slice,
+                           order_span.subspan(CoeffOrderOffset(ord, c), size));
+      JXL_RETURN_IF_ERROR(EncodeCoeffOrder(coeff_slice, acs, tokens.data(),
+                                           order_zigzag, lut_slice));
     }
   }
   // Do not write anything if no order is used.
