@@ -22,6 +22,7 @@
 #include "lib/jxl/enc_ans_simd.h"
 #include "lib/jxl/enc_aux_out.h"
 #include "lib/jxl/enc_bit_writer.h"
+#include "lib/jxl/enc_lz77.h"
 #include "lib/jxl/memory_manager_internal.h"
 #include "lib/jxl/test_memory_manager.h"
 #include "lib/jxl/test_utils.h"
@@ -299,6 +300,37 @@ TEST(ANSTest, TestCheckpointingANSLZ77) {
 
 TEST(ANSTest, TestCheckpointingPrefixLZ77) {
   TestCheckpointing(/*ans=*/false, /*lz77=*/true);
+}
+
+TEST(ANSTest, Lz77EvictedSpecialDistance) {
+  HistogramParams params;
+  params.lz77_method = HistogramParams::LZ77Method::kLZ77b1w3t;
+  params.image_widths = {16};
+  LZ77Params lz77;
+  lz77.nonserialized_distance_context = 1;
+  for (size_t second_length : {7u, 8u}) {
+    // The final eight tokens repeat the start of the stream. Position 32
+    // evicts 0 from the bucket, then the shorter match at 56 evicts 32.
+    std::vector<std::vector<Token>> input(1);
+    for (size_t i = 0; i < 72; ++i) {
+      input[0].emplace_back(0, 1000 + i);
+    }
+    for (size_t i = 0; i < 8; ++i) {
+      if (i < second_length) input[0][32 + i] = input[0][i];
+      if (i < 3) input[0][56 + i] = input[0][i];
+      input[0][64 + i] = input[0][i];
+    }
+    const auto result = ApplyLZ77(params, 1, input, lz77);
+    ASSERT_EQ(1u, result.size());
+    const auto& out = result[0];
+    ASSERT_GE(out.size(), 2u);
+    const Token& length = out[out.size() - 2];
+    ASSERT_TRUE(length.is_lz77_length);
+    EXPECT_EQ(8u, length.value + lz77.min_length);
+    // Four rows back (symbol 22) wins on length. On a tie, two rows
+    // back (symbol 4) wins on the smaller distance symbol.
+    EXPECT_EQ(second_length == 8 ? 4u : 22u, out.back().value);
+  }
 }
 
 void TestLz77MatchDistanceWindow(HistogramParams::LZ77Method method, bool ans) {

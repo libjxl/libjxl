@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <unordered_map>
 #include <vector>
@@ -486,7 +487,10 @@ public:
                 for (size_t i = 0; i < n; ++i) {
                     int dist = SpecialDistance(i, distance_multiplier);
                     if (dist > 0 && static_cast<size_t>(dist) <= kWindowSize) {
-                        special_dists_.push_back({static_cast<uint32_t>(dist), static_cast<uint8_t>(i)});
+                      max_special_dist_ = std::max(max_special_dist_,
+                                                   static_cast<size_t>(dist));
+                      special_dists_.push_back({static_cast<uint32_t>(dist),
+                                                static_cast<uint8_t>(i)});
                     }
                 }
             }
@@ -508,22 +512,47 @@ public:
         if (hash_table_[h].size == kBucketSize) {
             const uint32_t oldest_pos = hash_table_[h].data[hash_table_[h].idx];
             const size_t max_safe_dist = pos - oldest_pos;
-            for (const auto& sd : special_dists_) {
-                if (sd.dist <= max_safe_dist || sd.dist > pos) continue;
-                const size_t req_len =
-                    len == 0 ? min_len : (sd.symbol < dist_symbol ? len : len + 1);
-                if (pos + req_len > data_.size()) continue;
-                const size_t candidate = pos - sd.dist;
-                if (data_[candidate + req_len - 1] != data_[pos + req_len - 1] ||
-                    data_[candidate] != data_[pos]) {
-                    continue;
+            auto check = [&](const PrecomputedSpecialDist& sd) {
+              if (sd.dist <= max_safe_dist || sd.dist > pos) return;
+              const size_t req_len =
+                  len == 0 ? min_len
+                           : (sd.symbol < dist_symbol ? len : len + 1);
+              if (pos + req_len > data_.size()) return;
+              const size_t candidate = pos - sd.dist;
+              if (data_[candidate + req_len - 1] != data_[pos + req_len - 1] ||
+                  data_[candidate] != data_[pos]) {
+                return;
+              }
+              size_t cur_length = MatchLength(candidate, pos);
+              if (cur_length < req_len) return;
+              len = cur_length;
+              dist_symbol = sd.symbol;
+            };
+            // Once all special distances are in range, test their three-token
+            // prefixes in a batch. Every valid match must pass this filter.
+            // Visit set bits in table order to preserve ties and duplicate
+            // distances.
+            if (kBucketSize == 1 && kSpecialDistancesToCheck <= 32 &&
+                special_dists_.size() == kSpecialDistancesToCheck &&
+                pos >= max_special_dist_ && min_len >= 3 &&
+                data_.size() - pos >= 3) {
+              if (max_safe_dist < max_special_dist_) {
+                const uint32_t* p = data_.data() + pos;
+                uint32_t mask = 0;
+
+                for (size_t i = 0; i < kSpecialDistancesToCheck; ++i) {
+                  const size_t d = special_dists_[i].dist;
+                  const uint32_t hit =
+                      std::memcmp(p, p - d, 3 * sizeof(*p)) == 0;
+                  mask |= hit << i;
                 }
-                size_t cur_length = MatchLength(candidate, pos);
-                if (cur_length < req_len) {
-                    continue;
+                while (mask) {
+                  check(special_dists_[Num0BitsBelowLS1Bit_Nonzero(mask)]);
+                  mask &= mask - 1;
                 }
-                len = cur_length;
-                dist_symbol = sd.symbol;
+              }
+            } else {
+              for (const auto& sd : special_dists_) check(sd);
             }
         }
 
@@ -602,6 +631,7 @@ private:
     uint32_t hash_mask_;
     std::vector<HashBucket> hash_table_;
     std::vector<int8_t> special_dist_table_;
+    size_t max_special_dist_ = 0;
     std::vector<PrecomputedSpecialDist> special_dists_;
     size_t num_special_distances_;
 };
