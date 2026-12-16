@@ -161,7 +161,7 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
     for (size_t i = 0; i < numtags; i++) {
       if (pos + 12 > size) break;
 
-      Tag tag = DecodeKeyword(icc, size, pos + 0);
+      Tag tag = DecodeKeyword(Bytes(icc, size), pos + 0);
       uint32_t tagstart = DecodeUint32(icc, size, pos + 4);
       uint32_t tagsize = DecodeUint32(icc, size, pos + 8);
       pos += 12;
@@ -181,8 +181,8 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
 
       if (tag == kRtrcTag && pos + 24 < size) {
         bool ok = true;
-        ok &= DecodeKeyword(icc, size, pos + 0) == kGtrcTag;
-        ok &= DecodeKeyword(icc, size, pos + 12) == kBtrcTag;
+        ok &= DecodeKeyword(Bytes(icc, size), pos + 0) == kGtrcTag;
+        ok &= DecodeKeyword(Bytes(icc, size), pos + 12) == kBtrcTag;
         if (ok) {
           for (size_t kk = 0; kk < 8; kk++) {
             if (icc[pos - 8 + kk] != icc[pos + 4 + kk]) ok = false;
@@ -198,8 +198,8 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
 
       if (tag == kRxyzTag && pos + 24 < size) {
         bool ok = true;
-        ok &= DecodeKeyword(icc, size, pos + 0) == kGxyzTag;
-        ok &= DecodeKeyword(icc, size, pos + 12) == kBxyzTag;
+        ok &= DecodeKeyword(Bytes(icc, size), pos + 0) == kGxyzTag;
+        ok &= DecodeKeyword(Bytes(icc, size), pos + 12) == kBxyzTag;
         uint32_t offsetr = tagstart;
         uint32_t offsetg = DecodeUint32(icc, size, pos + 4);
         uint32_t offsetb = DecodeUint32(icc, size, pos + 16);
@@ -282,7 +282,7 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
     if (commands_add.empty() && data_add.empty() && tagmap.count(pos) &&
         pos + 4 <= size) {
       size_t index = tagmap[pos];
-      tag = DecodeKeyword(icc, size, pos);
+      tag = DecodeKeyword(Bytes(icc, size), pos);
       tagstart = tagstarts[index];
       tagsize = tagsizes[index];
 
@@ -325,7 +325,7 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
     }
 
     if (tag == kMab_Tag || tag == kMba_Tag) {
-      Tag subTag = DecodeKeyword(icc, size, pos);
+      Tag subTag = DecodeKeyword(Bytes(icc, size), pos);
       if (pos + 12 < size && (subTag == kCurvTag || subTag == kVcgtTag) &&
           DecodeUint32(icc, size, pos + 4) == 0) {
         uint32_t num = DecodeUint32(icc, size, pos + 8) * 2;
@@ -396,7 +396,7 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
     }
 
     if (commands_add.empty() && data_add.empty() && pos + 20 <= size) {
-      Tag subTag = DecodeKeyword(icc, size, pos);
+      Tag subTag = DecodeKeyword(Bytes(icc, size), pos);
       if (subTag == kXyz_Tag && DecodeUint32(icc, size, pos + 4) == 0) {
         JXL_RETURN_IF_ERROR(commands_add.push_back(kCommandXYZ));
         pos += 8;
@@ -408,7 +408,7 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
 
     if (commands_add.empty() && data_add.empty() && pos + 8 <= size) {
       if (DecodeUint32(icc, size, pos + 4) == 0) {
-        Tag subTag = DecodeKeyword(icc, size, pos);
+        Tag subTag = DecodeKeyword(Bytes(icc, size), pos);
         for (size_t i = 0; i < kNumTypeStrings; i++) {
           if (subTag == *kTypeStrings[i]) {
             JXL_RETURN_IF_ERROR(
