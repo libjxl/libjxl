@@ -33,7 +33,8 @@ Status DecodeImageGIF(Span<const uint8_t> bytes, const ColorHints& color_hints,
 #include <jxl/types.h>
 
 #include <algorithm>
-#include <cstring>
+#include <cstddef>
+#include <cstdio>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -76,8 +77,10 @@ Status ensure_have_alpha(PackedFrame* frame) {
                                            frame->color.ysize, alpha_format));
   frame->extra_channels.emplace_back(std::move(image));
   // We need to set opaque-by-default.
-  std::fill_n(static_cast<uint8_t*>(frame->extra_channels[0].pixels()),
-              frame->color.xsize * frame->color.ysize, 255u);
+  Span<uint8_t> alpha_span(
+      static_cast<uint8_t*>(frame->extra_channels[0].pixels()),
+      frame->extra_channels[0].pixels_size);
+  std::fill(alpha_span.begin(), alpha_span.end(), 255u);
   return true;
 }
 }  // namespace
@@ -89,16 +92,21 @@ Status DecodeImageGIF(Span<const uint8_t> bytes, const ColorHints& color_hints,
                       const SizeConstraints* constraints) {
   int error = GIF_OK;
   ReadState state = {bytes};
-  const auto ReadFromSpan = [](GifFileType* const gif, GifByteType* const bytes,
-                               int n) {
+  const auto ReadFromSpan = [](GifFileType* const gif,
+                               GifByteType* const out_bytes, int n) -> int {
+    if (n <= 0) return 0;
     ReadState* const state = reinterpret_cast<ReadState*>(gif->UserData);
     // giflib API requires the input size `n` to be signed int.
-    if (static_cast<size_t>(n) > state->bytes.size()) {
-      n = state->bytes.size();
-    }
-    memcpy(bytes, state->bytes.data(), n);
-    if (!state->bytes.remove_prefix(n)) return 0;
-    return n;
+    const size_t to_read =
+        std::min(static_cast<size_t>(n), state->bytes.size());
+    if (to_read == 0) return 0;
+    auto chunk = state->bytes.subspan(0, to_read);
+    if (!chunk.ok()) return 0;
+    const Span<const uint8_t> src = std::move(chunk).value_();
+    Span<GifByteType> dst(out_bytes, to_read);
+    std::copy(src.begin(), src.end(), dst.begin());
+    if (!state->bytes.remove_prefix(to_read)) return 0;
+    return static_cast<int>(to_read);
   };
   GifUniquePtr gif(DGifOpen(&state, ReadFromSpan, &error));
   if (gif == nullptr) {
@@ -115,21 +123,40 @@ Status DecodeImageGIF(Span<const uint8_t> bytes, const ColorHints& color_hints,
   }
 
   msan::UnpoisonMemory(gif.get(), sizeof(*gif));
+  if (gif->ImageCount < 0 ||
+      (gif->ImageCount > 0 && gif->SavedImages == nullptr)) {
+    return JXL_FAILURE("Invalid GIF image count");
+  }
+  Span<const GifColorType> global_colors;
   if (gif->SColorMap) {
     msan::UnpoisonMemory(gif->SColorMap, sizeof(*gif->SColorMap));
+    if (gif->SColorMap->ColorCount < 0 ||
+        (gif->SColorMap->ColorCount > 0 && gif->SColorMap->Colors == nullptr)) {
+      return JXL_FAILURE("Invalid GIF color map");
+    }
     msan::UnpoisonMemory(
         gif->SColorMap->Colors,
         sizeof(*gif->SColorMap->Colors) * gif->SColorMap->ColorCount);
+    global_colors = Span<const GifColorType>(
+        gif->SColorMap->Colors,
+        static_cast<size_t>(gif->SColorMap->ColorCount));
   }
   msan::UnpoisonMemory(gif->SavedImages,
                        sizeof(*gif->SavedImages) * gif->ImageCount);
+  const Span<const SavedImage> saved_images(
+      gif->SavedImages, static_cast<size_t>(gif->ImageCount));
 
+  if (gif->SWidth < 0 || gif->SHeight < 0) {
+    return JXL_FAILURE("Invalid GIF dimensions");
+  }
   JXL_RETURN_IF_ERROR(
       VerifyDimensions<uint32_t>(constraints, gif->SWidth, gif->SHeight));
   uint64_t total_pixel_count =
       static_cast<uint64_t>(gif->SWidth) * gif->SHeight;
-  for (int i = 0; i < gif->ImageCount; ++i) {
-    const SavedImage& image = gif->SavedImages[i];
+  for (const SavedImage& image : saved_images) {
+    if (image.ImageDesc.Width < 0 || image.ImageDesc.Height < 0) {
+      return JXL_FAILURE("Invalid GIF frame geometry");
+    }
     uint32_t w = image.ImageDesc.Width;
     uint32_t h = image.ImageDesc.Height;
     JXL_RETURN_IF_ERROR(VerifyDimensions<uint32_t>(constraints, w, h));
@@ -144,8 +171,8 @@ Status DecodeImageGIF(Span<const uint8_t> bytes, const ColorHints& color_hints,
   }
 
   if (!gif->SColorMap) {
-    for (int i = 0; i < gif->ImageCount; ++i) {
-      if (!gif->SavedImages[i].ImageDesc.ColorMap) {
+    for (const SavedImage& image : saved_images) {
+      if (!image.ImageDesc.ColorMap) {
         return JXL_FAILURE("Missing GIF color map");
       }
     }
@@ -159,7 +186,7 @@ Status DecodeImageGIF(Span<const uint8_t> bytes, const ColorHints& color_hints,
   }
 
   ppf->frames.clear();
-  ppf->frames.reserve(gif->ImageCount);
+  ppf->frames.reserve(saved_images.size());
 
   ppf->info.xsize = gif->SWidth;
   ppf->info.ysize = gif->SHeight;
@@ -194,33 +221,50 @@ Status DecodeImageGIF(Span<const uint8_t> bytes, const ColorHints& color_hints,
   };
 
   GifColorType background_color;
-  if (gif->SColorMap == nullptr ||
-      gif->SBackGroundColor >= gif->SColorMap->ColorCount) {
+  if (gif->SColorMap == nullptr || gif->SBackGroundColor < 0 ||
+      static_cast<size_t>(gif->SBackGroundColor) >= global_colors.size()) {
     background_color = {0, 0, 0};
   } else {
-    background_color = gif->SColorMap->Colors[gif->SBackGroundColor];
+    background_color = global_colors[gif->SBackGroundColor];
   }
   const PackedRgba background_rgba{background_color.Red, background_color.Green,
                                    background_color.Blue, 0};
   JXL_ASSIGN_OR_RETURN(
       PackedFrame canvas,
       PackedFrame::Create(gif->SWidth, gif->SHeight, canvas_format));
-  std::fill_n(static_cast<PackedRgba*>(canvas.color.pixels()),
-              canvas.color.xsize * canvas.color.ysize, background_rgba);
+  JXL_DASSERT(canvas.color.pixels_size ==
+              canvas.color.xsize * canvas.color.ysize * sizeof(PackedRgba));
+  {
+    Span<PackedRgba> canvas_span(
+        static_cast<PackedRgba*>(canvas.color.pixels()),
+        canvas.color.xsize * canvas.color.ysize);
+    std::fill(canvas_span.begin(), canvas_span.end(), background_rgba);
+  }
   Rect canvas_rect{0, 0, canvas.color.xsize, canvas.color.ysize};
 
   Rect previous_rect_if_restore_to_background;
 
   bool replace = true;
   bool last_base_was_none = true;
-  for (int i = 0; i < gif->ImageCount; ++i) {
-    const SavedImage& image = gif->SavedImages[i];
-    msan::UnpoisonMemory(image.RasterBits, sizeof(*image.RasterBits) *
-                                               image.ImageDesc.Width *
-                                               image.ImageDesc.Height);
+  for (size_t i = 0; i < saved_images.size(); ++i) {
+    const SavedImage& image = saved_images[i];
+    if (image.ImageDesc.Left < 0 || image.ImageDesc.Top < 0 ||
+        image.ImageDesc.Width < 0 || image.ImageDesc.Height < 0) {
+      return JXL_FAILURE("Invalid GIF frame geometry");
+    }
     const Rect image_rect(image.ImageDesc.Left, image.ImageDesc.Top,
                           image.ImageDesc.Width, image.ImageDesc.Height);
+    const size_t raster_pixels = image_rect.xsize() * image_rect.ysize();
+    if (raster_pixels > 0 && image.RasterBits == nullptr) {
+      return JXL_FAILURE("Missing GIF raster bits");
+    }
+    msan::UnpoisonMemory(image.RasterBits,
+                         sizeof(*image.RasterBits) * raster_pixels);
+    const Span<const GifByteType> raster_bits(image.RasterBits, raster_pixels);
 
+    if (!image_rect.IsInside(canvas_rect)) {
+      return JXL_FAILURE("GIF frame extends outside of the canvas");
+    }
     Rect total_rect;
     if (previous_rect_if_restore_to_background.xsize() != 0 ||
         previous_rect_if_restore_to_background.ysize() != 0) {
@@ -243,9 +287,6 @@ Status DecodeImageGIF(Span<const uint8_t> bytes, const ColorHints& color_hints,
       total_rect = image_rect;
       replace = false;
     }
-    if (!image_rect.IsInside(canvas_rect)) {
-      return JXL_FAILURE("GIF frame extends outside of the canvas");
-    }
 
     // Allocates the frame buffer.
     {
@@ -267,8 +308,14 @@ Status DecodeImageGIF(Span<const uint8_t> bytes, const ColorHints& color_hints,
       // "no alpha channel = no transparency".
       if (a == 255 && frame->extra_channels.empty()) return true;
       JXL_RETURN_IF_ERROR(ensure_have_alpha(frame));
-      static_cast<uint8_t*>(
-          frame->extra_channels[0].pixels())[y * frame->color.xsize + x] = a;
+      Span<uint8_t> alpha_span(
+          static_cast<uint8_t*>(frame->extra_channels[0].pixels()),
+          frame->extra_channels[0].pixels_size);
+      const size_t idx = y * frame->color.xsize + x;
+      if (idx >= alpha_span.size()) {
+        return JXL_FAILURE("GIF alpha index out of bounds");
+      }
+      alpha_span[idx] = a;
       return true;
     };
 
@@ -276,10 +323,16 @@ Status DecodeImageGIF(Span<const uint8_t> bytes, const ColorHints& color_hints,
         image.ImageDesc.ColorMap ? image.ImageDesc.ColorMap : gif->SColorMap;
     JXL_ENSURE(color_map);
     msan::UnpoisonMemory(color_map, sizeof(*color_map));
+    if (color_map->ColorCount < 0 ||
+        (color_map->ColorCount > 0 && color_map->Colors == nullptr)) {
+      return JXL_FAILURE("Invalid GIF color map");
+    }
     msan::UnpoisonMemory(color_map->Colors,
                          sizeof(*color_map->Colors) * color_map->ColorCount);
+    const Span<const GifColorType> colors(
+        color_map->Colors, static_cast<size_t>(color_map->ColorCount));
     GraphicsControlBlock gcb;
-    DGifSavedExtensionToGCB(gif.get(), i, &gcb);
+    DGifSavedExtensionToGCB(gif.get(), static_cast<int>(i), &gcb);
     msan::UnpoisonMemory(&gcb, sizeof(gcb));
     bool is_full_size = total_rect.x0() == 0 && total_rect.y0() == 0 &&
                         total_rect.xsize() == canvas.color.xsize &&
@@ -308,8 +361,8 @@ Status DecodeImageGIF(Span<const uint8_t> bytes, const ColorHints& color_hints,
            total_rect.ysize() != canvas.color.ysize || !replace)) {
         if (!JXL_IS_DEBUG_BUILD) {
           fprintf(stderr,
-              "GIF with dispose-to-0 is not supported for non-full or blended "
-              "frames\n");
+                  "GIF with dispose-to-0 is not supported for non-full or "
+                  "blended frames\n");
         }
         return JXL_FAILURE(
             "GIF with dispose-to-0 is not supported"
@@ -335,22 +388,29 @@ Status DecodeImageGIF(Span<const uint8_t> bytes, const ColorHints& color_hints,
         PackedImage new_canvas_image,
         PackedImage::Create(canvas.color.xsize, canvas.color.ysize,
                             canvas.color.format));
-    memcpy(new_canvas_image.pixels(), canvas.color.pixels(),
-           new_canvas_image.pixels_size);
+    const Span<const PackedRgba> old_canvas_span(
+        static_cast<const PackedRgba*>(canvas.color.pixels()),
+        canvas.color.xsize * canvas.color.ysize);
+    Span<PackedRgba> new_canvas_span(
+        static_cast<PackedRgba*>(new_canvas_image.pixels()),
+        new_canvas_image.xsize * new_canvas_image.ysize);
+    std::copy(old_canvas_span.begin(), old_canvas_span.end(),
+              new_canvas_span.begin());
     for (size_t y = 0, byte_index = 0; y < image_rect.ysize(); ++y) {
-      // Assumes format.align == 0. row points to the beginning of the y row in
-      // the image_rect.
-      PackedRgba* row = static_cast<PackedRgba*>(new_canvas_image.pixels()) +
-                        (y + image_rect.y0()) * new_canvas_image.xsize +
-                        image_rect.x0();
+      // Assumes format.align == 0. row covers the y row in the image_rect.
+      JXL_ASSIGN_OR_RETURN(
+          Span<PackedRgba> row,
+          new_canvas_span.subspan(
+              (y + image_rect.y0()) * new_canvas_image.xsize + image_rect.x0(),
+              image_rect.xsize()));
       for (size_t x = 0; x < image_rect.xsize(); ++x, ++byte_index) {
-        const GifByteType byte = image.RasterBits[byte_index];
-        if (byte >= color_map->ColorCount) {
+        const GifByteType byte = raster_bits[byte_index];
+        if (byte >= colors.size()) {
           return JXL_FAILURE("GIF color is out of bounds");
         }
 
         if (byte == gcb.TransparentColor) continue;
-        GifColorType color = color_map->Colors[byte];
+        GifColorType color = colors[byte];
         row[x].r = color.Red;
         row[x].g = color.Green;
         row[x].b = color.Blue;
@@ -358,14 +418,24 @@ Status DecodeImageGIF(Span<const uint8_t> bytes, const ColorHints& color_hints,
       }
     }
     const PackedImage& sub_frame_image = frame->color;
+    JXL_DASSERT(sub_frame_image.pixels_size == sub_frame_image.xsize *
+                                                   sub_frame_image.ysize *
+                                                   sizeof(PackedRgb));
+    Span<PackedRgb> sub_frame_span(
+        static_cast<PackedRgb*>(sub_frame_image.pixels()),
+        sub_frame_image.xsize * sub_frame_image.ysize);
     if (replace) {
       // Copy from the new canvas image to the subframe
       for (size_t y = 0; y < total_rect.ysize(); ++y) {
-        const PackedRgba* row_in =
-            static_cast<const PackedRgba*>(new_canvas_image.pixels()) +
-            (y + total_rect.y0()) * new_canvas_image.xsize + total_rect.x0();
-        PackedRgb* row_out = static_cast<PackedRgb*>(sub_frame_image.pixels()) +
-                             y * sub_frame_image.xsize;
+        JXL_ASSIGN_OR_RETURN(
+            const Span<PackedRgba> row_in,
+            new_canvas_span.subspan(
+                (y + total_rect.y0()) * new_canvas_image.xsize +
+                    total_rect.x0(),
+                sub_frame_image.xsize));
+        JXL_ASSIGN_OR_RETURN(Span<PackedRgb> row_out,
+                             sub_frame_span.subspan(y * sub_frame_image.xsize,
+                                                    sub_frame_image.xsize));
         for (size_t x = 0; x < sub_frame_image.xsize; ++x) {
           row_out[x].r = row_in[x].r;
           row_out[x].g = row_in[x].g;
@@ -376,11 +446,12 @@ Status DecodeImageGIF(Span<const uint8_t> bytes, const ColorHints& color_hints,
     } else {
       for (size_t y = 0, byte_index = 0; y < image_rect.ysize(); ++y) {
         // Assumes format.align == 0
-        PackedRgb* row = static_cast<PackedRgb*>(sub_frame_image.pixels()) +
-                         y * sub_frame_image.xsize;
+        JXL_ASSIGN_OR_RETURN(Span<PackedRgb> row,
+                             sub_frame_span.subspan(y * sub_frame_image.xsize,
+                                                    image_rect.xsize()));
         for (size_t x = 0; x < image_rect.xsize(); ++x, ++byte_index) {
-          const GifByteType byte = image.RasterBits[byte_index];
-          if (byte >= color_map->ColorCount) {
+          const GifByteType byte = raster_bits[byte_index];
+          if (byte >= colors.size()) {
             return JXL_FAILURE("GIF color is out of bounds");
           }
           if (byte == gcb.TransparentColor) {
@@ -390,7 +461,7 @@ Status DecodeImageGIF(Span<const uint8_t> bytes, const ColorHints& color_hints,
             JXL_RETURN_IF_ERROR(set_pixel_alpha(x, y, 0));
             continue;
           }
-          GifColorType color = color_map->Colors[byte];
+          GifColorType color = colors[byte];
           row[x].r = color.Red;
           row[x].g = color.Green;
           row[x].b = color.Blue;
@@ -408,19 +479,26 @@ Status DecodeImageGIF(Span<const uint8_t> bytes, const ColorHints& color_hints,
         canvas.color = std::move(new_canvas_image);
         break;
 
-      case DISPOSE_BACKGROUND:
-        std::fill_n(static_cast<PackedRgba*>(canvas.color.pixels()),
-                    canvas.color.xsize * canvas.color.ysize, background_rgba);
+      case DISPOSE_BACKGROUND: {
+        Span<PackedRgba> canvas_span(
+            static_cast<PackedRgba*>(canvas.color.pixels()),
+            canvas.color.xsize * canvas.color.ysize);
+        std::fill(canvas_span.begin(), canvas_span.end(), background_rgba);
         previous_rect_if_restore_to_background = image_rect;
         break;
+      }
 
       case DISPOSE_PREVIOUS:
         break;
 
       case DISPOSAL_UNSPECIFIED:
-      default:
-        std::fill_n(static_cast<PackedRgba*>(canvas.color.pixels()),
-                    canvas.color.xsize * canvas.color.ysize, background_rgba);
+      default: {
+        Span<PackedRgba> canvas_span(
+            static_cast<PackedRgba*>(canvas.color.pixels()),
+            canvas.color.xsize * canvas.color.ysize);
+        std::fill(canvas_span.begin(), canvas_span.end(), background_rgba);
+        break;
+      }
     }
   }
   // Finally, if any frame has an alpha-channel, every frame will need
