@@ -282,11 +282,11 @@ struct BitWriter {
     {
       for (size_t i = 0; i < n; i++) {
         this->buffer |= bits[i] << this->bits_in_buffer;
-        memcpy(this->data.get() + this->bytes_written, &this->buffer, 8);
         uint64_t shift = 64 - this->bits_in_buffer;
         this->bits_in_buffer += nbits[i];
         // This `if` seems to be faster than using ternaries.
         if (this->bits_in_buffer >= 64) {
+          memcpy(this->data.get() + this->bytes_written, &this->buffer, 8);
           uint64_t next_buffer = shift >= 64 ? 0 : bits[i] >> shift;
           this->buffer = next_buffer;
           this->bits_in_buffer -= 64;
