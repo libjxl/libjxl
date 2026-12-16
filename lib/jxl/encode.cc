@@ -2595,10 +2595,13 @@ static bool CanDoFastLossless(const JxlEncoderFrameSettings* frame_settings,
           frame_settings->enc->metadata.m.bit_depth.bits_per_sample) {
     return false;
   }
-  // TODO(veluca): implement support for LSB-padded input in fast_lossless.
-  if (frame_settings->values.image_bit_depth.type ==
-          JxlBitDepthType::JXL_BIT_DEPTH_FROM_PIXEL_FORMAT &&
-      frame_settings->enc->metadata.m.bit_depth.bits_per_sample % 8 != 0) {
+  if (frame_settings->enc->metadata.m.bit_depth.floating_point_sample &&
+      frame_settings->enc->metadata.m.bit_depth.bits_per_sample != 16) {
+    return false;
+  }
+  if (has_alpha &&
+      frame_settings->enc->metadata.m.GetAlphaBits() !=
+          frame_settings->enc->metadata.m.bit_depth.bits_per_sample) {
     return false;
   }
   if (!frame_settings->values.frame_name.empty()) {
@@ -2701,12 +2704,17 @@ JxlEncoderStatus JxlEncoderAddImageFrameInternal(
         pixel_format.endianness == JXL_BIG_ENDIAN ||
         (pixel_format.endianness == JXL_NATIVE_ENDIAN && !IsLittleEndian());
 
+    const bool rescale_input =
+        frame_settings->values.image_bit_depth.type ==
+            JxlBitDepthType::JXL_BIT_DEPTH_FROM_PIXEL_FORMAT &&
+        frame_settings->enc->metadata.m.bit_depth.bits_per_sample % 8 != 0;
+
     RunnerTicket ticket{frame_settings->enc->thread_pool.get()};
     JXL_BOOL oneshot = TO_JXL_BOOL(!frame_data.StreamingInput());
     auto* frame_state = JxlFastLosslessPrepareFrame(
         frame_data.GetInputSource(), xsize, ysize, num_channels,
         frame_settings->enc->metadata.m.bit_depth.bits_per_sample, big_endian,
-        /*effort=*/2, oneshot);
+        rescale_input, /*effort=*/2, oneshot);
     if (!frame_state) {
       return JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_GENERIC,
                            "Internal: JxlFastLosslessPrepareFrame failed");
