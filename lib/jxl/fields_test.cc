@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 
 #include "lib/jxl/base/common.h"
@@ -451,6 +452,337 @@ TEST(FieldsTest, TestOldDecoderNewData) {
   EXPECT_EQ(new_bundle.old_f, old_bundle.old_f);
   EXPECT_EQ(new_bundle.old_large, old_bundle.old_large);
   // (Can't check new fields because old decoder doesn't know about them)
+}
+
+struct NestedInnerBundle : public Fields {
+  NestedInnerBundle() { Bundle::Init(this); }
+  JXL_FIELDS_NAME(NestedInnerBundle)
+
+  Status VisitFields(Visitor* JXL_RESTRICT visitor) override {
+    JXL_QUIET_RETURN_IF_ERROR(visitor->Bits(4, 0, &val));
+    JXL_QUIET_RETURN_IF_ERROR(visitor->BeginExtensions(&extensions));
+    return visitor->EndExtensions();
+  }
+
+  uint32_t val;
+  uint64_t extensions;
+};
+
+struct NestedOuterBundle : public Fields {
+  NestedOuterBundle() { Bundle::Init(this); }
+  JXL_FIELDS_NAME(NestedOuterBundle)
+
+  Status VisitFields(Visitor* JXL_RESTRICT visitor) override {
+    JXL_QUIET_RETURN_IF_ERROR(visitor->VisitNested(&inner));
+    JXL_QUIET_RETURN_IF_ERROR(visitor->BeginExtensions(&extensions));
+    return visitor->EndExtensions();
+  }
+
+  NestedInnerBundle inner;
+  uint64_t extensions;
+};
+
+struct ExtensionContainingNestedBundle : public Fields {
+  ExtensionContainingNestedBundle() { Bundle::Init(this); }
+  JXL_FIELDS_NAME(ExtensionContainingNestedBundle)
+
+  Status VisitFields(Visitor* JXL_RESTRICT visitor) override {
+    JXL_QUIET_RETURN_IF_ERROR(visitor->Bits(4, 0, &outer_val));
+    JXL_QUIET_RETURN_IF_ERROR(visitor->BeginExtensions(&extensions));
+    if (visitor->Conditional((extensions & 1) != 0)) {
+      JXL_QUIET_RETURN_IF_ERROR(visitor->VisitNested(&inner));
+    }
+    return visitor->EndExtensions();
+  }
+
+  uint32_t outer_val;
+  uint64_t extensions;
+  NestedInnerBundle inner;
+};
+
+struct OverflowCheckBitsBundle : public Fields {
+  OverflowCheckBitsBundle() { Bundle::Init(this); }
+  JXL_FIELDS_NAME(OverflowCheckBitsBundle)
+
+  Status VisitFields(Visitor* JXL_RESTRICT visitor) override {
+    JXL_QUIET_RETURN_IF_ERROR(visitor->Bits(4, 0, &tag));
+    if (visitor->IsReading()) {
+      JXL_RETURN_IF_ERROR(
+          CheckHasEnoughBits(visitor, std::numeric_limits<size_t>::max()));
+    }
+    return true;
+  }
+
+  uint32_t tag;
+};
+
+TEST(FieldsTest, NestedBundleInnerExtensionOuterNone) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  BitWriter writer{memory_manager};
+  ASSERT_TRUE(
+      writer.WithMaxBits(128, LayerType::Header, nullptr, [&]() -> Status {
+        writer.Write(4, 5);
+        JXL_RETURN_IF_ERROR(
+            U64Coder::Write(1, &writer));  // inner.extensions = 1
+        JXL_RETURN_IF_ERROR(
+            U64Coder::Write(8, &writer));  // inner ext[0] = 8 bits
+        writer.Write(8, 0xAA);
+        JXL_RETURN_IF_ERROR(
+            U64Coder::Write(0, &writer));  // outer.extensions = 0
+        writer.Write(8, 0x5A);             // sentinel
+        writer.ZeroPadToByte();
+        return true;
+      }));
+
+  BitReader reader(writer.GetSpan());
+  NestedOuterBundle decoded;
+  ASSERT_TRUE(Bundle::Read(&reader, &decoded));
+  EXPECT_EQ(5u, decoded.inner.val);
+  EXPECT_EQ(1u, decoded.inner.extensions);
+  EXPECT_EQ(0u, decoded.extensions);
+  EXPECT_EQ(0x5Au, reader.ReadFixedBits<8>());
+  EXPECT_TRUE(reader.Close());
+}
+
+TEST(FieldsTest, NestedBundleBothHaveExtensions) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  BitWriter writer{memory_manager};
+  ASSERT_TRUE(
+      writer.WithMaxBits(128, LayerType::Header, nullptr, [&]() -> Status {
+        writer.Write(4, 7);
+        JXL_RETURN_IF_ERROR(
+            U64Coder::Write(1, &writer));  // inner.extensions = 1
+        JXL_RETURN_IF_ERROR(
+            U64Coder::Write(8, &writer));  // inner ext[0] = 8 bits
+        writer.Write(8, 0xAA);
+        JXL_RETURN_IF_ERROR(
+            U64Coder::Write(1, &writer));  // outer.extensions = 1
+        JXL_RETURN_IF_ERROR(
+            U64Coder::Write(4, &writer));  // outer ext[0] = 4 bits
+        writer.Write(4, 0xF);
+        writer.Write(8, 0x5A);  // sentinel
+        writer.Write(8, 0x00);
+        writer.ZeroPadToByte();
+        return true;
+      }));
+
+  BitReader reader(writer.GetSpan());
+  NestedOuterBundle decoded;
+  ASSERT_TRUE(Bundle::Read(&reader, &decoded));
+  EXPECT_EQ(7u, decoded.inner.val);
+  EXPECT_EQ(1u, decoded.inner.extensions);
+  EXPECT_EQ(1u, decoded.extensions);
+  EXPECT_EQ(0x5Au, reader.ReadFixedBits<8>());
+  EXPECT_TRUE(reader.Close());
+}
+
+TEST(FieldsTest, TrulyNestedBundleInsideExtension) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  // Inner bundle takes: 4 (val) + 6 (ext=1) + 6 (size=8) + 8 (payload) = 24
+  // bits. Add 6 unknown trailing outer extension bits -> 30 total outer bits.
+  BitWriter writer{memory_manager};
+  ASSERT_TRUE(
+      writer.WithMaxBits(256, LayerType::Header, nullptr, [&]() -> Status {
+        writer.Write(4, 9);
+        JXL_RETURN_IF_ERROR(
+            U64Coder::Write(1, &writer));  // outer.extensions = 1
+        JXL_RETURN_IF_ERROR(
+            U64Coder::Write(30, &writer));  // outer ext[0] = 30b
+        // Inner bundle inside outer extension:
+        writer.Write(4, 3);
+        JXL_RETURN_IF_ERROR(
+            U64Coder::Write(1, &writer));  // inner.extensions = 1
+        JXL_RETURN_IF_ERROR(U64Coder::Write(8, &writer));  // inner ext[0] = 8b
+        writer.Write(8, 0xCC);
+        // Remaining 6 unknown bits of outer extension:
+        writer.Write(6, 0x2A);
+        // Trailing sentinel:
+        writer.Write(8, 0xA5);
+        writer.ZeroPadToByte();
+        return true;
+      }));
+
+  BitReader reader(writer.GetSpan());
+  ExtensionContainingNestedBundle decoded;
+  ASSERT_TRUE(Bundle::Read(&reader, &decoded));
+  EXPECT_EQ(9u, decoded.outer_val);
+  EXPECT_EQ(1u, decoded.extensions);
+  EXPECT_EQ(3u, decoded.inner.val);
+  EXPECT_EQ(1u, decoded.inner.extensions);
+  EXPECT_EQ(0xA5u, reader.ReadFixedBits<8>());
+  EXPECT_TRUE(reader.Close());
+}
+
+TEST(FieldsTest, FrameHeaderWithLoopFilterExtension) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  auto metadata = jxl::make_unique<CodecMetadata>();
+  FrameHeader base(metadata.get());
+  base.loop_filter.gab = false;
+  base.loop_filter.epf_iters = 0;
+
+  size_t ext_bits = 0;
+  size_t total_bits = 0;
+  ASSERT_TRUE(Bundle::CanEncode(base, &ext_bits, &total_bits));
+  ASSERT_GE(total_bits, 4u);
+
+  BitWriter base_writer{memory_manager};
+  ASSERT_TRUE(WriteFrameHeader(base, &base_writer, nullptr));
+  base_writer.ZeroPadToByte();
+
+  // Copy all fields before the trailing 4 bits (2-bit U64(0) for
+  // loop_filter.extensions and 2-bit U64(0) for FrameHeader.extensions), then
+  // splice in an 8-bit LoopFilter extension and FrameHeader.extensions = 0.
+  BitReader base_reader(base_writer.GetSpan());
+  BitWriter patched_writer{memory_manager};
+  ASSERT_TRUE(patched_writer.WithMaxBits(
+      total_bits + 64, LayerType::Header, nullptr, [&]() -> Status {
+        for (size_t i = 0; i < total_bits - 4; ++i) {
+          patched_writer.Write(1, base_reader.ReadFixedBits<1>());
+        }
+        EXPECT_EQ(0u, base_reader.ReadFixedBits<4>());
+        JXL_RETURN_IF_ERROR(U64Coder::Write(1, &patched_writer));
+        JXL_RETURN_IF_ERROR(U64Coder::Write(8, &patched_writer));
+        patched_writer.Write(8, 0xAB);
+        JXL_RETURN_IF_ERROR(U64Coder::Write(0, &patched_writer));
+        patched_writer.Write(8, 0x5A);  // trailing sentinel
+        patched_writer.ZeroPadToByte();
+        return true;
+      }));
+  EXPECT_TRUE(base_reader.Close());
+
+  BitReader reader(patched_writer.GetSpan());
+  FrameHeader decoded(metadata.get());
+  ASSERT_TRUE(ReadFrameHeader(&reader, &decoded));
+  EXPECT_FALSE(decoded.loop_filter.gab);
+  EXPECT_EQ(0u, decoded.loop_filter.epf_iters);
+  EXPECT_EQ(1u, decoded.loop_filter.extensions);
+  EXPECT_EQ(0u, decoded.extensions);
+  EXPECT_EQ(0x5Au, reader.ReadFixedBits<8>());
+  EXPECT_TRUE(reader.Close());
+}
+
+TEST(FieldsTest, ExtensionSizeOverflowAndTooLargeRejected) {
+  if (JXL_CRASH_ON_ERROR) {
+    GTEST_SKIP() << "Skipping due to JXL_CRASH_ON_ERROR";
+  }
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  {
+    // Extension size exceeding 32-bit size_t and buffer length must fail with
+    // kNotEnoughBytes without truncation.
+    BitWriter writer{memory_manager};
+    ASSERT_TRUE(
+        writer.WithMaxBits(128, LayerType::Header, nullptr, [&]() -> Status {
+          writer.Write(4, 1);
+          JXL_RETURN_IF_ERROR(U64Coder::Write(1, &writer));
+          JXL_RETURN_IF_ERROR(U64Coder::Write(uint64_t{1} << 40, &writer));
+          writer.ZeroPadToByte();
+          return true;
+        }));
+    BitReader reader(writer.GetSpan());
+    NestedInnerBundle decoded;
+    Status s = Bundle::Read(&reader, &decoded);
+    EXPECT_EQ(StatusCode::kNotEnoughBytes, s.code());
+    EXPECT_TRUE(reader.Close());
+
+    BitReader can_read_br(writer.GetSpan());
+    EXPECT_FALSE(Bundle::CanRead(&can_read_br, &decoded));
+    EXPECT_TRUE(can_read_br.Close());
+  }
+  {
+    // Two extension sizes summing past UINT64_MAX must fail cleanly.
+    BitWriter writer{memory_manager};
+    ASSERT_TRUE(
+        writer.WithMaxBits(256, LayerType::Header, nullptr, [&]() -> Status {
+          writer.Write(4, 1);
+          JXL_RETURN_IF_ERROR(U64Coder::Write(3, &writer));  // 2 extensions
+          JXL_RETURN_IF_ERROR(
+              U64Coder::Write(std::numeric_limits<uint64_t>::max(), &writer));
+          JXL_RETURN_IF_ERROR(U64Coder::Write(1, &writer));
+          writer.ZeroPadToByte();
+          return true;
+        }));
+    BitReader reader(writer.GetSpan());
+    NestedInnerBundle decoded;
+    EXPECT_FALSE(Bundle::Read(&reader, &decoded));
+    EXPECT_TRUE(reader.Close());
+  }
+}
+
+TEST(FieldsTest, CheckHasEnoughBitsOverflowRejected) {
+  uint8_t buf[8] = {0x05};
+  BitReader reader(Bytes(buf, sizeof(buf)));
+  OverflowCheckBitsBundle bundle;
+  Status s = Bundle::Read(&reader, &bundle);
+  EXPECT_EQ(StatusCode::kNotEnoughBytes, s.code());
+  EXPECT_TRUE(reader.Close());
+}
+
+TEST(FieldsTest, BitsCoderBoundsAndInvalidWidth) {
+  if (JXL_CRASH_ON_ERROR) {
+    GTEST_SKIP() << "Skipping due to JXL_CRASH_ON_ERROR";
+  }
+  size_t encoded_bits = 0;
+  EXPECT_TRUE(BitsCoder::CanEncode(0, 0, &encoded_bits));
+  EXPECT_EQ(0u, encoded_bits);
+  EXPECT_FALSE(BitsCoder::CanEncode(0, 1, &encoded_bits));
+  EXPECT_TRUE(BitsCoder::CanEncode(32, std::numeric_limits<uint32_t>::max(),
+                                   &encoded_bits));
+  EXPECT_EQ(32u, encoded_bits);
+  EXPECT_FALSE(BitsCoder::CanEncode(33, 0, &encoded_bits));
+  EXPECT_FALSE(BitsCoder::CanEncode(64, 0, &encoded_bits));
+
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  BitWriter writer{memory_manager};
+  ASSERT_TRUE(
+      writer.WithMaxBits(64, LayerType::Header, nullptr, [&]() -> Status {
+        EXPECT_FALSE(BitsCoder::Write(33, 0, &writer));
+        EXPECT_FALSE(BitsCoder::Write(64, 0, &writer));
+        return true;
+      }));
+}
+
+TEST(FieldsTest, F16CoderRejectsNaNAndInfAndZeroesOutput) {
+  if (JXL_CRASH_ON_ERROR) {
+    GTEST_SKIP() << "Skipping due to JXL_CRASH_ON_ERROR";
+  }
+  const uint16_t invalid_f16[] = {0x7C00, 0xFC00, 0x7E00, 0x7D01, 0xFFFF};
+  for (uint16_t bits16 : invalid_f16) {
+    uint8_t raw[2] = {static_cast<uint8_t>(bits16 & 0xFF),
+                      static_cast<uint8_t>(bits16 >> 8)};
+    BitReader reader(Bytes(raw, sizeof(raw)));
+    float out = 123.5f;
+    EXPECT_FALSE(F16Coder::Read(&reader, &out));
+    EXPECT_EQ(0.0f, out);
+    EXPECT_TRUE(reader.Close());
+  }
+}
+
+TEST(FieldsTest, PreviewAndSizeHeaderBounds) {
+  if (JXL_CRASH_ON_ERROR) {
+    GTEST_SKIP() << "Skipping due to JXL_CRASH_ON_ERROR";
+  }
+  PreviewHeader p;
+  EXPECT_FALSE(p.Set(0, 16));
+  EXPECT_FALSE(p.Set(16, 0));
+  if (sizeof(size_t) > sizeof(uint32_t)) {
+    const size_t over32 = static_cast<size_t>((uint64_t{1} << 32) + 16);
+    const size_t exact_2p32 = static_cast<size_t>(uint64_t{1} << 32);
+    EXPECT_FALSE(p.Set(over32, 16));
+    EXPECT_FALSE(p.Set(16, over32));
+    EXPECT_FALSE(p.Set(exact_2p32, 16));
+  }
+  // Values whose 2:1 product would wrap 32-bit uint32_t must not mis-select a
+  // fixed aspect ratio.
+  SizeHeader s;
+  ASSERT_TRUE(s.Set(0x80000000u, 0xC0000000u));
+  EXPECT_EQ(0x80000000u, s.xsize());
+  EXPECT_EQ(0xC0000000u, s.ysize());
+  ASSERT_TRUE(s.Set(10u, 0x80000005u));
+  EXPECT_EQ(10u, s.xsize());
+  EXPECT_EQ(0x80000005u, s.ysize());
+  ASSERT_TRUE(p.Set(16u, 0x80000008u));
+  EXPECT_EQ(16u, p.xsize());
+  EXPECT_EQ(0x80000008u, p.ysize());
 }
 
 }  // namespace

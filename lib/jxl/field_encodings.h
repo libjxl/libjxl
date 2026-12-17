@@ -8,6 +8,7 @@
 
 // Constants needed to encode/decode fields; avoids including the full fields.h.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <hwy/base.h>
@@ -77,16 +78,16 @@ class U32Enc {
  public:
   constexpr U32Enc(const U32Distr d0, const U32Distr d1, const U32Distr d2,
                    const U32Distr d3)
-      : d_{d0, d1, d2, d3} {}
+      : d_{{d0, d1, d2, d3}} {}
 
   // Returns the U32Distr at `selector` = 0..3, least-significant first.
   U32Distr GetDistr(const uint32_t selector) const {
     JXL_DASSERT(selector < 4);
-    return d_[selector];
+    return d_[selector < 4 ? selector : 0];
   }
 
  private:
-  U32Distr d_[4];
+  std::array<U32Distr, 4> d_;
 };
 
 // Returns bit with the given `index` (0 = least significant).

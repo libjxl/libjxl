@@ -6,16 +6,17 @@
 #include "lib/jxl/fields.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>  // PRIu64
 #include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <hwy/base.h>
+#include <limits>
 
 #include "lib/jxl/base/bits.h"
 #include "lib/jxl/base/common.h"
 #include "lib/jxl/base/compiler_specific.h"
-#include "lib/jxl/base/printf_macros.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/dec_bit_reader.h"
 #include "lib/jxl/field_encodings.h"
@@ -196,57 +197,67 @@ class ReadVisitor : public VisitorBase {
 
   bool IsReading() const override { return true; }
 
-  // This never fails because visitors are expected to keep reading until
-  // EndExtensions, see comment there.
   Status BeginExtensions(uint64_t* JXL_RESTRICT extensions) override {
     JXL_QUIET_RETURN_IF_ERROR(VisitorBase::BeginExtensions(extensions));
-    if (*extensions == 0) return true;
-
-    // For each nonzero bit, i.e. extension that is present:
-    for (uint64_t remaining_extensions = *extensions; remaining_extensions != 0;
-         remaining_extensions &= remaining_extensions - 1) {
-      const size_t idx_extension =
-          Num0BitsBelowLS1Bit_Nonzero(remaining_extensions);
-      // Read additional U64 (one per extension) indicating the number of bits
-      // (allows skipping individual extensions).
-      JXL_RETURN_IF_ERROR(U64(0, &extension_bits_[idx_extension]));
-      if (!SafeAdd(total_extension_bits_, extension_bits_[idx_extension],
-                   total_extension_bits_)) {
-        return JXL_FAILURE("Extension bits overflowed, invalid codestream");
-      }
+    if (extension_depth_ >= extension_stack_.size()) {
+      return JXL_FAILURE("Extension nesting too deep");
     }
-    // Used by EndExtensions to skip past any _remaining_ extensions.
-    pos_after_ext_size_ = reader_->TotalBitsConsumed();
-    JXL_ENSURE(pos_after_ext_size_ != 0);
+    ExtensionFrame frame;
+    if (*extensions != 0) {
+      // For each nonzero bit, i.e. extension that is present:
+      for (uint64_t remaining_extensions = *extensions;
+           remaining_extensions != 0;
+           remaining_extensions &= remaining_extensions - 1) {
+        // Read additional U64 (one per extension) indicating the number of bits
+        // (allows skipping individual extensions).
+        uint64_t ext_bits = 0;
+        JXL_RETURN_IF_ERROR(U64(0, &ext_bits));
+        if (!SafeAdd<uint64_t>(frame.total_extension_bits, ext_bits,
+                               frame.total_extension_bits)) {
+          return JXL_FAILURE("Extension bits overflowed, invalid codestream");
+        }
+      }
+      // Used by EndExtensions to skip past any _remaining_ extensions.
+      frame.pos_after_ext_size = reader_->TotalBitsConsumed();
+      JXL_ENSURE(frame.pos_after_ext_size != 0);
+    }
+    extension_stack_[extension_depth_++] = frame;
     return true;
   }
 
   Status EndExtensions() override {
     JXL_QUIET_RETURN_IF_ERROR(VisitorBase::EndExtensions());
+    if (extension_depth_ == 0) {
+      return JXL_FAILURE("EndExtensions without matching BeginExtensions");
+    }
+    const ExtensionFrame frame = extension_stack_[--extension_depth_];
     // Happens if extensions == 0: don't read size, done.
-    if (pos_after_ext_size_ == 0) return true;
-
-    // Not enough bytes as set by BeginExtensions or earlier. Do not return
-    // this as a JXL_FAILURE or false (which can also propagate to error
-    // through e.g. JXL_RETURN_IF_ERROR), since this may be used while
-    // silently checking whether there are enough bytes. If this case must be
-    // treated as an error, reader_>Close() will do this, just like is already
-    // done for non-extension fields.
-    if (!enough_bytes_) return true;
+    if (frame.pos_after_ext_size == 0) return true;
 
     // Skip new fields this (old?) decoder didn't know about, if any.
-    const size_t bits_read = reader_->TotalBitsConsumed();
-    uint64_t end;
-    if (!SafeAdd<uint64_t>(pos_after_ext_size_, total_extension_bits_, end)) {
+    const uint64_t bits_read = reader_->TotalBitsConsumed();
+    uint64_t end = 0;
+    if (!SafeAdd<uint64_t>(frame.pos_after_ext_size, frame.total_extension_bits,
+                           end)) {
       return JXL_FAILURE("Invalid extension size, caused overflow");
     }
     if (bits_read > end) {
       return JXL_FAILURE("Read more extension bits than budgeted");
     }
-    const size_t remaining_bits = end - bits_read;
+    uint64_t remaining_bits = end - bits_read;
     if (remaining_bits != 0) {
-      JXL_WARNING("Skipping %" PRIuS "-bit extension(s)", remaining_bits);
-      reader_->SkipBits(remaining_bits);
+      const uint64_t total_bytes = reader_->TotalBytes();
+      if (total_bytes <= std::numeric_limits<uint64_t>::max() / kBitsPerByte &&
+          end > total_bytes * kBitsPerByte) {
+        return JXL_NOT_ENOUGH_BYTES("Not enough bytes for header");
+      }
+      JXL_WARNING("Skipping %" PRIu64 "-bit extension(s)", remaining_bits);
+      while (remaining_bits != 0) {
+        const size_t chunk = static_cast<size_t>(std::min<uint64_t>(
+            remaining_bits, std::numeric_limits<size_t>::max()));
+        reader_->SkipBits(chunk);
+        remaining_bits -= chunk;
+      }
       if (!reader_->AllReadsWithinBounds()) {
         return JXL_NOT_ENOUGH_BYTES("Not enough bytes for header");
       }
@@ -257,16 +268,17 @@ class ReadVisitor : public VisitorBase {
   Status OK() const { return ok_; }
 
  private:
+  struct ExtensionFrame {
+    uint64_t total_extension_bits = 0;
+    uint64_t pos_after_ext_size = 0;  // 0 iff extensions == 0.
+  };
+
   // Whether any error other than not enough bytes occurred.
   bool ok_ = true;
 
-  // Whether there are enough input bytes to read from.
-  bool enough_bytes_ = true;
   BitReader* const reader_;
-  // May be 0 even if the corresponding extension is present.
-  uint64_t extension_bits_[Bundle::kMaxExtensions] = {0};
-  uint64_t total_extension_bits_ = 0;
-  size_t pos_after_ext_size_ = 0;  // 0 iff extensions == 0.
+  std::array<ExtensionFrame, Bundle::kMaxExtensions> extension_stack_{};
+  size_t extension_depth_ = 0;
 
   friend Status jxl::CheckHasEnoughBits(Visitor* /* visitor */,
                                         size_t /* bits */);
@@ -408,7 +420,7 @@ size_t BitsCoder::MaxEncodedBits(const size_t bits) { return bits; }
 Status BitsCoder::CanEncode(const size_t bits, const uint32_t value,
                             size_t* JXL_RESTRICT encoded_bits) {
   *encoded_bits = bits;
-  if (value >= (1ULL << bits)) {
+  if (bits > 32 || (bits < 32 && value >= (1ULL << bits))) {
     return JXL_FAILURE("Value %u too large for %" PRIu64 " bits", value,
                        static_cast<uint64_t>(bits));
   }
@@ -416,7 +428,8 @@ Status BitsCoder::CanEncode(const size_t bits, const uint32_t value,
 }
 
 uint32_t BitsCoder::Read(const size_t bits, BitReader* JXL_RESTRICT reader) {
-  return reader->ReadBits(bits);
+  JXL_DASSERT(bits <= 32);
+  return static_cast<uint32_t>(reader->ReadBits(bits));
 }
 
 size_t U32Coder::MaxEncodedBits(const U32Enc enc) {
@@ -555,6 +568,7 @@ Status F16Coder::Read(BitReader* JXL_RESTRICT reader,
   const uint32_t mantissa = bits16 & 0x3FF;
 
   if (JXL_UNLIKELY(biased_exp == 31)) {
+    *value = 0.0f;
     return JXL_FAILURE("F16 infinity or NaN are not supported");
   }
 
@@ -584,9 +598,13 @@ Status F16Coder::CanEncode(float value, size_t* JXL_RESTRICT encoded_bits) {
 Status CheckHasEnoughBits(Visitor* visitor, size_t bits) {
   if (!visitor->IsReading()) return false;
   ReadVisitor* rv = static_cast<ReadVisitor*>(visitor);
-  size_t have_bits = rv->reader_->TotalBytes() * kBitsPerByte;
-  size_t want_bits = bits + rv->reader_->TotalBitsConsumed();
-  if (have_bits < want_bits) {
+  const uint64_t total_bytes = rv->reader_->TotalBytes();
+  uint64_t want_bits = 0;
+  if (!SafeAdd<uint64_t>(bits, rv->reader_->TotalBitsConsumed(), want_bits)) {
+    return JXL_NOT_ENOUGH_BYTES("Not enough bytes for header");
+  }
+  if (total_bytes <= std::numeric_limits<uint64_t>::max() / kBitsPerByte &&
+      total_bytes * kBitsPerByte < want_bits) {
     return JXL_NOT_ENOUGH_BYTES("Not enough bytes for header");
   }
   return true;

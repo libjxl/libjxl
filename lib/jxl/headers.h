@@ -36,7 +36,8 @@ class SizeHeader : public Fields {
 
   size_t xsize() const;
   size_t ysize() const {
-    return small_ ? ((ysize_div8_minus_1_ + 1) * 8) : ysize_;
+    return small_ ? ((static_cast<size_t>(ysize_div8_minus_1_) + 1) * 8)
+                  : ysize_;
   }
 
  private:
@@ -61,7 +62,9 @@ class PreviewHeader : public Fields {
   Status Set(size_t xsize, size_t ysize);
 
   size_t xsize() const;
-  size_t ysize() const { return div8_ ? (ysize_div8_ * 8) : ysize_; }
+  size_t ysize() const {
+    return div8_ ? (static_cast<size_t>(ysize_div8_) * 8) : ysize_;
+  }
 
  private:
   bool div8_;  // xsize and ysize divisible by 8.

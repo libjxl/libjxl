@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -270,6 +271,147 @@ TEST(BitReaderTest, MoveTest) {
   EXPECT_EQ(24u, reader2.TotalBitsConsumed());
 
   EXPECT_TRUE(reader2.Close());
+}
+
+TEST(BitReaderTest, EmptyNullSpanAndOverreadDetection) {
+  {
+    BitReader reader(Bytes(nullptr, 0));
+    EXPECT_EQ(nullptr, reader.FirstByte());
+    EXPECT_EQ(0u, reader.TotalBytes());
+    EXPECT_EQ(0u, reader.TotalBitsConsumed());
+    EXPECT_EQ(0u, reader.PeekBits(BitReader::kMaxBitsPerCall));
+    EXPECT_TRUE(reader.AllReadsWithinBounds());
+    EXPECT_TRUE(reader.Close());
+  }
+  {
+    std::vector<uint8_t> empty;
+    BitReader reader(empty);
+    EXPECT_EQ(0u, reader.TotalBytes());
+    EXPECT_EQ(0u, reader.TotalBitsConsumed());
+    EXPECT_TRUE(reader.AllReadsWithinBounds());
+    EXPECT_TRUE(reader.Close());
+  }
+  if (!JXL_CRASH_ON_ERROR) {
+    {
+      std::vector<uint8_t> empty;
+      BitReader reader(empty);
+      EXPECT_EQ(0u, reader.TotalBytes());
+      EXPECT_EQ(0u, reader.ReadBits(16));
+      EXPECT_FALSE(reader.AllReadsWithinBounds());
+      EXPECT_TRUE(reader.Close());
+    }
+    {
+      // Reading past EOF on an empty null-backed span without calling
+      // AllReadsWithinBounds() must fail Close().
+      BitReader reader(Bytes(nullptr, 0));
+      EXPECT_EQ(0u, reader.ReadBits(8));
+      EXPECT_FALSE(reader.Close());
+    }
+  }
+  {
+    // Default-constructed (uninitialized) BitReader may be destroyed or closed
+    // cleanly without error.
+    BitReader uninit_destroy;
+    BitReader uninit_close;
+    EXPECT_TRUE(uninit_close.Close());
+  }
+}
+
+TEST(BitReaderTest, ShortBuffersBelow8Bytes) {
+  for (size_t len = 0; len < 8; ++len) {
+    std::vector<uint8_t> buf(len, 0xA5);
+    {
+      BitReader reader(buf);
+      for (size_t i = 0; i < len; ++i) {
+        EXPECT_EQ(0xA5u, reader.ReadFixedBits<8>());
+      }
+      EXPECT_TRUE(reader.AllReadsWithinBounds());
+      EXPECT_TRUE(reader.Close());
+    }
+    if (!JXL_CRASH_ON_ERROR) {
+      BitReader reader(buf);
+      for (size_t i = 0; i < len; ++i) {
+        EXPECT_EQ(0xA5u, reader.ReadFixedBits<8>());
+      }
+      EXPECT_EQ(0u, reader.ReadFixedBits<1>());
+      EXPECT_FALSE(reader.Close());
+    }
+  }
+}
+
+TEST(BitReaderTest, SelfMoveAndMovePreservesCheckedBounds) {
+  uint8_t buf[16] = {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0};
+  {
+    BitReader reader(Bytes(buf, sizeof(buf)));
+    EXPECT_EQ(0x12u, reader.ReadFixedBits<8>());
+    BitReader* alias = &reader;
+    reader = std::move(*alias);
+    EXPECT_EQ(buf, reader.FirstByte());
+    EXPECT_EQ(sizeof(buf), reader.TotalBytes());
+    EXPECT_EQ(8u, reader.TotalBitsConsumed());
+    EXPECT_EQ(0x34u, reader.ReadFixedBits<8>());
+    EXPECT_TRUE(reader.Close());
+  }
+  if (!JXL_CRASH_ON_ERROR) {
+    // Moving a BitReader after AllReadsWithinBounds() handled an overread must
+    // preserve checked_out_of_bounds_bits_, while additional reads after the
+    // move must still fail Close().
+    BitReader dst;
+    {
+      BitReader src(Bytes(buf, 1));
+      EXPECT_EQ(0x12u, src.ReadFixedBits<8>());
+      EXPECT_EQ(0u, src.ReadFixedBits<8>());
+      EXPECT_FALSE(src.AllReadsWithinBounds());
+      dst = std::move(src);
+    }
+    EXPECT_TRUE(dst.Close());
+
+    BitReader dst2;
+    {
+      BitReader src2(Bytes(buf, 1));
+      EXPECT_EQ(0x12u, src2.ReadFixedBits<8>());
+      EXPECT_EQ(0u, src2.ReadFixedBits<8>());
+      EXPECT_FALSE(src2.AllReadsWithinBounds());
+      dst2 = std::move(src2);
+    }
+    EXPECT_EQ(0u, dst2.ReadFixedBits<1>());
+    EXPECT_FALSE(dst2.Close());
+  }
+}
+
+TEST(BitReaderTest, SkipPastEofAndMarkUnhealthy) {
+  if (JXL_CRASH_ON_ERROR) {
+    GTEST_SKIP() << "Skipping due to JXL_CRASH_ON_ERROR";
+  }
+  uint8_t buf[4] = {1, 2, 3, 4};
+  {
+    BitReader reader(Bytes(buf, sizeof(buf)));
+    reader.SkipBits(std::numeric_limits<size_t>::max());
+    EXPECT_FALSE(reader.AllReadsWithinBounds());
+    EXPECT_TRUE(reader.Close());
+  }
+  {
+    BitReader reader(Bytes(buf, sizeof(buf)));
+    reader.SkipBits(std::numeric_limits<size_t>::max());
+    EXPECT_FALSE(reader.Close());
+  }
+  {
+    BitReader reader(Bytes(buf, sizeof(buf)));
+    reader.MarkUnhealthy();
+    EXPECT_FALSE(reader.Close());
+  }
+#if defined(SIZE_MAX) && defined(UINT64_MAX) && SIZE_MAX > UINT64_MAX / 8
+  {
+    // A corrupted span whose bit count overflows uint64_t must fail closed in
+    // both AllReadsWithinBounds() and Close().
+    uint8_t pad[8] = {};
+    constexpr size_t kOverflowingBytes =
+        (std::numeric_limits<uint64_t>::max() / kBitsPerByte) + 1;
+    BitReader reader(Bytes(pad, kOverflowingBytes));
+    EXPECT_FALSE(reader.AllReadsWithinBounds());
+    EXPECT_FALSE(reader.Close());
+  }
+#endif
 }
 
 }  // namespace
