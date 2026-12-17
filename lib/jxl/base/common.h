@@ -35,12 +35,13 @@ constexpr inline size_t RoundUpToBlockDim(size_t dim) {
 
 template <typename U,
           class = typename std::enable_if<std::is_unsigned<U>::value>::type>
-static inline bool SafeAdd(const U a, const U b, U& sum) {
+JXL_MUST_USE_RESULT static inline bool SafeAdd(const U a, const U b, U& sum) {
   sum = a + b;
   return sum >= a;  // no need to check b - either sum >= both or < both.
 }
 
-static inline bool SafeMul(size_t a, size_t b, size_t& product) {
+JXL_MUST_USE_RESULT static inline bool SafeMul(size_t a, size_t b,
+                                               size_t& product) {
   product = 0;
   if (a == 0 || b == 0) return true;
   if (b > (std::numeric_limits<size_t>::max() / a)) return false;
@@ -59,7 +60,8 @@ constexpr inline size_t RoundUpTo(size_t what, size_t align) {
 }
 
 // `align <= 1` means no rounding.
-static inline bool SafeRoundUpTo(size_t what, size_t align, size_t& result) {
+JXL_MUST_USE_RESULT static inline bool SafeRoundUpTo(size_t what, size_t align,
+                                                     size_t& result) {
   if (align < 2) {
     result = what;
     return true;
