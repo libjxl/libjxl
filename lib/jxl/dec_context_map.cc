@@ -48,6 +48,9 @@ Status VerifyContextMap(const std::vector<uint8_t>& context_map,
 Status DecodeContextMap(JxlMemoryManager* memory_manager,
                         std::vector<uint8_t>* context_map, size_t* num_htrees,
                         BitReader* input) {
+  if (context_map->empty()) {
+    return JXL_FAILURE("Empty context map");
+  }
   bool is_simple = static_cast<bool>(input->ReadFixedBits<1>());
   if (is_simple) {
     int bits_per_entry = input->ReadFixedBits<2>();
@@ -76,8 +79,11 @@ Status DecodeContextMap(JxlMemoryManager* memory_manager,
     while (i < context_map->size()) {
       uint32_t sym = reader.ReadHybridUintInlined</*uses_lz77=*/true>(
           0, input, sink_ctx_map);
+      if (sym >= kMaxClusters) {
+        return JXL_FAILURE("Invalid cluster ID");
+      }
       maxsym = sym > maxsym ? sym : maxsym;
-      (*context_map)[i] = sym;
+      (*context_map)[i] = static_cast<uint8_t>(sym);
       i++;
     }
     if (maxsym >= kMaxClusters) {

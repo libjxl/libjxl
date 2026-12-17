@@ -30,13 +30,20 @@ Status DecodeJPEGData(Span<const uint8_t> encoded, JPEGData* jpeg_data) {
     BitReaderScopedCloser br_closer(br, ret);
     JXL_RETURN_IF_ERROR(Bundle::Read(&br, jpeg_data));
     JXL_RETURN_IF_ERROR(br.JumpToByteBoundary());
-    in += br.TotalBitsConsumed() / 8;
-    available_in -= br.TotalBitsConsumed() / 8;
+    const size_t bytes_consumed = br.TotalBitsConsumed() / 8;
+    if (bytes_consumed > available_in) {
+      return JXL_FAILURE("Consumed past end of encoded JPEG data");
+    }
+    in += bytes_consumed;
+    available_in -= bytes_consumed;
   }
   JXL_RETURN_IF_ERROR(ret);
 
   BrotliDecoderState* brotli_dec =
       BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
+  if (brotli_dec == nullptr) {
+    return JXL_FAILURE("Failed to create Brotli decoder");
+  }
 
   struct BrotliDecDeleter {
     BrotliDecoderState* brotli_dec;
@@ -69,6 +76,9 @@ Status DecodeJPEGData(Span<const uint8_t> encoded, JPEGData* jpeg_data) {
     }
     return true;
   };
+  if (jpeg_data->app_marker_type.size() != jpeg_data->app_data.size()) {
+    return JXL_FAILURE("Mismatched APP marker metadata");
+  }
   size_t num_icc = 0;
   for (size_t i = 0; i < jpeg_data->app_data.size(); i++) {
     auto& marker = jpeg_data->app_data[i];
@@ -78,11 +88,17 @@ Status DecodeJPEGData(Span<const uint8_t> encoded, JPEGData* jpeg_data) {
     if (jpeg_data->app_marker_type[i] != AppMarkerType::kUnknown) {
       // Set the size of the marker.
       size_t size_minus_1 = marker.size() - 1;
+      if (size_minus_1 > 0xFFFF) {
+        return JXL_FAILURE("APP marker too large");
+      }
       marker[1] = size_minus_1 >> 8;
       marker[2] = size_minus_1 & 0xFF;
       if (jpeg_data->app_marker_type[i] == AppMarkerType::kICC) {
         if (marker.size() < 17) {
           return JXL_FAILURE("ICC markers must be at least 17 bytes");
+        }
+        if (num_icc >= 255) {
+          return JXL_FAILURE("Too many ICC markers");
         }
         marker[0] = 0xE2;
         memcpy(&marker[3], kIccProfileTag, sizeof kIccProfileTag);
@@ -117,6 +133,9 @@ Status DecodeJPEGData(Span<const uint8_t> encoded, JPEGData* jpeg_data) {
   }
   // TODO(eustas): actually inject ICC profile and check it fits perfectly.
   for (auto& marker : jpeg_data->com_data) {
+    if (marker.size() < 3) {
+      return JXL_FAILURE("COM marker too short");
+    }
     JXL_RETURN_IF_ERROR(br_read(marker));
     if (marker[1] * 256u + marker[2] + 1u != marker.size()) {
       return JXL_FAILURE("Incorrect marker size");

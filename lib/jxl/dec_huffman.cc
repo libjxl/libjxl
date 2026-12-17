@@ -29,15 +29,22 @@ static const uint8_t kCodeLengthRepeatCode = 16;
 JXL_BOOL ReadHuffmanCodeLengths(const uint8_t* code_length_code_lengths,
                                 int num_symbols, uint8_t* code_lengths,
                                 BitReader* br) {
-  int symbol = 0;
+  if (num_symbols <= 0 || num_symbols > (1 << PREFIX_MAX_BITS)) {
+    return JXL_FALSE;
+  }
+  const uint32_t num_syms = static_cast<uint32_t>(num_symbols);
+  uint32_t symbol = 0;
   uint8_t prev_code_len = kDefaultCodeLength;
-  int repeat = 0;
+  uint32_t repeat = 0;
   uint8_t repeat_code_len = 0;
   int space = 32768;
   HuffmanCode table[32];
 
   uint16_t counts[16] = {0};
   for (int i = 0; i < kCodeLengthCodes; ++i) {
+    if (code_length_code_lengths[i] >= 16) {
+      return JXL_FALSE;
+    }
     ++counts[code_length_code_lengths[i]];
   }
   if (!BuildHuffmanTable(table, 5, code_length_code_lengths, kCodeLengthCodes,
@@ -45,7 +52,7 @@ JXL_BOOL ReadHuffmanCodeLengths(const uint8_t* code_length_code_lengths,
     return JXL_FALSE;
   }
 
-  while (symbol < num_symbols && space > 0) {
+  while (symbol < num_syms && space > 0) {
     const HuffmanCode* p = table;
     uint8_t code_len;
     br->Refill();
@@ -60,10 +67,13 @@ JXL_BOOL ReadHuffmanCodeLengths(const uint8_t* code_length_code_lengths,
         space -= 32768u >> code_len;
       }
     } else {
-      const int extra_bits = code_len - 14;
-      int old_repeat;
-      int repeat_delta;
+      const uint32_t extra_bits = code_len - 14;
+      uint32_t old_repeat;
+      uint32_t repeat_delta;
       uint8_t new_len = 0;
+      if (extra_bits > 3) {
+        return JXL_FALSE;
+      }
       if (code_len == kCodeLengthRepeatCode) {
         new_len = prev_code_len;
       }
@@ -73,26 +83,41 @@ JXL_BOOL ReadHuffmanCodeLengths(const uint8_t* code_length_code_lengths,
       }
       old_repeat = repeat;
       if (repeat > 0) {
-        repeat -= 2;
-        repeat <<= extra_bits;
+        if (repeat < 2) {
+          return JXL_FALSE;
+        }
+        uint32_t shifted = repeat - 2;
+        if (shifted > (UINT32_MAX - 10u) >> extra_bits) {
+          return JXL_FALSE;
+        }
+        repeat = shifted << extra_bits;
       }
-      repeat += static_cast<int>(br->ReadBits(extra_bits) + 3);
+      repeat += br->ReadBits(extra_bits) + 3;
+      if (repeat < old_repeat) {
+        return JXL_FALSE;
+      }
       repeat_delta = repeat - old_repeat;
-      if (symbol + repeat_delta > num_symbols) {
-        return 0;
+      if (repeat_delta > num_syms - symbol) {
+        return JXL_FALSE;
       }
       memset(&code_lengths[symbol], repeat_code_len,
              static_cast<size_t>(repeat_delta));
       symbol += repeat_delta;
       if (repeat_code_len != 0) {
-        space -= repeat_delta << (15 - repeat_code_len);
+        if (repeat_delta > static_cast<uint32_t>(space) >>
+            (15 - repeat_code_len)) {
+          return JXL_FALSE;
+        }
+        space -= static_cast<int>(repeat_delta << (15 - repeat_code_len));
       }
     }
   }
   if (space != 0) {
     return JXL_FALSE;
   }
-  memset(&code_lengths[symbol], 0, static_cast<size_t>(num_symbols - symbol));
+  if (symbol < num_syms) {
+    memset(&code_lengths[symbol], 0, static_cast<size_t>(num_syms - symbol));
+  }
   return JXL_TRUE;
 }
 
@@ -190,7 +215,9 @@ static JXL_INLINE bool ReadSimpleCode(size_t alphabet_size, BitReader* br,
 
 bool HuffmanDecodingData::ReadFromBitStream(size_t alphabet_size,
                                             BitReader* br) {
-  if (alphabet_size > (1 << PREFIX_MAX_BITS)) return false;
+  if (alphabet_size == 0 || alphabet_size > (1u << PREFIX_MAX_BITS)) {
+    return false;
+  }
 
   /* simple_code_or_skip is used as follows:
      1 for simple code;
@@ -232,6 +259,7 @@ bool HuffmanDecodingData::ReadFromBitStream(size_t alphabet_size,
   if (!ok) return false;
   uint16_t counts[16] = {0};
   for (size_t i = 0; i < alphabet_size; ++i) {
+    if (code_lengths[i] >= 16) return false;
     ++counts[code_lengths[i]];
   }
   table_.resize(alphabet_size + 376);
