@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 
 namespace jxl {
@@ -102,6 +103,21 @@ struct CIExy {
   double y = 0.0;
 };
 
+namespace detail {
+
+static inline CIExy ReadCIExy(const double (&xy)[2]) {
+  const Span<const double> view(xy);
+  return CIExy(view[0], view[1]);
+}
+
+static inline void WriteCIExy(const CIExy& xy, double (&out)[2]) {
+  const Span<double> view(out);
+  view[0] = xy.x;
+  view[1] = xy.y;
+}
+
+}  // namespace detail
+
 struct PrimariesCIExy {
   CIExy r;
   CIExy g;
@@ -128,10 +144,12 @@ struct Customxy {
   Status SetValue(const CIExy& xy) {
     bool ok = (std::abs(xy.x) < kRoughLimit) && (std::abs(xy.y) < kRoughLimit);
     if (!ok) return JXL_FAILURE("X or Y is out of bounds");
-    x = static_cast<int32_t>(roundf(xy.x * kMul));
-    if (x < kMin || x > kMax) return JXL_FAILURE("X is out of bounds");
-    y = static_cast<int32_t>(roundf(xy.y * kMul));
-    if (y < kMin || y > kMax) return JXL_FAILURE("Y is out of bounds");
+    const int32_t new_x = static_cast<int32_t>(roundf(xy.x * kMul));
+    if (new_x < kMin || new_x > kMax) return JXL_FAILURE("X is out of bounds");
+    const int32_t new_y = static_cast<int32_t>(roundf(xy.y * kMul));
+    if (new_y < kMin || new_y > kMax) return JXL_FAILURE("Y is out of bounds");
+    x = new_x;
+    y = new_y;
     return true;
   }
 
@@ -445,10 +463,16 @@ struct ColorEncoding {
       return true;
     }
 
+    Customxy new_red;
+    Customxy new_green;
+    Customxy new_blue;
+    JXL_RETURN_IF_ERROR(new_red.SetValue(xy.r));
+    JXL_RETURN_IF_ERROR(new_green.SetValue(xy.g));
+    JXL_RETURN_IF_ERROR(new_blue.SetValue(xy.b));
     primaries = Primaries::kCustom;
-    JXL_RETURN_IF_ERROR(red.SetValue(xy.r));
-    JXL_RETURN_IF_ERROR(green.SetValue(xy.g));
-    JXL_RETURN_IF_ERROR(blue.SetValue(xy.b));
+    red = new_red;
+    green = new_green;
+    blue = new_blue;
     return true;
   }
 
@@ -500,13 +524,17 @@ struct ColorEncoding {
       white_point = WhitePoint::kDCI;
       return true;
     }
+    Customxy new_white;
+    JXL_RETURN_IF_ERROR(new_white.SetValue(xy));
+    white = new_white;
     white_point = WhitePoint::kCustom;
-    return white.SetValue(xy);
+    return true;
   }
 
   // Checks if the color spaces (including white point / primaries) are the
   // same, but ignores the transfer function, rendering intent and ICC bytes.
   bool SameColorSpace(const ColorEncoding& other) const {
+    if (cmyk != other.cmyk) return false;
     if (color_space != other.color_space) return false;
 
     if (white_point != other.white_point) return false;
@@ -539,12 +567,15 @@ struct ColorEncoding {
   Status SetFieldsFromICC(IccBytes&& new_icc, const JxlCmsInterface& cms) {
     // In case parsing fails, mark the ColorEncoding as invalid.
     JXL_ENSURE(!new_icc.empty());
+    if (cms.set_fields_from_icc == nullptr) {
+      return JXL_FAILURE("Null CMS set_fields_from_icc callback");
+    }
     color_space = ColorSpace::kUnknown;
     tf.transfer_function = TransferFunction::kUnknown;
     icc.clear();
 
-    JxlColorEncoding external;
-    JXL_BOOL new_cmyk;
+    JxlColorEncoding external = {};
+    JXL_BOOL new_cmyk = JXL_FALSE;
     JXL_RETURN_IF_ERROR(cms.set_fields_from_icc(cms.set_fields_data,
                                                 new_icc.data(), new_icc.size(),
                                                 &external, &new_cmyk));
@@ -571,9 +602,7 @@ struct ColorEncoding {
 
     external.white_point = static_cast<JxlWhitePoint>(white_point);
 
-    CIExy wp = GetWhitePoint();
-    external.white_point_xy[0] = wp.x;
-    external.white_point_xy[1] = wp.y;
+    detail::WriteCIExy(GetWhitePoint(), external.white_point_xy);
 
     if (external.color_space == JXL_COLOR_SPACE_RGB ||
         external.color_space == JXL_COLOR_SPACE_UNKNOWN) {
@@ -583,12 +612,9 @@ struct ColorEncoding {
         set_error();
         return external;
       }
-      external.primaries_red_xy[0] = p.r.x;
-      external.primaries_red_xy[1] = p.r.y;
-      external.primaries_green_xy[0] = p.g.x;
-      external.primaries_green_xy[1] = p.g.y;
-      external.primaries_blue_xy[0] = p.b.x;
-      external.primaries_blue_xy[1] = p.b.y;
+      detail::WriteCIExy(p.r, external.primaries_red_xy);
+      detail::WriteCIExy(p.g, external.primaries_green_xy);
+      detail::WriteCIExy(p.b, external.primaries_blue_xy);
     }
 
     if (tf.have_gamma) {
@@ -614,10 +640,8 @@ struct ColorEncoding {
     JXL_RETURN_IF_ERROR(
         WhitePointFromExternal(external.white_point, &white_point));
     if (external.white_point == JXL_WHITE_POINT_CUSTOM) {
-      CIExy wp;
-      wp.x = external.white_point_xy[0];
-      wp.y = external.white_point_xy[1];
-      JXL_RETURN_IF_ERROR(SetWhitePoint(wp));
+      JXL_RETURN_IF_ERROR(
+          SetWhitePoint(detail::ReadCIExy(external.white_point_xy)));
     }
 
     if (external.color_space == JXL_COLOR_SPACE_RGB ||
@@ -626,12 +650,9 @@ struct ColorEncoding {
           PrimariesFromExternal(external.primaries, &primaries));
       if (external.primaries == JXL_PRIMARIES_CUSTOM) {
         PrimariesCIExy new_primaries;
-        new_primaries.r.x = external.primaries_red_xy[0];
-        new_primaries.r.y = external.primaries_red_xy[1];
-        new_primaries.g.x = external.primaries_green_xy[0];
-        new_primaries.g.y = external.primaries_green_xy[1];
-        new_primaries.b.x = external.primaries_blue_xy[0];
-        new_primaries.b.y = external.primaries_blue_xy[1];
+        new_primaries.r = detail::ReadCIExy(external.primaries_red_xy);
+        new_primaries.g = detail::ReadCIExy(external.primaries_green_xy);
+        new_primaries.b = detail::ReadCIExy(external.primaries_blue_xy);
         JXL_RETURN_IF_ERROR(SetPrimaries(new_primaries));
       }
     }

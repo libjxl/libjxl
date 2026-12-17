@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -32,6 +33,7 @@
 #include "lib/jxl/base/compiler_specific.h"
 #include "lib/jxl/base/matrix_ops.h"
 #include "lib/jxl/base/printf_macros.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/cms/color_encoding_cms.h"
 #include "lib/jxl/cms/jxl_cms_internal.h"
@@ -42,7 +44,6 @@
 #else  // JPEGXL_ENABLE_SKCMS
 #include "lcms2.h"
 #include "lcms2_plugin.h"
-#include "lib/jxl/base/span.h"
 #endif  // JPEGXL_ENABLE_SKCMS
 
 #define JXL_CMS_VERBOSE 0
@@ -60,33 +61,48 @@ using ::jxl::cms::ColorEncoding;
 struct JxlCms {
 #if JPEGXL_ENABLE_SKCMS
   IccBytes icc_src, icc_dst;
-  skcms_ICCProfile profile_src, profile_dst;
+  skcms_ICCProfile profile_src = {}, profile_dst = {};
 #else
-  void* lcms_transform;
+  void* lcms_transform = nullptr;
 #endif
 
   // These fields are used when the HLG OOTF or inverse OOTF must be applied.
-  bool apply_hlg_ootf;
-  size_t hlg_ootf_num_channels;
+  bool apply_hlg_ootf = false;
+  size_t hlg_ootf_num_channels = 0;
   // Y component of the primaries.
-  std::array<float, 3> hlg_ootf_luminances;
+  std::array<float, 3> hlg_ootf_luminances = {};
 
-  size_t channels_src;
-  size_t channels_dst;
+  size_t channels_src = 0;
+  size_t channels_dst = 0;
+  size_t max_xsize = 0;
 
   std::vector<float> src_storage;
-  std::vector<float*> buf_src;
+  std::vector<Span<float>> buf_src;
   std::vector<float> dst_storage;
-  std::vector<float*> buf_dst;
+  std::vector<Span<float>> buf_dst;
 
-  float intensity_target;
+  float intensity_target = 0.0f;
   bool skip_lcms = false;
   ExtraTF preprocess = ExtraTF::kNone;
   ExtraTF postprocess = ExtraTF::kNone;
+
+  ~JxlCms() {
+#if !JPEGXL_ENABLE_SKCMS
+    if (lcms_transform != nullptr) {
+      cmsDeleteTransform(lcms_transform);
+    }
+#endif
+  }
 };
 
-Status ApplyHlgOotf(JxlCms* t, float* JXL_RESTRICT buf, size_t xsize,
-                    bool forward);
+Status ApplyHlgOotf(JxlCms* t, Span<float> buf, bool forward);
+
+#if !JPEGXL_ENABLE_SKCMS
+bool ExceedsCmsUInt32(size_t value) {
+  return static_cast<uint64_t>(value) >
+         static_cast<uint64_t>(std::numeric_limits<cmsUInt32Number>::max());
+}
+#endif  // !JPEGXL_ENABLE_SKCMS
 }  // namespace
 }  // namespace jxl
 
@@ -101,8 +117,10 @@ const size_t kX = 0;  // pixel index, multiplied by 3 for RGB
 #endif
 
 // xform_src = UndoGammaCompression(buf_src).
-Status BeforeTransform(JxlCms* t, const float* buf_src, float* xform_src,
-                       size_t buf_size) {
+Status BeforeTransform(JxlCms* t, Span<const float> buf_src,
+                       Span<float> xform_src) {
+  JXL_ENSURE(buf_src.size() <= xform_src.size());
+  const size_t buf_size = buf_src.size();
   HWY_FULL(float) df;
   size_t tail = buf_size % Lanes(df);
   size_t vec_buf_end = buf_size - tail;
@@ -114,14 +132,14 @@ Status BeforeTransform(JxlCms* t, const float* buf_src, float* xform_src,
     case ExtraTF::kPQ: {
       TF_PQ tf_pq(t->intensity_target);
       for (size_t i = 0; i < vec_buf_end; i += Lanes(df)) {
-        const auto val = Load(df, buf_src + i);
+        const auto val = LoadU(df, &buf_src[i]);
         const auto result = tf_pq.DisplayFromEncoded(df, val);
-        Store(result, df, xform_src + i);
+        Store(result, df, &xform_src[i]);
       }
       if (tail != 0) {
-        const auto val = LoadN(df, buf_src + vec_buf_end, tail);
+        const auto val = LoadN(df, &buf_src[vec_buf_end], tail);
         const auto result = tf_pq.DisplayFromEncoded(df, val);
-        StoreN(result, df, xform_src + vec_buf_end, tail);
+        StoreN(result, df, &xform_src[vec_buf_end], tail);
       }
 #if JXL_CMS_VERBOSE >= 2
       printf("pre in %.4f %.4f %.4f undoPQ %.4f %.4f %.4f\n", buf_src[3 * kX],
@@ -137,8 +155,9 @@ Status BeforeTransform(JxlCms* t, const float* buf_src, float* xform_src,
             TF_HLG_Base::DisplayFromEncoded(static_cast<double>(buf_src[i])));
       }
       if (t->apply_hlg_ootf) {
-        JXL_RETURN_IF_ERROR(
-            ApplyHlgOotf(t, xform_src, buf_size, /*forward=*/true));
+        JXL_ASSIGN_OR_RETURN(Span<float> ootf_buf,
+                             xform_src.subspan(0, buf_size));
+        JXL_RETURN_IF_ERROR(ApplyHlgOotf(t, ootf_buf, /*forward=*/true));
       }
 #if JXL_CMS_VERBOSE >= 2
       printf("pre in %.4f %.4f %.4f undoHLG %.4f %.4f %.4f\n", buf_src[3 * kX],
@@ -149,14 +168,14 @@ Status BeforeTransform(JxlCms* t, const float* buf_src, float* xform_src,
 
     case ExtraTF::kSRGB:
       for (size_t i = 0; i < vec_buf_end; i += Lanes(df)) {
-        const auto val = Load(df, buf_src + i);
+        const auto val = LoadU(df, &buf_src[i]);
         const auto result = TF_SRGB().DisplayFromEncoded(val);
-        Store(result, df, xform_src + i);
+        Store(result, df, &xform_src[i]);
       }
       if (tail != 0) {
-        const auto val = LoadN(df, buf_src + vec_buf_end, tail);
+        const auto val = LoadN(df, &buf_src[vec_buf_end], tail);
         const auto result = TF_SRGB().DisplayFromEncoded(val);
-        StoreN(result, df, xform_src + vec_buf_end, tail);
+        StoreN(result, df, &xform_src[vec_buf_end], tail);
       }
 #if JXL_CMS_VERBOSE >= 2
       printf("pre in %.4f %.4f %.4f undoSRGB %.4f %.4f %.4f\n", buf_src[3 * kX],
@@ -169,7 +188,8 @@ Status BeforeTransform(JxlCms* t, const float* buf_src, float* xform_src,
 }
 
 // Applies gamma compression in-place.
-Status AfterTransform(JxlCms* t, float* JXL_RESTRICT buf_dst, size_t buf_size) {
+Status AfterTransform(JxlCms* t, Span<float> buf_dst) {
+  const size_t buf_size = buf_dst.size();
   HWY_FULL(float) df;
   size_t tail = buf_size % Lanes(df);
   size_t vec_buf_end = buf_size - tail;
@@ -180,14 +200,14 @@ Status AfterTransform(JxlCms* t, float* JXL_RESTRICT buf_dst, size_t buf_size) {
     case ExtraTF::kPQ: {
       TF_PQ tf_pq(t->intensity_target);
       for (size_t i = 0; i < vec_buf_end; i += Lanes(df)) {
-        const auto val = Load(df, buf_dst + i);
+        const auto val = LoadU(df, &buf_dst[i]);
         const auto result = tf_pq.EncodedFromDisplay(df, val);
-        Store(result, df, buf_dst + i);
+        StoreU(result, df, &buf_dst[i]);
       }
       if (tail != 0) {
-        const auto val = LoadN(df, buf_dst + vec_buf_end, tail);
+        const auto val = LoadN(df, &buf_dst[vec_buf_end], tail);
         const auto result = tf_pq.EncodedFromDisplay(df, val);
-        StoreN(result, df, buf_dst + vec_buf_end, tail);
+        StoreN(result, df, &buf_dst[vec_buf_end], tail);
       }
 #if JXL_CMS_VERBOSE >= 2
       printf("after PQ enc %.4f %.4f %.4f\n", buf_dst[3 * kX],
@@ -197,8 +217,7 @@ Status AfterTransform(JxlCms* t, float* JXL_RESTRICT buf_dst, size_t buf_size) {
     }
     case ExtraTF::kHLG:
       if (t->apply_hlg_ootf) {
-        JXL_RETURN_IF_ERROR(
-            ApplyHlgOotf(t, buf_dst, buf_size, /*forward=*/false));
+        JXL_RETURN_IF_ERROR(ApplyHlgOotf(t, buf_dst, /*forward=*/false));
       }
       for (size_t i = 0; i < buf_size; ++i) {
         buf_dst[i] = static_cast<float>(
@@ -211,14 +230,14 @@ Status AfterTransform(JxlCms* t, float* JXL_RESTRICT buf_dst, size_t buf_size) {
       break;
     case ExtraTF::kSRGB:
       for (size_t i = 0; i < vec_buf_end; i += Lanes(df)) {
-        const auto val = Load(df, buf_dst + i);
+        const auto val = LoadU(df, &buf_dst[i]);
         const auto result = TF_SRGB().EncodedFromDisplay(df, val);
-        Store(result, df, buf_dst + i);
+        StoreU(result, df, &buf_dst[i]);
       }
       if (tail != 0) {
-        const auto val = LoadN(df, buf_dst + vec_buf_end, tail);
+        const auto val = LoadN(df, &buf_dst[vec_buf_end], tail);
         const auto result = TF_SRGB().EncodedFromDisplay(df, val);
-        StoreN(result, df, buf_dst + vec_buf_end, tail);
+        StoreN(result, df, &buf_dst[vec_buf_end], tail);
       }
 #if JXL_CMS_VERBOSE >= 2
       printf("after SRGB enc %.4f %.4f %.4f\n", buf_dst[3 * kX],
@@ -233,36 +252,72 @@ Status DoColorSpaceTransform(void* cms_data, const size_t thread,
                              const float* buf_src, float* buf_dst,
                              size_t xsize) {
   // No lock needed.
+  if (cms_data == nullptr) {
+    return JXL_FAILURE("DoColorSpaceTransform: null cms_data");
+  }
   JxlCms* t = reinterpret_cast<JxlCms*>(cms_data);
+  if (thread >= t->buf_src.size() || thread >= t->buf_dst.size()) {
+    return JXL_FAILURE("DoColorSpaceTransform: thread index out of range");
+  }
+  if (xsize > t->max_xsize) {
+    return JXL_FAILURE("DoColorSpaceTransform: xsize exceeds initialized max");
+  }
+  if (xsize == 0) {
+    return true;
+  }
+  if (buf_src == nullptr || buf_dst == nullptr) {
+    return JXL_FAILURE("DoColorSpaceTransform: null pixel buffer");
+  }
+  size_t src_samples = 0;
+  size_t dst_samples = 0;
+  if (!SafeMul(xsize, t->channels_src, src_samples) ||
+      !SafeMul(xsize, t->channels_dst, dst_samples)) {
+    return JXL_FAILURE("DoColorSpaceTransform: buffer size overflow");
+  }
 
-  const float* xform_src = buf_src;  // Read-only.
+  const Span<const float> src_span(buf_src, src_samples);
+  const Span<float> dst_span(buf_dst, dst_samples);
+  const Span<float> scratch_src = t->buf_src[thread];
+
+  Span<const float> xform_src = src_span;  // Read-only.
   if (t->preprocess != ExtraTF::kNone) {
-    float* mutable_xform_src = t->buf_src[thread];  // Writable buffer.
-    JXL_RETURN_IF_ERROR(BeforeTransform(t, buf_src, mutable_xform_src,
-                                        xsize * t->channels_src));
-    xform_src = mutable_xform_src;
+    JXL_ASSIGN_OR_RETURN(Span<float> mutable_xform_src,
+                         scratch_src.subspan(0, src_samples));
+    JXL_RETURN_IF_ERROR(BeforeTransform(t, src_span, mutable_xform_src));
+    xform_src =
+        Span<const float>(mutable_xform_src.data(), mutable_xform_src.size());
   }
 
 #if JPEGXL_ENABLE_SKCMS
   if (t->channels_src == 1 && !t->skip_lcms) {
     // Expand from 1 to 3 channels, starting from the end in case
     // xform_src == t->buf_src[thread].
-    float* mutable_xform_src = t->buf_src[thread];
+    size_t expanded_samples = 0;
+    if (!SafeMul(xsize, size_t{3}, expanded_samples)) {
+      return JXL_FAILURE("DoColorSpaceTransform: buffer size overflow");
+    }
+    JXL_ASSIGN_OR_RETURN(Span<float> mutable_xform_src,
+                         scratch_src.subspan(0, expanded_samples));
     for (size_t i = 0; i < xsize; ++i) {
       const size_t x = xsize - i - 1;
-      mutable_xform_src[x * 3] = mutable_xform_src[x * 3 + 1] =
-          mutable_xform_src[x * 3 + 2] = xform_src[x];
+      const float sample = xform_src[x];
+      mutable_xform_src[x * 3] = sample;
+      mutable_xform_src[x * 3 + 1] = sample;
+      mutable_xform_src[x * 3 + 2] = sample;
     }
-    xform_src = mutable_xform_src;
+    xform_src =
+        Span<const float>(mutable_xform_src.data(), mutable_xform_src.size());
   }
 #else
   if (t->channels_src == 4 && !t->skip_lcms) {
     // LCMS does CMYK in a weird way: 0 = white, 100 = max ink
-    float* mutable_xform_src = t->buf_src[thread];
-    for (size_t x = 0; x < xsize * 4; ++x) {
-      mutable_xform_src[x] = 100.f - 100.f * mutable_xform_src[x];
+    JXL_ASSIGN_OR_RETURN(Span<float> mutable_xform_src,
+                         scratch_src.subspan(0, src_samples));
+    for (size_t x = 0; x < src_samples; ++x) {
+      mutable_xform_src[x] = 100.f - 100.f * xform_src[x];
     }
-    xform_src = mutable_xform_src;
+    xform_src =
+        Span<const float>(mutable_xform_src.data(), mutable_xform_src.size());
   }
 #endif
 
@@ -274,38 +329,55 @@ Status DoColorSpaceTransform(void* cms_data, const size_t thread,
 #endif
 
   if (t->skip_lcms) {
-    if (buf_dst != xform_src) {
-      memcpy(buf_dst, xform_src, xsize * t->channels_src * sizeof(*buf_dst));
+    JXL_ENSURE(src_samples == dst_samples);
+    if (dst_span.data() != xform_src.data()) {
+      memcpy(dst_span.data(), xform_src.data(), src_samples * sizeof(float));
     }  // else: in-place, no need to copy
   } else {
 #if JPEGXL_ENABLE_SKCMS
-    float* xform_dst = (t->channels_dst == 1) ? t->buf_dst[thread] : buf_dst;
-    JXL_ENSURE(
-        skcms_Transform(xform_src,
-                        (t->channels_src == 4 ? skcms_PixelFormat_RGBA_ffff
-                                              : skcms_PixelFormat_RGB_fff),
-                        skcms_AlphaFormat_Opaque, &t->profile_src, xform_dst,
-                        skcms_PixelFormat_RGB_fff, skcms_AlphaFormat_Opaque,
-                        &t->profile_dst, xsize));
     if (t->channels_dst == 1) {
+      size_t expanded_dst = 0;
+      if (!SafeMul(xsize, size_t{3}, expanded_dst)) {
+        return JXL_FAILURE("DoColorSpaceTransform: buffer size overflow");
+      }
+      JXL_ASSIGN_OR_RETURN(Span<float> xform_dst,
+                           t->buf_dst[thread].subspan(0, expanded_dst));
+      JXL_ENSURE(
+          skcms_Transform(xform_src.data(),
+                          (t->channels_src == 4 ? skcms_PixelFormat_RGBA_ffff
+                                                : skcms_PixelFormat_RGB_fff),
+                          skcms_AlphaFormat_Opaque, &t->profile_src,
+                          xform_dst.data(), skcms_PixelFormat_RGB_fff,
+                          skcms_AlphaFormat_Opaque, &t->profile_dst, xsize));
       // Contract back from 3 to 1 channel, this time forward.
       for (size_t x = 0; x < xsize; ++x) {
-        buf_dst[x] = xform_dst[x * 3];
+        dst_span[x] = xform_dst[x * 3];
       }
+    } else {
+      JXL_ENSURE(
+          skcms_Transform(xform_src.data(),
+                          (t->channels_src == 4 ? skcms_PixelFormat_RGBA_ffff
+                                                : skcms_PixelFormat_RGB_fff),
+                          skcms_AlphaFormat_Opaque, &t->profile_src,
+                          dst_span.data(), skcms_PixelFormat_RGB_fff,
+                          skcms_AlphaFormat_Opaque, &t->profile_dst, xsize));
     }
 #else   // JPEGXL_ENABLE_SKCMS
-    cmsDoTransform(t->lcms_transform, xform_src, buf_dst,
+    if (ExceedsCmsUInt32(xsize)) {
+      return JXL_FAILURE("DoColorSpaceTransform: xsize exceeds LCMS limit");
+    }
+    cmsDoTransform(t->lcms_transform, xform_src.data(), dst_span.data(),
                    static_cast<cmsUInt32Number>(xsize));
 #endif  // JPEGXL_ENABLE_SKCMS
   }
 #if JXL_CMS_VERBOSE >= 2
   printf("xform skip%d: %.4f %.4f %.4f (%p) -> (%p) %.4f %.4f %.4f\n",
-         t->skip_lcms, in0, in1, in2, xform_src, buf_dst, buf_dst[3 * kX],
-         buf_dst[3 * kX + 1], buf_dst[3 * kX + 2]);
+         t->skip_lcms, in0, in1, in2, xform_src.data(), dst_span.data(),
+         dst_span[3 * kX], dst_span[3 * kX + 1], dst_span[3 * kX + 2]);
 #endif
 
   if (t->postprocess != ExtraTF::kNone) {
-    JXL_RETURN_IF_ERROR(AfterTransform(t, buf_dst, xsize * t->channels_dst));
+    JXL_RETURN_IF_ERROR(AfterTransform(t, dst_span));
   }
   return true;
 }
@@ -332,11 +404,30 @@ int DoColorSpaceTransform(void* t, size_t thread, const float* buf_src,
 #if JPEGXL_ENABLE_SKCMS
 
 JXL_MUST_USE_RESULT CIExy CIExyFromXYZ(const Color& XYZ) {
-  const double factor = 1.0 / static_cast<double>(XYZ[0] + XYZ[1] + XYZ[2]);
+  const double sum = static_cast<double>(XYZ[0]) + static_cast<double>(XYZ[1]) +
+                     static_cast<double>(XYZ[2]);
+  if (!std::isfinite(sum) || sum == 0.0) {
+    return {0.0, 0.0};
+  }
+  const double factor = 1.0 / sum;
   CIExy xy;
   xy.x = XYZ[0] * factor;
   xy.y = XYZ[1] * factor;
   return xy;
+}
+
+uint32_t LoadBE32Checked(Bytes bytes, size_t offset) {
+  return (static_cast<uint32_t>(bytes[offset + 0]) << 24) |
+         (static_cast<uint32_t>(bytes[offset + 1]) << 16) |
+         (static_cast<uint32_t>(bytes[offset + 2]) << 8) |
+         static_cast<uint32_t>(bytes[offset + 3]);
+}
+
+uint32_t LoadLE32Checked(Bytes bytes, size_t offset) {
+  return static_cast<uint32_t>(bytes[offset + 0]) |
+         (static_cast<uint32_t>(bytes[offset + 1]) << 8) |
+         (static_cast<uint32_t>(bytes[offset + 2]) << 16) |
+         (static_cast<uint32_t>(bytes[offset + 3]) << 24);
 }
 
 #else  // JPEGXL_ENABLE_SKCMS
@@ -350,6 +441,10 @@ JXL_MUST_USE_RESULT CIExy CIExyFromxyY(const cmsCIExyY& xyY) {
 }
 
 JXL_MUST_USE_RESULT CIExy CIExyFromXYZ(const cmsCIEXYZ& XYZ) {
+  const double sum = XYZ.X + XYZ.Y + XYZ.Z;
+  if (!std::isfinite(sum) || sum == 0.0) {
+    return {0.0, 0.0};
+  }
   cmsCIExyY xyY;
   cmsXYZ2xyY(/*Dest=*/&xyY, /*Source=*/&XYZ);
   return CIExyFromxyY(xyY);
@@ -393,18 +488,24 @@ Status CreateProfileXYZ(const cmsContext context,
 
 #if JPEGXL_ENABLE_SKCMS
 // IMPORTANT: icc must outlive profile.
-Status DecodeProfile(const uint8_t* icc, size_t size,
-                     skcms_ICCProfile* const profile) {
-  if (!skcms_Parse(icc, size, profile)) {
+Status DecodeProfile(Bytes icc, skcms_ICCProfile* const profile) {
+  if (icc.empty() || icc.data() == nullptr) {
+    return JXL_FAILURE("Empty ICC profile");
+  }
+  if (!skcms_Parse(icc.data(), icc.size(), profile)) {
     return JXL_FAILURE("Failed to parse ICC profile with %" PRIuS " bytes",
-                       size);
+                       icc.size());
   }
   return true;
 }
 #else   // JPEGXL_ENABLE_SKCMS
 Status DecodeProfile(const cmsContext context, Span<const uint8_t> icc,
                      Profile* profile) {
-  profile->reset(cmsOpenProfileFromMemTHR(context, icc.data(), icc.size()));
+  if (icc.empty() || icc.data() == nullptr || ExceedsCmsUInt32(icc.size())) {
+    return JXL_FAILURE("Invalid ICC profile size");
+  }
+  profile->reset(cmsOpenProfileFromMemTHR(
+      context, icc.data(), static_cast<cmsUInt32Number>(icc.size())));
   if (profile->get() == nullptr) {
     return JXL_FAILURE("Failed to decode profile");
   }
@@ -433,54 +534,61 @@ ColorSpace ColorSpaceFromProfile(const skcms_ICCProfile& profile) {
   }
 }
 
+Span<const float> MatrixRow(const skcms_Matrix3x3& matrix, size_t row) {
+  const Span<const float[3]> rows(matrix.vals);
+  return Span<const float>(rows[row]);
+}
+
 // vector_out := matmul(matrix, vector_in)
 void MatrixProduct(const skcms_Matrix3x3& matrix, const Color& vector_in,
                    Color& vector_out) {
-  for (int i = 0; i < 3; ++i) {
+  for (size_t i = 0; i < 3; ++i) {
+    const Span<const float> row = MatrixRow(matrix, i);
     vector_out[i] = 0;
-    for (int j = 0; j < 3; ++j) {
-      vector_out[i] += matrix.vals[i][j] * vector_in[j];
+    for (size_t j = 0; j < 3; ++j) {
+      vector_out[i] += row[j] * vector_in[j];
     }
   }
 }
 
 bool IsAcceptableCHAD(const skcms_Matrix3x3& chad) {
   Matrix3x3d chad_double;
-  for (int i = 0; i < 3; ++i) {
-    for (int j = 0; j < 3; ++j) {
-      chad_double[i][j] = chad.vals[i][j];
+  for (size_t i = 0; i < 3; ++i) {
+    const Span<const float> row = MatrixRow(chad, i);
+    for (size_t j = 0; j < 3; ++j) {
+      chad_double[i][j] = row[j];
     }
   }
   return Inv3x3Matrix(chad_double);
 }
 
 bool HasICCVersion4DisplayClass(const skcms_ICCProfile& profile) {
-  return profile.buffer != nullptr && profile.size >= 128 &&
-         profile.buffer[8] == 4 && profile.buffer[12] == 'm' &&
-         profile.buffer[13] == 'n' && profile.buffer[14] == 't' &&
-         profile.buffer[15] == 'r' && profile.buffer[36] == 'a' &&
-         profile.buffer[37] == 'c' && profile.buffer[38] == 's' &&
-         profile.buffer[39] == 'p';
+  if (profile.buffer == nullptr || profile.size < 128) return false;
+  const Bytes buffer(profile.buffer, profile.size);
+  return buffer[8] == 4 && buffer[12] == 'm' && buffer[13] == 'n' &&
+         buffer[14] == 't' && buffer[15] == 'r' && buffer[36] == 'a' &&
+         buffer[37] == 'c' && buffer[38] == 's' && buffer[39] == 'p';
 }
 
-bool HasTag(const skcms_ICCProfile& profile, const char* signature) {
+bool HasTag(const skcms_ICCProfile& profile, const char (&signature)[5]) {
   constexpr size_t kTagCountOffset = 128;
   constexpr size_t kTagTableOffset = 132;
   constexpr size_t kTagRecordSize = 12;
   if (profile.buffer == nullptr || profile.size < kTagCountOffset + 4) {
     return false;
   }
-  const uint32_t tag_count =
-      (static_cast<uint32_t>(profile.buffer[kTagCountOffset]) << 24) |
-      (static_cast<uint32_t>(profile.buffer[kTagCountOffset + 1]) << 16) |
-      (static_cast<uint32_t>(profile.buffer[kTagCountOffset + 2]) << 8) |
-      static_cast<uint32_t>(profile.buffer[kTagCountOffset + 3]);
-  if (tag_count > (profile.size - kTagTableOffset) / kTagRecordSize) {
+  const Bytes buffer(profile.buffer, profile.size);
+  const Span<const char> sig(signature);
+  const uint32_t tag_count = LoadBE32Checked(buffer, kTagCountOffset);
+  if (tag_count > (buffer.size() - kTagTableOffset) / kTagRecordSize) {
     return false;
   }
   for (uint32_t i = 0; i < tag_count; ++i) {
     const size_t offset = kTagTableOffset + kTagRecordSize * i;
-    if (std::memcmp(profile.buffer + offset, signature, 4) == 0) {
+    if (buffer[offset + 0] == static_cast<uint8_t>(sig[0]) &&
+        buffer[offset + 1] == static_cast<uint8_t>(sig[1]) &&
+        buffer[offset + 2] == static_cast<uint8_t>(sig[2]) &&
+        buffer[offset + 3] == static_cast<uint8_t>(sig[3])) {
       return true;
     }
   }
@@ -488,17 +596,19 @@ bool HasTag(const skcms_ICCProfile& profile, const char* signature) {
 }
 
 bool HasLUTTags(const skcms_ICCProfile& profile) {
-  for (const char* signature :
-       {"A2B0", "A2B1", "A2B2", "B2A0", "B2A1", "B2A2", "D2B0", "D2B1", "D2B2",
-        "D2B3", "B2D0", "B2D1", "B2D2", "B2D3"}) {
-    if (HasTag(profile, signature)) return true;
-  }
-  return false;
+  return HasTag(profile, "A2B0") || HasTag(profile, "A2B1") ||
+         HasTag(profile, "A2B2") || HasTag(profile, "B2A0") ||
+         HasTag(profile, "B2A1") || HasTag(profile, "B2A2") ||
+         HasTag(profile, "D2B0") || HasTag(profile, "D2B1") ||
+         HasTag(profile, "D2B2") || HasTag(profile, "D2B3") ||
+         HasTag(profile, "B2D0") || HasTag(profile, "B2D1") ||
+         HasTag(profile, "B2D2") || HasTag(profile, "B2D3");
 }
 
 bool HasParametricTRCs(const skcms_ICCProfile& profile) {
-  return profile.trc[0].table_entries == 0 &&
-         profile.trc[1].table_entries == 0 && profile.trc[2].table_entries == 0;
+  const Span<const skcms_Curve> trc(profile.trc);
+  return trc[0].table_entries == 0 && trc[1].table_entries == 0 &&
+         trc[2].table_entries == 0;
 }
 
 bool IsApproximatelyD50(const Color& XYZ) {
@@ -523,10 +633,9 @@ bool GetNonconformingMatrixProfileWhitePoint(const skcms_ICCProfile& profile,
     return false;
   }
   Color matrix_white_point_XYZ;
-  for (int i = 0; i < 3; ++i) {
-    matrix_white_point_XYZ[i] = profile.toXYZD50.vals[i][0] +
-                                profile.toXYZD50.vals[i][1] +
-                                profile.toXYZD50.vals[i][2];
+  for (size_t i = 0; i < 3; ++i) {
+    const Span<const float> row = MatrixRow(profile.toXYZD50, i);
+    matrix_white_point_XYZ[i] = row[0] + row[1] + row[2];
   }
   if (!IsApproximatelyD50(matrix_white_point_XYZ)) return false;
   adapted_white_point_XYZ = matrix_white_point_XYZ;
@@ -608,15 +717,19 @@ Status IdentifyPrimaries(const skcms_ICCProfile& profile,
     inverse_CHAD = skcms_Matrix3x3_concat(&inverse_CHAD, &kLMSFromXYZ);
   }
 
-  Color XYZ;
+  Color XYZ = {};
   PrimariesCIExy primaries;
-  CIExy* const chromaticities[] = {&primaries.r, &primaries.g, &primaries.b};
-  for (int i = 0; i < 3; ++i) {
-    float RGB[3] = {};
+  const std::array<CIExy*, 3> chromaticities = {&primaries.r, &primaries.g,
+                                                &primaries.b};
+  for (size_t i = 0; i < 3; ++i) {
+    std::array<float, 3> RGB = {};
     RGB[i] = 1;
-    skcms_Transform(RGB, skcms_PixelFormat_RGB_fff, skcms_AlphaFormat_Opaque,
-                    &profile, XYZ.data(), skcms_PixelFormat_RGB_fff,
-                    skcms_AlphaFormat_Opaque, skcms_XYZD50_profile(), 1);
+    if (!skcms_Transform(RGB.data(), skcms_PixelFormat_RGB_fff,
+                         skcms_AlphaFormat_Opaque, &profile, XYZ.data(),
+                         skcms_PixelFormat_RGB_fff, skcms_AlphaFormat_Opaque,
+                         skcms_XYZD50_profile(), 1)) {
+      return JXL_FAILURE("Failed to transform primaries from ICC profile");
+    }
     Color unadapted_XYZ;
     MatrixProduct(inverse_CHAD, XYZ, unadapted_XYZ);
     *chromaticities[i] = CIExyFromXYZ(unadapted_XYZ);
@@ -632,7 +745,7 @@ bool IsApproximatelyEqual(const skcms_ICCProfile& profile,
   }
 
   skcms_ICCProfile profile_test;
-  if (!DecodeProfile(bytes.data(), bytes.size(), &profile_test)) {
+  if (!DecodeProfile(Bytes(bytes), &profile_test)) {
     return false;
   }
 
@@ -657,23 +770,25 @@ Status DetectTransferFunction(const skcms_ICCProfile& profile,
     return true;
   }
 
-  float gamma[3] = {};
+  std::array<float, 3> gamma = {};
   if (profile.has_trc) {
     const auto IsGamma = [](const skcms_TransferFunction& tf) {
       return tf.a == 1 && tf.b == 0 &&
              /* if b and d are zero, it is fine for c not to be */ tf.d == 0 &&
              tf.e == 0 && tf.f == 0;
     };
-    for (int i = 0; i < 3; ++i) {
-      if (profile.trc[i].table_entries == 0 &&
-          IsGamma(profile.trc->parametric)) {
-        gamma[i] = 1.f / profile.trc->parametric.g;
+    const Span<const skcms_Curve> trc(profile.trc);
+    for (size_t i = 0; i < 3; ++i) {
+      if (trc[i].table_entries == 0 && IsGamma(trc[i].parametric)) {
+        if (trc[i].parametric.g > 0.f && std::isfinite(trc[i].parametric.g)) {
+          gamma[i] = 1.f / trc[i].parametric.g;
+        }
       } else {
         skcms_TransferFunction approximate_tf;
         float max_error;
-        if (skcms_ApproximateCurve(&profile.trc[i], &approximate_tf,
-                                   &max_error)) {
-          if (IsGamma(approximate_tf)) {
+        if (skcms_ApproximateCurve(&trc[i], &approximate_tf, &max_error)) {
+          if (IsGamma(approximate_tf) && approximate_tf.g > 0.f &&
+              std::isfinite(approximate_tf.g)) {
             gamma[i] = 1.f / approximate_tf.g;
           }
         }
@@ -751,9 +866,9 @@ Status ProfileEquivalentToICC(const cmsContext context, const Profile& profile1,
     return JXL_FAILURE("Failed to create transform");
   }
 
-  double in[3];
-  double out1[3];
-  double out2[3];
+  std::array<double, 3> in = {};
+  std::array<double, 3> out1 = {};
+  std::array<double, 3> out2 = {};
 
   // Uniformly spaced samples from very dark to almost fully bright.
   const double init = 1E-3;
@@ -762,8 +877,8 @@ Status ProfileEquivalentToICC(const cmsContext context, const Profile& profile1,
   if (c.color_space == ColorSpace::kGray) {
     // Finer sampling and replicate each component.
     for (in[0] = init; in[0] < 1.0; in[0] += step / 8) {
-      cmsDoTransform(xform1.get(), in, out1, 1);
-      cmsDoTransform(xform2.get(), in, out2, 1);
+      cmsDoTransform(xform1.get(), in.data(), out1.data(), 1);
+      cmsDoTransform(xform2.get(), in.data(), out2.data(), 1);
       if (!cms::ApproxEq(out1[0], out2[0], tolerance)) {
         return false;
       }
@@ -772,8 +887,8 @@ Status ProfileEquivalentToICC(const cmsContext context, const Profile& profile1,
     for (in[0] = init; in[0] < 1.0; in[0] += step) {
       for (in[1] = init; in[1] < 1.0; in[1] += step) {
         for (in[2] = init; in[2] < 1.0; in[2] += step) {
-          cmsDoTransform(xform1.get(), in, out1, 1);
-          cmsDoTransform(xform2.get(), in, out2, 1);
+          cmsDoTransform(xform1.get(), in.data(), out1.data(), 1);
+          cmsDoTransform(xform2.get(), in.data(), out2.data(), 1);
           for (size_t i = 0; i < 3; ++i) {
             if (!cms::ApproxEq(out1[i], out2[i], tolerance)) {
               return false;
@@ -820,9 +935,11 @@ bool GetInverseCHAD(const Profile& profile, Matrix3x3d* inverse_chad) {
   const cmsMAT3* chad = static_cast<const cmsMAT3*>(
       cmsReadTag(profile.get(), cmsSigChromaticAdaptationTag));
   if (chad == nullptr) return false;
-  for (int i = 0; i < 3; ++i) {
-    for (int j = 0; j < 3; ++j) {
-      (*inverse_chad)[i][j] = chad->v[i].n[j];
+  const Span<const cmsVEC3> rows(chad->v);
+  for (size_t i = 0; i < 3; ++i) {
+    const Span<const cmsFloat64Number> row(rows[i].n);
+    for (size_t j = 0; j < 3; ++j) {
+      (*inverse_chad)[i][j] = row[j];
     }
   }
   return Inv3x3Matrix(*inverse_chad);
@@ -955,7 +1072,7 @@ Status IdentifyPrimaries(const cmsContext context, const Profile& profile,
   const cmsCIEXYZ* adapted_b = static_cast<const cmsCIEXYZ*>(
       cmsReadTag(profile.get(), cmsSigBlueColorantTag));
 
-  cmsCIEXYZ converted_rgb[3];
+  std::array<cmsCIEXYZ, 3> converted_rgb = {};
   if (adapted_r == nullptr || adapted_g == nullptr || adapted_b == nullptr) {
     // No colorant tag, determine the XYZ coordinates of the primaries by
     // converting from the colorspace.
@@ -964,21 +1081,21 @@ Status IdentifyPrimaries(const cmsContext context, const Profile& profile,
       return JXL_FAILURE("Failed to retrieve colorants");
     }
     // Array arguments are one per profile.
-    cmsHPROFILE profiles[2] = {profile.get(), profile_xyz.get()};
-    cmsUInt32Number intents[2] = {INTENT_RELATIVE_COLORIMETRIC,
-                                  INTENT_RELATIVE_COLORIMETRIC};
-    cmsBool black_compensation[2] = {0, 0};
-    cmsFloat64Number adaption[2] = {0.0, 0.0};
+    std::array<cmsHPROFILE, 2> profiles = {profile.get(), profile_xyz.get()};
+    std::array<cmsUInt32Number, 2> intents = {INTENT_RELATIVE_COLORIMETRIC,
+                                              INTENT_RELATIVE_COLORIMETRIC};
+    std::array<cmsBool, 2> black_compensation = {0, 0};
+    std::array<cmsFloat64Number, 2> adaption = {0.0, 0.0};
     // Only transforming three pixels, so skip expensive optimizations.
     cmsUInt32Number flags = cmsFLAGS_NOOPTIMIZE | cmsFLAGS_HIGHRESPRECALC;
     Transform xform(cmsCreateExtendedTransform(
-        context, 2, profiles, black_compensation, intents, adaption, nullptr, 0,
-        Type64(*c), TYPE_XYZ_DBL, flags));
+        context, 2, profiles.data(), black_compensation.data(), intents.data(),
+        adaption.data(), nullptr, 0, Type64(*c), TYPE_XYZ_DBL, flags));
     if (!xform) return JXL_FAILURE("Failed to retrieve colorants");
 
-    const cmsFloat64Number in[9] = {1.0, 0.0, 0.0, 0.0, 1.0,
-                                    0.0, 0.0, 0.0, 1.0};
-    cmsDoTransform(xform.get(), in, &converted_rgb->X, 3);
+    const std::array<cmsFloat64Number, 9> in = {1.0, 0.0, 0.0, 0.0, 1.0,
+                                                0.0, 0.0, 0.0, 1.0};
+    cmsDoTransform(xform.get(), in.data(), &converted_rgb[0].X, 3);
     adapted_r = &converted_rgb[0];
     adapted_g = &converted_rgb[1];
     adapted_b = &converted_rgb[2];
@@ -989,8 +1106,9 @@ Status IdentifyPrimaries(const cmsContext context, const Profile& profile,
   if (HasParametricTRCs(profile) &&
       IsMatrixProfileWithNonconformingWhitePoint(profile) &&
       GetInverseCHAD(profile, &inverse_chad)) {
-    const cmsCIEXYZ* adapted[] = {adapted_r, adapted_g, adapted_b};
-    cmsCIEXYZ* unadapted[] = {&r, &g, &b};
+    const std::array<const cmsCIEXYZ*, 3> adapted = {adapted_r, adapted_g,
+                                                     adapted_b};
+    const std::array<cmsCIEXYZ*, 3> unadapted = {&r, &g, &b};
     for (size_t i = 0; i < 3; ++i) {
       const Vector3d in = {adapted[i]->X, adapted[i]->Y, adapted[i]->Z};
       Vector3d out = {};
@@ -1035,19 +1153,19 @@ Status DetectTransferFunction(const cmsContext context, const Profile& profile,
           cmsReadTag(profile.get(), cmsSigGrayTRCTag))) {
     const double estimated_gamma =
         cmsEstimateGamma(gray_trc, /*precision=*/1e-4);
-    if (estimated_gamma > 0) {
+    if (estimated_gamma > 0 && std::isfinite(estimated_gamma)) {
       gamma = 1. / estimated_gamma;
     }
   } else {
-    float rgb_gamma[3] = {};
-    int i = 0;
+    std::array<float, 3> rgb_gamma = {};
+    size_t i = 0;
     for (const auto tag :
          {cmsSigRedTRCTag, cmsSigGreenTRCTag, cmsSigBlueTRCTag}) {
       if (const auto* trc = reinterpret_cast<const cmsToneCurve*>(
               cmsReadTag(profile.get(), tag))) {
         const double estimated_gamma =
             cmsEstimateGamma(trc, /*precision=*/1e-4);
-        if (estimated_gamma > 0) {
+        if (estimated_gamma > 0 && std::isfinite(estimated_gamma)) {
           rgb_gamma[i] = 1. / estimated_gamma;
         }
       }
@@ -1096,9 +1214,10 @@ cmsContext GetContext() {
   if (context_ == nullptr) {
     context_.reset(cmsCreateContext(nullptr, nullptr));
     JXL_DASSERT(context_ != nullptr);
-
-    cmsSetLogErrorHandlerTHR(static_cast<cmsContext>(context_.get()),
-                             &ErrorHandler);
+    if (context_ != nullptr) {
+      cmsSetLogErrorHandlerTHR(static_cast<cmsContext>(context_.get()),
+                               &ErrorHandler);
+    }
   }
   return static_cast<cmsContext>(context_.get());
 }
@@ -1106,7 +1225,7 @@ cmsContext GetContext() {
 #endif  // JPEGXL_ENABLE_SKCMS
 
 Status GetPrimariesLuminances(const ColorEncoding& encoding,
-                              float luminances[3]) {
+                              std::array<float, 3>& luminances) {
   // Explanation:
   // We know that the three primaries must sum to white:
   //
@@ -1143,7 +1262,8 @@ Status GetPrimariesLuminances(const ColorEncoding& encoding,
        {1 - primaries.r.x - primaries.r.y, 1 - primaries.g.x - primaries.g.y,
         1 - primaries.b.x - primaries.b.y}}};
   JXL_RETURN_IF_ERROR(Inv3x3Matrix(chromaticities));
-  const double ys[3] = {primaries.r.y, primaries.g.y, primaries.b.y};
+  const std::array<double, 3> ys = {primaries.r.y, primaries.g.y,
+                                    primaries.b.y};
   for (size_t i = 0; i < 3; ++i) {
     luminances[i] = ys[i] * (chromaticities[i][0] * white_XYZ[0] +
                              chromaticities[i][1] * white_XYZ[1] +
@@ -1152,8 +1272,10 @@ Status GetPrimariesLuminances(const ColorEncoding& encoding,
   return true;
 }
 
-Status ApplyHlgOotf(JxlCms* t, float* JXL_RESTRICT buf, size_t xsize,
-                    bool forward) {
+Status ApplyHlgOotf(JxlCms* t, Span<float> buf, bool forward) {
+  if (!std::isfinite(t->intensity_target) || t->intensity_target <= 0.0f) {
+    return JXL_FAILURE("Invalid intensity target for HLG OOTF");
+  }
   if (295 <= t->intensity_target && t->intensity_target <= 305) {
     // The gamma is approximately 1 so this can essentially be skipped.
     return true;
@@ -1163,13 +1285,16 @@ Status ApplyHlgOotf(JxlCms* t, float* JXL_RESTRICT buf, size_t xsize,
 
   switch (t->hlg_ootf_num_channels) {
     case 1:
-      for (size_t x = 0; x < xsize; ++x) {
+      for (size_t x = 0; x < buf.size(); ++x) {
         buf[x] = std::pow(buf[x], gamma);
       }
       break;
 
     case 3:
-      for (size_t x = 0; x < xsize; x += 3) {
+      if (buf.size() % 3 != 0) {
+        return JXL_FAILURE("HLG OOTF buffer size must be a multiple of 3");
+      }
+      for (size_t x = 0; x < buf.size(); x += 3) {
         const float luminance = buf[x] * t->hlg_ootf_luminances[0] +
                                 buf[x + 1] * t->hlg_ootf_luminances[1] +
                                 buf[x + 2] * t->hlg_ootf_luminances[2];
@@ -1262,35 +1387,32 @@ JXL_BOOL JxlCmsSetFieldsFromICC(void* user_data, const uint8_t* icc_data,
   c->transfer_function = JXL_TRANSFER_FUNCTION_UNKNOWN;
 
   if (icc_size == 0) return JXL_FAILURE("Empty ICC profile");
+  if (icc_data == nullptr) return JXL_FAILURE("Null ICC profile");
 
+  const Bytes icc(icc_data, icc_size);
   ColorEncoding c_enc;
 
 #if JPEGXL_ENABLE_SKCMS
-  if (icc_size < 128) {
+  if (icc.size() < 128) {
     return JXL_FAILURE("ICC file too small");
   }
 
   skcms_ICCProfile profile;
-  JXL_RETURN_IF_ERROR(skcms_Parse(icc_data, icc_size, &profile));
+  JXL_RETURN_IF_ERROR(skcms_Parse(icc.data(), icc.size(), &profile));
 
   // skcms does not return the rendering intent, so get it from the file. It
-  // should be encoded as big-endian 32-bit integer in bytes 60..63.
-  uint32_t big_endian_rendering_intent = icc_data[67] + (icc_data[66] << 8) +
-                                         (icc_data[65] << 16) +
-                                         (icc_data[64] << 24);
+  // should be encoded as big-endian 32-bit integer in bytes 64..67.
+  uint32_t big_endian_rendering_intent = LoadBE32Checked(icc, 64);
   // Some files encode rendering intent as little endian, which is not spec
   // compliant. However we accept those with a warning.
-  uint32_t little_endian_rendering_intent = (icc_data[67] << 24) +
-                                            (icc_data[66] << 16) +
-                                            (icc_data[65] << 8) + icc_data[64];
+  uint32_t little_endian_rendering_intent = LoadLE32Checked(icc, 64);
   uint32_t candidate_rendering_intent =
       std::min(big_endian_rendering_intent, little_endian_rendering_intent);
   if (candidate_rendering_intent != big_endian_rendering_intent) {
     JXL_WARNING(
         "Invalid rendering intent bytes: [0x%02X 0x%02X 0x%02X 0x%02X], "
         "assuming %u was meant",
-        icc_data[64], icc_data[65], icc_data[66], icc_data[67],
-        candidate_rendering_intent);
+        icc[64], icc[65], icc[66], icc[67], candidate_rendering_intent);
   }
   if (candidate_rendering_intent > 3) {
     return JXL_FAILURE("Invalid rendering intent %u\n",
@@ -1300,7 +1422,7 @@ JXL_BOOL JxlCmsSetFieldsFromICC(void* user_data, const uint8_t* icc_data,
   c_enc.rendering_intent =
       static_cast<RenderingIntent>(candidate_rendering_intent);
 
-  if (profile.has_CICP &&
+  if (profile.data_color_space == skcms_Signature_RGB && profile.has_CICP &&
       ApplyCICP(profile.CICP.color_primaries,
                 profile.CICP.transfer_characteristics,
                 profile.CICP.matrix_coefficients,
@@ -1310,7 +1432,12 @@ JXL_BOOL JxlCmsSetFieldsFromICC(void* user_data, const uint8_t* icc_data,
   }
 
   c_enc.color_space = ColorSpaceFromProfile(profile);
-  *cmyk = TO_JXL_BOOL(profile.data_color_space == skcms_Signature_CMYK);
+  if (profile.data_color_space == skcms_Signature_CMYK) {
+    c_enc.tf.SetTransferFunction(TransferFunction::kUnknown);
+    *cmyk = JXL_TRUE;
+    *c = c_enc.ToExternal();
+    return JXL_TRUE;
+  }
 
   CIExy wp_unadapted;
   JXL_RETURN_IF_ERROR(UnadaptedWhitePoint(profile, &wp_unadapted));
@@ -1324,10 +1451,12 @@ JXL_BOOL JxlCmsSetFieldsFromICC(void* user_data, const uint8_t* icc_data,
 #else  // JPEGXL_ENABLE_SKCMS
 
   const cmsContext context = GetContext();
+  if (context == nullptr) {
+    return JXL_FAILURE("Failed to create LCMS context");
+  }
 
   Profile profile;
-  JXL_RETURN_IF_ERROR(
-      DecodeProfile(context, Bytes(icc_data, icc_size), &profile));
+  JXL_RETURN_IF_ERROR(DecodeProfile(context, icc, &profile));
 
   const cmsUInt32Number rendering_intent32 =
       cmsGetHeaderRenderingIntent(profile.get());
@@ -1340,9 +1469,10 @@ JXL_BOOL JxlCmsSetFieldsFromICC(void* user_data, const uint8_t* icc_data,
   static constexpr size_t kCICPSize = 12;
   static constexpr auto kCICPSignature =
       static_cast<cmsTagSignature>(0x63696370);
-  uint8_t cicp_buffer[kCICPSize];
-  if (cmsReadRawTag(profile.get(), kCICPSignature, cicp_buffer, kCICPSize) ==
-          kCICPSize &&
+  std::array<uint8_t, kCICPSize> cicp_buffer = {};
+  if (cmsGetColorSpace(profile.get()) == cmsSigRgbData &&
+      cmsReadRawTag(profile.get(), kCICPSignature, cicp_buffer.data(),
+                    kCICPSize) == kCICPSize &&
       ApplyCICP(cicp_buffer[8], cicp_buffer[9], cicp_buffer[10],
                 cicp_buffer[11], &c_enc)) {
     *c = c_enc.ToExternal();
@@ -1351,6 +1481,7 @@ JXL_BOOL JxlCmsSetFieldsFromICC(void* user_data, const uint8_t* icc_data,
 
   c_enc.color_space = ColorSpaceFromProfile(profile);
   if (cmsGetColorSpace(profile.get()) == cmsSigCmykData) {
+    c_enc.tf.SetTransferFunction(TransferFunction::kUnknown);
     *cmyk = JXL_TRUE;
     *c = c_enc.ToExternal();
     return JXL_TRUE;
@@ -1379,25 +1510,46 @@ namespace {
 void JxlCmsDestroy(void* cms_data) {
   if (cms_data == nullptr) return;
   JxlCms* t = reinterpret_cast<JxlCms*>(cms_data);
-#if !JPEGXL_ENABLE_SKCMS
-  TransformDeleter()(t->lcms_transform);
-#endif
   delete t;
 }
 
-void AllocateBuffer(size_t length, size_t num_threads,
-                    std::vector<float>* storage, std::vector<float*>* view) {
+Status AllocateBuffer(size_t length, size_t num_threads,
+                      std::vector<float>* storage,
+                      std::vector<Span<float>>* view) {
   constexpr size_t kAlign = 128 / sizeof(float);
-  size_t stride = RoundUpTo(length, kAlign);
-  storage->resize(stride * num_threads + kAlign);
-  intptr_t addr = reinterpret_cast<intptr_t>(storage->data());
-  size_t offset =
-      (RoundUpTo(addr, kAlign * sizeof(float)) - addr) / sizeof(float);
+  size_t stride = 0;
+  if (!SafeRoundUpTo(length, kAlign, stride)) {
+    return JXL_FAILURE("CMS buffer stride overflow");
+  }
+  size_t total_samples = 0;
+  if (!SafeMul(stride, num_threads, total_samples) ||
+      !SafeAdd(total_samples, kAlign, total_samples)) {
+    return JXL_FAILURE("CMS buffer size overflow");
+  }
+  size_t total_bytes = 0;
+  if (!SafeMul(total_samples, sizeof(float), total_bytes) ||
+      total_samples > storage->max_size()) {
+    return JXL_FAILURE("CMS buffer allocation too large");
+  }
+  size_t view_bytes = 0;
+  if (num_threads > view->max_size() ||
+      !SafeMul(num_threads, sizeof(Span<float>), view_bytes)) {
+    return JXL_FAILURE("CMS buffer thread count too large");
+  }
+  storage->resize(total_samples);
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(storage->data());
+  const uintptr_t aligned_addr = RoundUpTo(addr, kAlign * sizeof(float));
+  const size_t offset =
+      static_cast<size_t>(aligned_addr - addr) / sizeof(float);
+  const Span<float> full_span(storage->data(), storage->size());
   view->clear();
   view->reserve(num_threads);
   for (size_t i = 0; i < num_threads; ++i) {
-    view->emplace_back(storage->data() + offset + i * stride);
+    JXL_ASSIGN_OR_RETURN(Span<float> slice,
+                         full_span.subspan(offset + i * stride, stride));
+    view->emplace_back(slice);
   }
+  return true;
 }
 
 void* JxlCmsInit(void* init_data, size_t num_threads, size_t xsize,
@@ -1408,27 +1560,42 @@ void* JxlCmsInit(void* init_data, size_t num_threads, size_t xsize,
     return nullptr;
   }
   const auto* cms = static_cast<const JxlCmsInterface*>(init_data);
-  auto t = jxl::make_unique<JxlCms>();
-  IccBytes icc_src;
-  IccBytes icc_dst;
-  if (input->icc.size == 0) {
+  if (cms->set_fields_from_icc == nullptr) {
+    JXL_NOTIFY_ERROR("JxlCmsInit: set_fields_from_icc is nullptr");
+    return nullptr;
+  }
+  if (input == nullptr || output == nullptr) {
+    JXL_NOTIFY_ERROR("JxlCmsInit: null input or output profile");
+    return nullptr;
+  }
+  if (num_threads == 0) {
+    JXL_NOTIFY_ERROR("JxlCmsInit: num_threads must be positive");
+    return nullptr;
+  }
+  if (input->icc.size == 0 || input->icc.data == nullptr) {
     JXL_NOTIFY_ERROR("JxlCmsInit: empty input ICC");
     return nullptr;
   }
-  if (output->icc.size == 0) {
+  if (output->icc.size == 0 || output->icc.data == nullptr) {
     JXL_NOTIFY_ERROR("JxlCmsInit: empty OUTPUT ICC");
     return nullptr;
   }
-  icc_src.assign(input->icc.data, input->icc.data + input->icc.size);
+
+  auto t = jxl::make_unique<JxlCms>();
+  IccBytes icc_src = Bytes(input->icc.data, input->icc.size).Copy();
   ColorEncoding c_src;
   if (!c_src.SetFieldsFromICC(std::move(icc_src), *cms)) {
     JXL_NOTIFY_ERROR("JxlCmsInit: failed to parse input ICC");
     return nullptr;
   }
-  icc_dst.assign(output->icc.data, output->icc.data + output->icc.size);
+  IccBytes icc_dst = Bytes(output->icc.data, output->icc.size).Copy();
   ColorEncoding c_dst;
   if (!c_dst.SetFieldsFromICC(std::move(icc_dst), *cms)) {
     JXL_NOTIFY_ERROR("JxlCmsInit: failed to parse output ICC");
+    return nullptr;
+  }
+  if (c_dst.cmyk) {
+    JXL_NOTIFY_ERROR("JxlCmsInit: conversion to CMYK is not supported");
     return nullptr;
   }
 #if JXL_CMS_VERBOSE
@@ -1436,16 +1603,22 @@ void* JxlCmsInit(void* init_data, size_t num_threads, size_t xsize,
 #endif
 
 #if JPEGXL_ENABLE_SKCMS
-  if (!DecodeProfile(input->icc.data, input->icc.size, &t->profile_src)) {
+  t->icc_src = std::move(c_src.icc);
+  t->icc_dst = std::move(c_dst.icc);
+  if (!DecodeProfile(Bytes(t->icc_src), &t->profile_src)) {
     JXL_NOTIFY_ERROR("JxlCmsInit: skcms failed to parse input ICC");
     return nullptr;
   }
-  if (!DecodeProfile(output->icc.data, output->icc.size, &t->profile_dst)) {
+  if (!DecodeProfile(Bytes(t->icc_dst), &t->profile_dst)) {
     JXL_NOTIFY_ERROR("JxlCmsInit: skcms failed to parse output ICC");
     return nullptr;
   }
 #else   // JPEGXL_ENABLE_SKCMS
   const cmsContext context = GetContext();
+  if (context == nullptr) {
+    JXL_NOTIFY_ERROR("JxlCmsInit: failed to create LCMS context");
+    return nullptr;
+  }
   Profile profile_src, profile_dst;
   if (!DecodeProfile(context, Bytes(c_src.icc), &profile_src)) {
     JXL_NOTIFY_ERROR("JxlCmsInit: lcms failed to parse input ICC");
@@ -1468,9 +1641,13 @@ void* JxlCmsInit(void* init_data, size_t num_threads, size_t xsize,
   t->apply_hlg_ootf = c_src.tf.IsHLG() != c_dst.tf.IsHLG();
   if (t->apply_hlg_ootf) {
     const ColorEncoding* c_hlg = c_src.tf.IsHLG() ? &c_src : &c_dst;
+    if (c_hlg->cmyk) {
+      JXL_NOTIFY_ERROR("JxlCmsInit: HLG OOTF is not supported for CMYK");
+      return nullptr;
+    }
     t->hlg_ootf_num_channels = c_hlg->Channels();
     if (t->hlg_ootf_num_channels == 3 &&
-        !GetPrimariesLuminances(*c_hlg, t->hlg_ootf_luminances.data())) {
+        !GetPrimariesLuminances(*c_hlg, t->hlg_ootf_luminances)) {
       JXL_NOTIFY_ERROR(
           "JxlCmsInit: failed to compute the luminances of primaries");
       return nullptr;
@@ -1482,28 +1659,30 @@ void* JxlCmsInit(void* init_data, size_t num_threads, size_t xsize,
   bool src_linear = c_src.tf.IsLinear();
   const bool dst_linear = c_dst.tf.IsLinear();
 
-  if (c_src.tf.IsPQ() || c_src.tf.IsHLG() ||
-      (c_src.tf.IsSRGB() && dst_linear && c_src.SameColorSpace(c_dst))) {
+  if (!c_src.cmyk &&
+      (c_src.tf.IsPQ() || c_src.tf.IsHLG() ||
+       (c_src.tf.IsSRGB() && dst_linear && c_src.SameColorSpace(c_dst)))) {
     // Construct new profile as if the data were already/still linear.
     ColorEncoding c_linear_src = c_src;
     c_linear_src.tf.SetTransferFunction(TransferFunction::kLinear);
+    IccBytes linear_icc_src;
 #if JPEGXL_ENABLE_SKCMS
     skcms_ICCProfile new_src;
 #else   // JPEGXL_ENABLE_SKCMS
     Profile new_src;
 #endif  // JPEGXL_ENABLE_SKCMS
-        // Only enable ExtraTF if profile creation succeeded.
-    if (MaybeCreateProfile(c_linear_src.ToExternal(), &icc_src) &&
+    // Only enable ExtraTF if profile creation succeeded.
+    if (MaybeCreateProfile(c_linear_src.ToExternal(), &linear_icc_src) &&
 #if JPEGXL_ENABLE_SKCMS
-        DecodeProfile(icc_src.data(), icc_src.size(), &new_src)) {
+        DecodeProfile(Bytes(linear_icc_src), &new_src)) {
 #else   // JPEGXL_ENABLE_SKCMS
-        DecodeProfile(context, Bytes(icc_src), &new_src)) {
+        DecodeProfile(context, Bytes(linear_icc_src), &new_src)) {
 #endif  // JPEGXL_ENABLE_SKCMS
 #if JXL_CMS_VERBOSE
       printf("Special HLG/PQ/sRGB -> linear\n");
 #endif
 #if JPEGXL_ENABLE_SKCMS
-      t->icc_src = std::move(icc_src);
+      t->icc_src = std::move(linear_icc_src);
       t->profile_src = new_src;
 #else   // JPEGXL_ENABLE_SKCMS
       profile_src.swap(new_src);
@@ -1528,23 +1707,24 @@ void* JxlCmsInit(void* init_data, size_t num_threads, size_t xsize,
       (c_dst.tf.IsSRGB() && src_linear && c_src.SameColorSpace(c_dst))) {
     ColorEncoding c_linear_dst = c_dst;
     c_linear_dst.tf.SetTransferFunction(TransferFunction::kLinear);
+    IccBytes linear_icc_dst;
 #if JPEGXL_ENABLE_SKCMS
     skcms_ICCProfile new_dst;
 #else   // JPEGXL_ENABLE_SKCMS
     Profile new_dst;
 #endif  // JPEGXL_ENABLE_SKCMS
     // Only enable ExtraTF if profile creation succeeded.
-    if (MaybeCreateProfile(c_linear_dst.ToExternal(), &icc_dst) &&
+    if (MaybeCreateProfile(c_linear_dst.ToExternal(), &linear_icc_dst) &&
 #if JPEGXL_ENABLE_SKCMS
-        DecodeProfile(icc_dst.data(), icc_dst.size(), &new_dst)) {
+        DecodeProfile(Bytes(linear_icc_dst), &new_dst)) {
 #else   // JPEGXL_ENABLE_SKCMS
-        DecodeProfile(context, Bytes(icc_dst), &new_dst)) {
+        DecodeProfile(context, Bytes(linear_icc_dst), &new_dst)) {
 #endif  // JPEGXL_ENABLE_SKCMS
 #if JXL_CMS_VERBOSE
       printf("Special linear -> HLG/PQ/sRGB\n");
 #endif
 #if JPEGXL_ENABLE_SKCMS
-      t->icc_dst = std::move(icc_dst);
+      t->icc_dst = std::move(linear_icc_dst);
       t->profile_dst = new_dst;
 #else   // JPEGXL_ENABLE_SKCMS
       profile_dst.swap(new_dst);
@@ -1562,6 +1742,14 @@ void* JxlCmsInit(void* init_data, size_t num_threads, size_t xsize,
       }
       JXL_WARNING("Failed to create extra linear destination profile");
     }
+  }
+
+  if ((t->apply_hlg_ootf || t->preprocess == ExtraTF::kPQ ||
+       t->postprocess == ExtraTF::kPQ) &&
+      (!std::isfinite(intensity_target) || intensity_target <= 0.0f)) {
+    JXL_NOTIFY_ERROR("JxlCmsInit: invalid intensity_target %f for PQ/HLG",
+                     static_cast<double>(intensity_target));
+    return nullptr;
   }
 
   if (c_src.SameColorEncoding(c_dst)) {
@@ -1616,31 +1804,54 @@ void* JxlCmsInit(void* init_data, size_t num_threads, size_t xsize,
   // outputs (or vice versa), we use floating point input/output.
   t->channels_src = channels_src;
   t->channels_dst = channels_dst;
+  t->max_xsize = xsize;
 #if !JPEGXL_ENABLE_SKCMS
   size_t actual_channels_src = channels_src;
   size_t actual_channels_dst = channels_dst;
+  if (!t->skip_lcms && ExceedsCmsUInt32(xsize)) {
+    JXL_NOTIFY_ERROR("JxlCmsInit: xsize exceeds LCMS limit");
+    return nullptr;
+  }
 #else
   // SkiaCMS doesn't support grayscale float buffers, so we create space for RGB
   // float buffers anyway.
   size_t actual_channels_src = (channels_src == 4 ? 4 : 3);
   size_t actual_channels_dst = 3;
+  if (!t->skip_lcms &&
+      xsize > static_cast<size_t>(std::numeric_limits<int>::max()) /
+                  (actual_channels_src * sizeof(float))) {
+    JXL_NOTIFY_ERROR("JxlCmsInit: xsize exceeds skcms limit");
+    return nullptr;
+  }
 #endif
-  AllocateBuffer(xsize * actual_channels_src, num_threads, &t->src_storage,
-                 &t->buf_src);
-  AllocateBuffer(xsize * actual_channels_dst, num_threads, &t->dst_storage,
-                 &t->buf_dst);
+  size_t src_buf_len = 0;
+  size_t dst_buf_len = 0;
+  if (!SafeMul(xsize, actual_channels_src, src_buf_len) ||
+      !SafeMul(xsize, actual_channels_dst, dst_buf_len)) {
+    JXL_NOTIFY_ERROR("JxlCmsInit: buffer length overflow");
+    return nullptr;
+  }
+  if (!AllocateBuffer(src_buf_len, num_threads, &t->src_storage, &t->buf_src) ||
+      !AllocateBuffer(dst_buf_len, num_threads, &t->dst_storage, &t->buf_dst)) {
+    JXL_NOTIFY_ERROR("JxlCmsInit: failed to allocate row buffers");
+    return nullptr;
+  }
   t->intensity_target = intensity_target;
   return t.release();
 }
 
 float* JxlCmsGetSrcBuf(void* cms_data, size_t thread) {
+  if (cms_data == nullptr) return nullptr;
   JxlCms* t = reinterpret_cast<JxlCms*>(cms_data);
-  return t->buf_src[thread];
+  if (thread >= t->buf_src.size()) return nullptr;
+  return t->buf_src[thread].data();
 }
 
 float* JxlCmsGetDstBuf(void* cms_data, size_t thread) {
+  if (cms_data == nullptr) return nullptr;
   JxlCms* t = reinterpret_cast<JxlCms*>(cms_data);
-  return t->buf_dst[thread];
+  if (thread >= t->buf_dst.size()) return nullptr;
+  return t->buf_dst[thread].data();
 }
 
 }  // namespace
