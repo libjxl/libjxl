@@ -14,9 +14,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>  // memcpy
+#include <functional>
 #include <initializer_list>
 #include <utility>  // swap
 
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/memory_manager_internal.h"
 
@@ -52,14 +54,12 @@ class PaddedBytes {
     other.size_ = other.capacity_ = 0;
   }
   PaddedBytes& operator=(PaddedBytes&& other) noexcept {
+    if (&other == this) return *this;
     memory_manager_ = other.memory_manager_;
     size_ = other.size_;
     capacity_ = other.capacity_;
     data_ = std::move(other.data_);
-
-    if (&other != this) {
-      other.size_ = other.capacity_ = 0;
-    }
+    other.size_ = other.capacity_ = 0;
     return *this;
   }
 
@@ -81,9 +81,10 @@ class PaddedBytes {
 
     size_t new_capacity;
     if (!SafeAdd(capacity_, capacity_ / 2, new_capacity)) {
-      return JXL_FAILURE("PaddedBytes reserve: capacity overflow");
+      new_capacity = capacity;
+    } else {
+      new_capacity = std::max(capacity, new_capacity);
     }
-    new_capacity = std::max(capacity, new_capacity);
 
     return change_capacity(new_capacity);
   }
@@ -105,7 +106,8 @@ class PaddedBytes {
     size_t old_size = size_;
     JXL_RETURN_IF_ERROR(resize(size));
     if (size_ > old_size) {
-      memset(data() + old_size, value, size_ - old_size);
+      Span<uint8_t> storage = data_.bytes();
+      memset(&storage[old_size], value, size_ - old_size);
     }
     return true;
   }
@@ -113,10 +115,14 @@ class PaddedBytes {
   // Amortized constant complexity due to exponential growth.
   Status push_back(uint8_t x) {
     if (size_ == capacity_) {
-      JXL_RETURN_IF_ERROR(reserve(capacity_ + 1));
+      size_t target_capacity;
+      if (!SafeAdd(capacity_, static_cast<size_t>(1), target_capacity)) {
+        return JXL_FAILURE("PaddedBytes push_back: capacity overflow");
+      }
+      JXL_RETURN_IF_ERROR(reserve(target_capacity));
     }
 
-    data_.address<uint8_t>()[size_++] = x;
+    data_.bytes()[size_++] = x;
     return true;
   }
 
@@ -125,6 +131,9 @@ class PaddedBytes {
 
   uint8_t* data() { return data_.address<uint8_t>(); }
   const uint8_t* data() const { return data_.address<uint8_t>(); }
+
+  Span<uint8_t> span() { return Span<uint8_t>(data(), size_); }
+  Bytes bytes() const { return Bytes(data(), size_); }
 
   // std::vector operations implemented in terms of the public interface above.
 
@@ -136,53 +145,94 @@ class PaddedBytes {
 
   Status assign(std::initializer_list<uint8_t> il) {
     JXL_RETURN_IF_ERROR(resize(il.size()));
-    memcpy(data(), il.begin(), il.size());
+    if (il.size() != 0) {
+      memcpy(data(), il.begin(), il.size());
+    }
     return true;
   }
 
   uint8_t* begin() { return data(); }
   const uint8_t* begin() const { return data(); }
-  uint8_t* end() { return begin() + size(); }
-  const uint8_t* end() const { return begin() + size(); }
+  uint8_t* end() { return span().end(); }
+  const uint8_t* end() const { return bytes().end(); }
 
   uint8_t& operator[](const size_t i) {
     BoundsCheck(i);
-    return data()[i];
+    return data_.bytes()[i];
   }
   const uint8_t& operator[](const size_t i) const {
     BoundsCheck(i);
-    return data()[i];
+    return data_.bytes()[i];
+  }
+
+  Status append(Bytes other) {
+    if (other.empty()) return true;
+    if (other.data() == nullptr) {
+      return JXL_FAILURE("PaddedBytes append: null pointer");
+    }
+    const size_t old_size = size();
+    const size_t add_size = other.size();
+    size_t new_size;
+    if (!SafeAdd(old_size, add_size, new_size)) {
+      return JXL_FAILURE("PaddedBytes append: overflow");
+    }
+    const uint8_t* const self_begin = data();
+    const uint8_t* const self_end = data_.bytes().end();
+    const std::less_equal<const uint8_t*> ptr_le;
+    const std::less<const uint8_t*> ptr_lt;
+    const bool aliases_self = self_begin != nullptr &&
+                              ptr_le(self_begin, other.data()) &&
+                              ptr_lt(other.data(), self_end);
+    if (aliases_self) {
+      const size_t alias_offset =
+          static_cast<size_t>(other.data() - self_begin);
+      if (alias_offset <= old_size && add_size <= old_size - alias_offset) {
+        JXL_RETURN_IF_ERROR(resize(new_size));
+        Span<uint8_t> storage = data_.bytes();
+        memmove(&storage[old_size], &storage[alias_offset], add_size);
+      } else {
+        JXL_ASSIGN_OR_RETURN(AlignedMemory copy,
+                             AlignedMemory::Create(memory_manager_, add_size));
+        memcpy(copy.bytes().data(), other.data(), add_size);
+        JXL_RETURN_IF_ERROR(resize(new_size));
+        Span<uint8_t> storage = data_.bytes();
+        memcpy(&storage[old_size], copy.bytes().data(), add_size);
+      }
+      return true;
+    }
+    JXL_RETURN_IF_ERROR(resize(new_size));
+    Span<uint8_t> storage = data_.bytes();
+    memcpy(&storage[old_size], other.data(), add_size);
+    return true;
   }
 
   template <typename T>
   Status append(const T& other) {
-    return append(
-        reinterpret_cast<const uint8_t*>(other.data()),
-        reinterpret_cast<const uint8_t*>(other.data()) + other.size());
+    return append(Bytes(other));
   }
 
   Status append(const uint8_t* begin, const uint8_t* end) {
+    if (begin == end) return true;
+    if (begin == nullptr || end == nullptr) {
+      return JXL_FAILURE("PaddedBytes append: null pointer");
+    }
     if (end > begin) {
-      size_t old_size = size();
-      size_t new_size;
-      if (!SafeAdd(old_size, static_cast<size_t>(end - begin), new_size)) {
-        return JXL_FAILURE("PaddedBytes append: overflow");
-      }
-      JXL_RETURN_IF_ERROR(resize(new_size));
-      memcpy(data() + old_size, begin, end - begin);
+      return append(Bytes(begin, static_cast<size_t>(end - begin)));
     }
     return true;
   }
 
  private:
   Status Init(size_t size) {
+    JXL_RETURN_IF_ERROR(reserve(size));
     size_ = size;
-    return reserve(size);
+    return true;
   }
 
   void BoundsCheck(size_t i) const {
-    // <= is safe due to padding and required by BitWriter.
-    JXL_DASSERT(i <= size());
+    // <= is safe due to padding and required by BitWriter, provided storage
+    // has been allocated (data_.size() > size_).
+    JXL_DASSERT(i <= size() && i < data_.size());
   }
 
   Status change_capacity(size_t new_capacity) {
@@ -199,15 +249,18 @@ class PaddedBytes {
         AlignedMemory new_data,
         AlignedMemory::Create(memory_manager_, padded_capacity));
 
+    Span<uint8_t> new_span = new_data.bytes();
     if (data_.address<void>() == nullptr) {
       // First allocation: ensure first byte is initialized (won't be copied).
-      new_data.address<uint8_t>()[0] = 0;
+      new_span[0] = 0;
     } else {
       // Subsequent resize: copy existing data to new location.
-      memmove(new_data.address<void>(), data_.address<void>(), size_);
+      if (size_ > 0) {
+        memmove(new_span.data(), data_.address<void>(), size_);
+      }
       // Ensure that the first new byte is initialized, to allow write_bits to
       // safely append to the newly-resized PaddedBytes.
-      new_data.address<uint8_t>()[size_] = 0;
+      new_span[size_] = 0;
     }
 
     capacity_ = new_capacity;

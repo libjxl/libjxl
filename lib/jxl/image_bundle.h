@@ -48,6 +48,9 @@ class ImageBundle {
 
   StatusOr<ImageBundle> Copy() const {
     JxlMemoryManager* memory_manager = this->memory_manager();
+    if (memory_manager == nullptr) {
+      return JXL_FAILURE("ImageBundle::Copy: null memory manager");
+    }
     ImageBundle copy(memory_manager, metadata_);
     JXL_ASSIGN_OR_RETURN(
         copy.color_,
@@ -87,14 +90,16 @@ class ImageBundle {
 
   // sizes taking orientation into account
   size_t oriented_xsize() const {
-    if (static_cast<uint32_t>(metadata_->GetOrientation()) > 4) {
+    if (metadata_ != nullptr &&
+        static_cast<uint32_t>(metadata_->GetOrientation()) > 4) {
       return ysize();
     } else {
       return xsize();
     }
   }
   size_t oriented_ysize() const {
-    if (static_cast<uint32_t>(metadata_->GetOrientation()) > 4) {
+    if (metadata_ != nullptr &&
+        static_cast<uint32_t>(metadata_->GetOrientation()) > 4) {
       return xsize();
     } else {
       return ysize();
@@ -173,9 +178,11 @@ class ImageBundle {
 
   Status SetAlpha(ImageF&& alpha);
   bool HasAlpha() const {
-    return metadata_->Find(ExtraChannel::kAlpha) != nullptr;
+    return metadata_ != nullptr &&
+           metadata_->Find(ExtraChannel::kAlpha) != nullptr;
   }
   bool AlphaIsPremultiplied() const {
+    if (metadata_ == nullptr) return false;
     const ExtraChannelInfo* eci = metadata_->Find(ExtraChannel::kAlpha);
     return (eci == nullptr) ? false : eci->alpha_associated;
   }
@@ -184,7 +191,8 @@ class ImageBundle {
 
   // -- EXTRA CHANNELS
   bool HasBlack() const {
-    return metadata_->Find(ExtraChannel::kBlack) != nullptr;
+    return metadata_ != nullptr &&
+           metadata_->Find(ExtraChannel::kBlack) != nullptr;
   }
   const ImageF* black() const;
 

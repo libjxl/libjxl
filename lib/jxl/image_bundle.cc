@@ -10,7 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include "lib/jxl/base/printf_macros.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/color_encoding_internal.h"
 #include "lib/jxl/image.h"
@@ -19,6 +18,19 @@
 namespace jxl {
 
 Status ImageBundle::ShrinkTo(size_t xsize, size_t ysize) {
+  if (HasColor()) {
+    for (size_t c = 0; c < Image3F::kNumPlanes; ++c) {
+      if (xsize > color_.Plane(c).orig_xsize() ||
+          ysize > color_.Plane(c).orig_ysize()) {
+        return JXL_FAILURE("ShrinkTo dimensions exceed color allocation");
+      }
+    }
+  }
+  for (const ImageF& ec : extra_channels_) {
+    if (xsize > ec.orig_xsize() || ysize > ec.orig_ysize()) {
+      return JXL_FAILURE("ShrinkTo dimensions exceed extra channel allocation");
+    }
+  }
   if (HasColor()) {
     JXL_RETURN_IF_ERROR(color_.ShrinkTo(xsize, ysize));
   }
@@ -31,8 +43,27 @@ Status ImageBundle::ShrinkTo(size_t xsize, size_t ysize) {
 // Called by all other SetFrom*.
 Status ImageBundle::SetFromImage(Image3F&& color,
                                  const ColorEncoding& c_current) {
-  JXL_ENSURE(color.xsize() != 0 && color.ysize() != 0);
-  JXL_ENSURE(metadata_->color_encoding.IsGray() == c_current.IsGray());
+  if (metadata_ == nullptr) {
+    return JXL_FAILURE("ImageBundle missing metadata");
+  }
+  if (color.xsize() == 0 || color.ysize() == 0) {
+    return JXL_FAILURE("ImageBundle::SetFromImage requires non-empty image");
+  }
+  if (metadata_->color_encoding.IsGray() != c_current.IsGray()) {
+    return JXL_FAILURE("ImageBundle::SetFromImage gray/color mismatch");
+  }
+  if (HasExtraChannels()) {
+    const size_t expected_x = IsJPEG() ? xsize() : color.xsize();
+    const size_t expected_y = IsJPEG() ? ysize() : color.ysize();
+    if (expected_x == 0 || expected_y == 0) {
+      return JXL_FAILURE("ImageBundle::SetFromImage invalid dimensions");
+    }
+    for (const ImageF& ec : extra_channels_) {
+      if (ec.xsize() != expected_x || ec.ysize() != expected_y) {
+        return JXL_FAILURE("ImageBundle::SetFromImage size mismatch");
+      }
+    }
+  }
   color_ = std::move(color);
   c_current_ = c_current;
   JXL_RETURN_IF_ERROR(VerifySizes());
@@ -40,19 +71,27 @@ Status ImageBundle::SetFromImage(Image3F&& color,
 }
 
 Status ImageBundle::VerifyMetadata() const {
-  JXL_ENSURE(!c_current_.ICC().empty());
-  JXL_ENSURE(metadata_->color_encoding.IsGray() == IsGray());
+  if (metadata_ == nullptr) {
+    return JXL_FAILURE("ImageBundle missing metadata");
+  }
+  if (c_current_.ICC().empty()) {
+    return JXL_FAILURE("ImageBundle missing ICC profile");
+  }
+  if (metadata_->color_encoding.IsGray() != IsGray()) {
+    return JXL_FAILURE("ImageBundle gray/color metadata mismatch");
+  }
 
   if (metadata_->HasAlpha()) {
     const ImageF* a = alpha();
-    if (a->xsize() == 0) {
-      return JXL_UNREACHABLE("MD alpha_bits %u IB alpha %" PRIuS " x %" PRIuS
-                             "\n",
-                             metadata_->GetAlphaBits(), a->xsize(), a->ysize());
+    if (a == nullptr || a->xsize() == 0 || a->ysize() == 0) {
+      return JXL_FAILURE("MD alpha_bits %u IB alpha missing or empty",
+                         metadata_->GetAlphaBits());
     }
   }
   const uint32_t alpha_bits = metadata_->GetAlphaBits();
-  JXL_ENSURE(alpha_bits <= 32);
+  if (alpha_bits > 32) {
+    return JXL_FAILURE("Invalid alpha_bits %u", alpha_bits);
+  }
 
   // metadata_->num_extra_channels may temporarily differ from
   // extra_channels_.size(), e.g. after SetAlpha. They are synced by the next
@@ -65,16 +104,21 @@ Status ImageBundle::VerifySizes() const {
   const size_t ys = ysize();
 
   if (HasExtraChannels()) {
-    JXL_ENSURE(xs != 0 && ys != 0);
+    if (xs == 0 || ys == 0) {
+      return JXL_FAILURE(
+          "ImageBundle has empty dimensions with extra channels");
+    }
     for (const ImageF& ec : extra_channels_) {
-      JXL_ENSURE(ec.xsize() == xs);
-      JXL_ENSURE(ec.ysize() == ys);
+      if (ec.xsize() != xs || ec.ysize() != ys) {
+        return JXL_FAILURE("ImageBundle extra channel size mismatch");
+      }
     }
   }
   return true;
 }
 
 size_t ImageBundle::DetectRealBitdepth() const {
+  if (metadata_ == nullptr) return 0;
   return metadata_->bit_depth.bits_per_sample;
 
   // TODO(lode): let this function return lower bit depth if possible, e.g.
@@ -88,34 +132,54 @@ size_t ImageBundle::DetectRealBitdepth() const {
 
 const ImageF* ImageBundle::black() const {
   if (!HasBlack()) return nullptr;
-  const size_t ec = metadata_->Find(ExtraChannel::kBlack) -
-                    metadata_->extra_channel_info.data();
-  JXL_DASSERT(ec < extra_channels_.size());
+  const size_t ec = static_cast<size_t>(metadata_->Find(ExtraChannel::kBlack) -
+                                        metadata_->extra_channel_info.data());
+  if (ec >= extra_channels_.size()) return nullptr;
   return &extra_channels_[ec];
 }
 const ImageF* ImageBundle::alpha() const {
   if (!HasAlpha()) return nullptr;
-  const size_t ec = metadata_->Find(ExtraChannel::kAlpha) -
-                    metadata_->extra_channel_info.data();
-  JXL_DASSERT(ec < extra_channels_.size());
+  const size_t ec = static_cast<size_t>(metadata_->Find(ExtraChannel::kAlpha) -
+                                        metadata_->extra_channel_info.data());
+  if (ec >= extra_channels_.size()) return nullptr;
   return &extra_channels_[ec];
 }
 ImageF* ImageBundle::alpha() {
   if (!HasAlpha()) return nullptr;
-  const size_t ec = metadata_->Find(ExtraChannel::kAlpha) -
-                    metadata_->extra_channel_info.data();
-  JXL_DASSERT(ec < extra_channels_.size());
+  const size_t ec = static_cast<size_t>(metadata_->Find(ExtraChannel::kAlpha) -
+                                        metadata_->extra_channel_info.data());
+  if (ec >= extra_channels_.size()) return nullptr;
   return &extra_channels_[ec];
 }
 
 Status ImageBundle::SetAlpha(ImageF&& alpha) {
+  if (metadata_ == nullptr) {
+    return JXL_FAILURE("ImageBundle missing metadata");
+  }
   const ExtraChannelInfo* eci = metadata_->Find(ExtraChannel::kAlpha);
   // Must call SetAlphaBits first, otherwise we don't know which channel index
-  JXL_ENSURE(eci != nullptr);
-  JXL_ENSURE(alpha.xsize() != 0 && alpha.ysize() != 0);
-  size_t eci_idx = eci - metadata_->extra_channel_info.data();
+  if (eci == nullptr) {
+    return JXL_FAILURE("ImageBundle::SetAlpha without alpha channel metadata");
+  }
+  if (alpha.xsize() == 0 || alpha.ysize() == 0) {
+    return JXL_FAILURE("ImageBundle::SetAlpha requires non-empty alpha");
+  }
+  size_t eci_idx =
+      static_cast<size_t>(eci - metadata_->extra_channel_info.data());
   if (eci_idx != extra_channels_.size()) {
     return JXL_FAILURE("Incorrect SetAlpha call");
+  }
+  const size_t expected_x =
+      IsJPEG() ? xsize() : (HasColor() ? color_.xsize() : alpha.xsize());
+  const size_t expected_y =
+      IsJPEG() ? ysize() : (HasColor() ? color_.ysize() : alpha.ysize());
+  if (alpha.xsize() != expected_x || alpha.ysize() != expected_y) {
+    return JXL_FAILURE("ImageBundle::SetAlpha size mismatch");
+  }
+  for (const ImageF& ec : extra_channels_) {
+    if (ec.xsize() != expected_x || ec.ysize() != expected_y) {
+      return JXL_FAILURE("ImageBundle::SetAlpha extra channel size mismatch");
+    }
   }
   extra_channels_.emplace_back(std::move(alpha));
   // num_extra_channels is automatically set in visitor
@@ -125,7 +189,26 @@ Status ImageBundle::SetAlpha(ImageF&& alpha) {
 
 Status ImageBundle::SetExtraChannels(std::vector<ImageF>&& extra_channels) {
   for (const ImageF& plane : extra_channels) {
-    JXL_ENSURE(plane.xsize() != 0 && plane.ysize() != 0);
+    if (plane.xsize() == 0 || plane.ysize() == 0) {
+      return JXL_FAILURE(
+          "ImageBundle::SetExtraChannels requires non-empty planes");
+    }
+  }
+  if (!extra_channels.empty()) {
+    const size_t expected_x =
+        IsJPEG() ? xsize()
+                 : (HasColor() ? color_.xsize() : extra_channels[0].xsize());
+    const size_t expected_y =
+        IsJPEG() ? ysize()
+                 : (HasColor() ? color_.ysize() : extra_channels[0].ysize());
+    if (expected_x == 0 || expected_y == 0) {
+      return JXL_FAILURE("ImageBundle::SetExtraChannels invalid dimensions");
+    }
+    for (const ImageF& plane : extra_channels) {
+      if (plane.xsize() != expected_x || plane.ysize() != expected_y) {
+        return JXL_FAILURE("ImageBundle::SetExtraChannels size mismatch");
+      }
+    }
   }
   extra_channels_ = std::move(extra_channels);
   JXL_RETURN_IF_ERROR(VerifySizes());

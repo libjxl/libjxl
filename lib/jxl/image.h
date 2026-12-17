@@ -16,12 +16,14 @@
 #include <jxl/memory_manager.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <utility>  // std::move
 
 #include "lib/jxl/base/compiler_specific.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/memory_manager_internal.h"
 
@@ -46,11 +48,42 @@ struct PlaneBase {
   PlaneBase(const PlaneBase& other) = delete;
   PlaneBase& operator=(const PlaneBase& other) = delete;
 
-  // Move constructor (required for returning Image from function)
-  PlaneBase(PlaneBase&& other) noexcept = default;
+  // Move constructor (required for returning Image from function).
+  // Resets moved-from dimensions so the moved-from plane is validly empty.
+  PlaneBase(PlaneBase&& other) noexcept
+      : xsize_(other.xsize_),
+        ysize_(other.ysize_),
+        orig_xsize_(other.orig_xsize_),
+        orig_ysize_(other.orig_ysize_),
+        bytes_per_row_(other.bytes_per_row_),
+        bytes_(std::move(other.bytes_)),
+        sizeof_t_(other.sizeof_t_) {
+    other.xsize_ = 0;
+    other.ysize_ = 0;
+    other.orig_xsize_ = 0;
+    other.orig_ysize_ = 0;
+    other.bytes_per_row_ = 0;
+    other.sizeof_t_ = 0;
+  }
 
-  // Move assignment (required for std::vector)
-  PlaneBase& operator=(PlaneBase&& other) noexcept = default;
+  // Move assignment (required for std::vector).
+  PlaneBase& operator=(PlaneBase&& other) noexcept {
+    if (this == &other) return *this;
+    xsize_ = other.xsize_;
+    ysize_ = other.ysize_;
+    orig_xsize_ = other.orig_xsize_;
+    orig_ysize_ = other.orig_ysize_;
+    bytes_per_row_ = other.bytes_per_row_;
+    bytes_ = std::move(other.bytes_);
+    sizeof_t_ = other.sizeof_t_;
+    other.xsize_ = 0;
+    other.ysize_ = 0;
+    other.orig_xsize_ = 0;
+    other.orig_ysize_ = 0;
+    other.bytes_per_row_ = 0;
+    other.sizeof_t_ = 0;
+    return *this;
+  }
 
   ~PlaneBase() = default;
 
@@ -61,8 +94,9 @@ struct PlaneBase {
   // un-shrink the image. Caller is responsible for ensuring xsize/ysize are <=
   // the original dimensions.
   Status ShrinkTo(const size_t xsize, const size_t ysize) {
-    JXL_ENSURE(xsize <= orig_xsize_);
-    JXL_ENSURE(ysize <= orig_ysize_);
+    if (xsize > orig_xsize_ || ysize > orig_ysize_) {
+      return JXL_FAILURE("ShrinkTo dimensions exceed original allocation");
+    }
     xsize_ = static_cast<uint32_t>(xsize);
     ysize_ = static_cast<uint32_t>(ysize);
     // NOTE: we can't recompute bytes_per_row for more compact storage and
@@ -73,6 +107,8 @@ struct PlaneBase {
   // How many pixels.
   JXL_INLINE size_t xsize() const { return xsize_; }
   JXL_INLINE size_t ysize() const { return ysize_; }
+  JXL_INLINE size_t orig_xsize() const { return orig_xsize_; }
+  JXL_INLINE size_t orig_ysize() const { return orig_ysize_; }
 
   // NOTE: do not use this for copying rows - the valid xsize may be much less.
   JXL_INLINE size_t bytes_per_row() const { return bytes_per_row_; }
@@ -92,15 +128,26 @@ struct PlaneBase {
     return static_cast<const uint8_t * JXL_RESTRICT>(JXL_ASSUME_ALIGNED(p, 64));
   }
 
+  JXL_INLINE Span<uint8_t> byte_span() const noexcept { return bytes_.bytes(); }
+
  protected:
   PlaneBase(uint32_t xsize, uint32_t ysize, size_t sizeof_t);
   Status Allocate(JxlMemoryManager* memory_manager, size_t pre_padding);
 
+  JXL_INLINE void* VoidRowAtOffset(const size_t row_offset) const {
+    Span<uint8_t> span = bytes_.bytes();
+    if (span.empty()) {
+      JXL_DASSERT(row_offset == 0);
+      return nullptr;
+    }
+    uint8_t* row = &span[row_offset];
+    return JXL_ASSUME_ALIGNED(row, 64);
+  }
+
   // Returns pointer to the start of a row.
   JXL_INLINE void* VoidRow(const size_t y) const {
     JXL_DASSERT(y < ysize_);
-    uint8_t* row = bytes_.address<uint8_t>() + y * bytes_per_row_;
-    return JXL_ASSUME_ALIGNED(row, 64);
+    return VoidRowAtOffset(y * bytes_per_row_);
   }
 
   // (Members are non-const to enable assignment during move-assignment.)
@@ -152,8 +199,9 @@ class Plane : public detail::PlaneBase {
         "Only 1/2/4/8-byte samples are supported");
     uint32_t xsize32 = static_cast<uint32_t>(xsize);
     uint32_t ysize32 = static_cast<uint32_t>(ysize);
-    JXL_ENSURE(xsize32 == xsize);
-    JXL_ENSURE(ysize32 == ysize);
+    if (xsize32 != xsize || ysize32 != ysize) {
+      return JXL_FAILURE("Image dimensions exceed uint32_t limit");
+    }
     Plane plane(xsize32, ysize32, sizeof(T));
     JXL_RETURN_IF_ERROR(plane.Allocate(memory_manager, pre_padding));
     return plane;
@@ -215,24 +263,15 @@ class Image3 {
   using PlaneT = jxl::Plane<T>;
   static constexpr size_t kNumPlanes = 3;
 
-  Image3() : planes_{PlaneT(), PlaneT(), PlaneT()} {}
+  Image3() = default;
 
   // Copy construction/assignment is forbidden to avoid inadvertent copies,
   // which can be very expensive. Use CopyImageTo instead.
   Image3(const Image3& other) = delete;
   Image3& operator=(const Image3& other) = delete;
 
-  Image3(Image3&& other) noexcept {
-    for (size_t i = 0; i < kNumPlanes; i++) {
-      planes_[i] = std::move(other.planes_[i]);
-    }
-  }
-  Image3& operator=(Image3&& other) noexcept {
-    for (size_t i = 0; i < kNumPlanes; i++) {
-      planes_[i] = std::move(other.planes_[i]);
-    }
-    return *this;
-  }
+  Image3(Image3&& other) noexcept = default;
+  Image3& operator=(Image3&& other) noexcept = default;
 
   static StatusOr<Image3> Create(JxlMemoryManager* memory_manager,
                                  const size_t xsize, const size_t ysize) {
@@ -251,7 +290,12 @@ class Image3 {
     // single multiplication is needed for PlaneRow(0..2, y).
     PlaneRowBoundsCheck(c, y);
     const size_t row_offset = y * planes_[0].bytes_per_row();
-    void* row = planes_[c].bytes() + row_offset;
+    Span<uint8_t> span = planes_[c].byte_span();
+    if (span.empty()) {
+      JXL_DASSERT(row_offset == 0);
+      return nullptr;
+    }
+    void* row = &span[row_offset];
     return static_cast<T * JXL_RESTRICT>(JXL_ASSUME_ALIGNED(row, 64));
   }
 
@@ -259,7 +303,12 @@ class Image3 {
   JXL_INLINE const T* PlaneRow(const size_t c, const size_t y) const {
     PlaneRowBoundsCheck(c, y);
     const size_t row_offset = y * planes_[0].bytes_per_row();
-    const void* row = planes_[c].bytes() + row_offset;
+    Span<uint8_t> span = planes_[c].byte_span();
+    if (span.empty()) {
+      JXL_DASSERT(row_offset == 0);
+      return nullptr;
+    }
+    const void* row = &span[row_offset];
     return static_cast<const T * JXL_RESTRICT>(JXL_ASSUME_ALIGNED(row, 64));
   }
 
@@ -269,12 +318,18 @@ class Image3 {
     return PlaneRow(c, y);
   }
 
-  JXL_INLINE const PlaneT& Plane(size_t idx) const { return planes_[idx]; }
+  JXL_INLINE const PlaneT& Plane(size_t idx) const {
+    JXL_DASSERT(idx < kNumPlanes);
+    return planes_[idx];
+  }
 
-  JXL_INLINE PlaneT& Plane(size_t idx) { return planes_[idx]; }
+  JXL_INLINE PlaneT& Plane(size_t idx) {
+    JXL_DASSERT(idx < kNumPlanes);
+    return planes_[idx];
+  }
 
   void Swap(Image3& other) {
-    for (size_t c = 0; c < 3; ++c) {
+    for (size_t c = 0; c < kNumPlanes; ++c) {
       other.planes_[c].Swap(planes_[c]);
     }
   }
@@ -284,6 +339,11 @@ class Image3 {
   // un-shrink the image. Caller is responsible for ensuring xsize/ysize are <=
   // the original dimensions.
   Status ShrinkTo(const size_t xsize, const size_t ysize) {
+    for (const PlaneT& plane : planes_) {
+      if (xsize > plane.orig_xsize() || ysize > plane.orig_ysize()) {
+        return JXL_FAILURE("ShrinkTo dimensions exceed original allocation");
+      }
+    }
     for (PlaneT& plane : planes_) {
       JXL_RETURN_IF_ERROR(plane.ShrinkTo(xsize, ysize));
     }
@@ -303,7 +363,9 @@ class Image3 {
   // Returns number of pixels (some of which are padding) per row. Useful for
   // computing other rows via pointer arithmetic. WARNING: this must NOT be used
   // to determine xsize.
-  JXL_INLINE ptrdiff_t PixelsPerRow() const { return planes_[0].PixelsPerRow(); }
+  JXL_INLINE ptrdiff_t PixelsPerRow() const {
+    return planes_[0].PixelsPerRow();
+  }
 
  private:
   Image3(PlaneT&& plane0, PlaneT&& plane1, PlaneT&& plane2) {
@@ -316,7 +378,7 @@ class Image3 {
     JXL_DASSERT(c < kNumPlanes && y < ysize());
   }
 
-  PlaneT planes_[kNumPlanes];
+  std::array<PlaneT, kNumPlanes> planes_;
 };
 
 using Image3B = Image3<uint8_t>;
