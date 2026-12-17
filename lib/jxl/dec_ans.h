@@ -138,10 +138,19 @@ static constexpr int8_t kSpecialDistances[kNumSpecialDistances][2] = {
     {8, 0},  {4, 7},  {-4, 7}, {7, 4},  {-7, 4}, {8, 1},  {8, 2},  {6, 6},
     {-6, 6}, {8, 3},  {5, 7},  {-5, 7}, {7, 5},  {-7, 5}, {8, 4},  {6, 7},
     {-6, 7}, {7, 6},  {-7, 6}, {8, 5},  {7, 7},  {-7, 7}, {8, 6},  {8, 7}};
-static JXL_INLINE int SpecialDistance(size_t index, int multiplier) {
-  int dist = kSpecialDistances[index][0] +
-             static_cast<int>(multiplier) * kSpecialDistances[index][1];
-  return (dist > 1) ? dist : 1;
+static JXL_INLINE int SpecialDistance(size_t index, size_t multiplier) {
+  // The multiplier is a channel width, which can be large enough that
+  // multiplier * kSpecialDistances[index][1] overflows a 32-bit int
+  // (e.g. width >= 306783379 with a factor of 7). Compute in 64-bit and
+  // clamp: distances above kWindowSize are clamped again when used for
+  // decoding, and the encoder only needs to distinguish distances up to
+  // the window size.
+  int64_t dist = kSpecialDistances[index][0] +
+                 static_cast<int64_t>(std::min<size_t>(multiplier, INT32_MAX)) *
+                     kSpecialDistances[index][1];
+  if (dist < 1) return 1;
+  if (dist > INT32_MAX) return INT32_MAX;
+  return static_cast<int>(dist);
 }
 
 struct ANSCode {

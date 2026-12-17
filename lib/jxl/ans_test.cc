@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -462,6 +463,27 @@ TEST_P(AnsSimdTest, EstimateTokenCost) {
   for (size_t i = 0; i < data_size; ++i) {
     ASSERT_EQ(actual_out[i], expected_out[i]) << i;
   }
+}
+TEST(ANSTest, SpecialDistanceWideMultiplier) {
+  // Regression test: with a wide channel (multiplier up to 2^30 in
+  // Level 10), multiplier * 7 overflows a 32-bit int. The result must
+  // saturate instead of invoking signed overflow UB.
+  constexpr size_t kWide = 400000000;
+  // Index 0 is {0, 1}.
+  EXPECT_EQ(SpecialDistance(0, kWide), static_cast<int>(kWide));
+  // Last index is {8, 7}: 8 + 7 * kWide > INT32_MAX, so it saturates.
+  EXPECT_EQ(SpecialDistance(kNumSpecialDistances - 1, kWide),
+            std::numeric_limits<int>::max());
+  // Every special distance stays within [1, INT32_MAX] at max width.
+  for (size_t i = 0; i < kNumSpecialDistances; i++) {
+    int dist = SpecialDistance(i, size_t{1} << 30);
+    EXPECT_GE(dist, 1) << i;
+    EXPECT_LE(dist, std::numeric_limits<int>::max()) << i;
+  }
+  // Small multipliers keep the previous behavior, including the
+  // clamp to 1 for non-positive results (index 3 is {-1, 1}).
+  EXPECT_EQ(SpecialDistance(3, 1), 1);
+  EXPECT_EQ(SpecialDistance(3, 100), 99);
 }
 }  // namespace
 }  // namespace jxl
