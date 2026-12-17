@@ -66,6 +66,31 @@ JXL_INLINE void FastUnsqueeze(const pixel_type *JXL_RESTRICT p_residual,
                               const pixel_type *p_pout,
                               pixel_type *JXL_RESTRICT p_out,
                               pixel_type *p_nout) {
+  // The SIMD arithmetic below is 32-bit, while SmoothTendency() uses
+  // 64-bit. With large-magnitude samples (valid for high bit depths),
+  // intermediate sums/shifts overflow int32_t and the result diverges
+  // from the scalar path. If any input in this block is large enough
+  // for that to be possible, fall back to the scalar computation for
+  // the whole block. With all magnitudes <= 2^28, every intermediate
+  // (differences, 2*abs, absBn + absBa/3 + 2, residual + tendency)
+  // stays well within int32_t range.
+  constexpr pixel_type kSimdSafeMagnitude = 1 << 28;
+  for (size_t x = 0; x < 8; x++) {
+    if (std::abs(static_cast<int64_t>(p_residual[x])) > kSimdSafeMagnitude ||
+        std::abs(static_cast<int64_t>(p_avg[x])) > kSimdSafeMagnitude ||
+        std::abs(static_cast<int64_t>(p_navg[x])) > kSimdSafeMagnitude ||
+        std::abs(static_cast<int64_t>(p_pout[x])) > kSimdSafeMagnitude) {
+      for (size_t i = 0; i < 8; i++) {
+        pixel_type_w avg = p_avg[i];
+        pixel_type_w tendency = SmoothTendency(p_pout[i], avg, p_navg[i]);
+        pixel_type_w diff = static_cast<pixel_type_w>(p_residual[i]) + tendency;
+        pixel_type_w out = avg + (diff / 2);
+        p_out[i] = static_cast<pixel_type>(out);
+        p_nout[i] = static_cast<pixel_type>(out - diff);
+      }
+      return;
+    }
+  }
   const size_t N = Lanes(d);
   auto onethird = Set(d, 0x55555556);
   for (size_t x = 0; x < 8; x += N) {

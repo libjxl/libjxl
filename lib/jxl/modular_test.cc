@@ -54,6 +54,7 @@
 #include "lib/jxl/modular/encoding/encoding.h"
 #include "lib/jxl/modular/modular_image.h"
 #include "lib/jxl/modular/options.h"
+#include "lib/jxl/modular/transform/squeeze.h"
 #include "lib/jxl/modular/transform/squeeze_params.h"
 #include "lib/jxl/modular/transform/transform.h"
 #include "lib/jxl/padded_bytes.h"
@@ -642,6 +643,60 @@ TEST(ModularTest, UnsqueezeIntegerOverflow) {
   for (size_t x = 0; x < xsize; ++x) {
     EXPECT_NEAR(-0.5f, pixels[x], 1e-10);
     EXPECT_NEAR(0.5f, pixels[xsize + x], 1e-10);
+  }
+}
+
+TEST(ModularTest, InvSqueezeLargeMagnitudeMatchesScalar) {
+  // Regression test: FastUnsqueeze's 32-bit SIMD arithmetic overflowed
+  // on valid large-magnitude (31-bit) samples, diverging from the
+  // 64-bit scalar SmoothTendency path. Width 16 exercises the SIMD
+  // path (blocks of 8) where available.
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  constexpr size_t kWidth = 16;
+  constexpr size_t kAvgRows = 4;
+  const pixel_type avg_rows[kAvgRows] = {0, 1000000000, 2000000000,
+                                         2000000000};
+  JXL_TEST_ASSIGN_OR_DIE(Image image,
+                         Image::Create(memory_manager, kWidth, 2 * kAvgRows,
+                                       /*bitdepth=*/31, /*nb_chans=*/2));
+  // Channel 0: averages (half height, vshift 1). Channel 1: residuals.
+  JXL_TEST_ASSIGN_OR_DIE(
+      image.channel[0],
+      Channel::Create(memory_manager, kWidth, kAvgRows, 0, 1));
+  JXL_TEST_ASSIGN_OR_DIE(
+      image.channel[1],
+      Channel::Create(memory_manager, kWidth, kAvgRows, 0, 1));
+  for (size_t y = 0; y < kAvgRows; y++) {
+    for (size_t x = 0; x < kWidth; x++) {
+      image.channel[0].Row(y)[x] = avg_rows[y];
+      image.channel[1].Row(y)[x] = 0;
+    }
+  }
+  SqueezeParams params;
+  params.horizontal = false;
+  params.in_place = true;
+  params.begin_c = 0;
+  params.num_c = 1;
+  ASSERT_TRUE(InvSqueeze(image, {params}, nullptr));
+  ASSERT_EQ(image.channel.size(), 1u);
+  ASSERT_EQ(image.channel[0].h, 2 * kAvgRows);
+  // Expected output from the scalar SmoothTendency computation.
+  pixel_type top = avg_rows[0];
+  for (size_t y = 0; y < kAvgRows; y++) {
+    pixel_type_w avg = avg_rows[y];
+    pixel_type_w next_avg = avg_rows[std::min(y + 1, kAvgRows - 1)];
+    pixel_type_w tendency = SmoothTendency(top, avg, next_avg);
+    pixel_type_w diff = tendency;  // residual is 0
+    pixel_type_w out = avg + (diff / 2);
+    for (size_t x = 0; x < kWidth; x++) {
+      EXPECT_EQ(image.channel[0].Row(2 * y)[x],
+                static_cast<pixel_type>(out))
+          << "y=" << y << " x=" << x;
+      EXPECT_EQ(image.channel[0].Row(2 * y + 1)[x],
+                static_cast<pixel_type>(out - diff))
+          << "y=" << y << " x=" << x;
+    }
+    top = static_cast<pixel_type>(out - diff);
   }
 }
 
