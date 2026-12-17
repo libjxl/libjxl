@@ -5,6 +5,7 @@
 
 #include "lib/jxl/headers.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -24,7 +25,7 @@ struct Rational {
       : num(num), den(den) {}
 
   // Returns floor(multiplicand * rational).
-  constexpr uint32_t MulTruncate(uint32_t multiplicand) const {
+  constexpr uint64_t MulTruncate(uint32_t multiplicand) const {
     return static_cast<uint64_t>(multiplicand) * num / den;
   }
 
@@ -35,19 +36,22 @@ struct Rational {
 Rational FixedAspectRatios(uint32_t ratio) {
   JXL_DASSERT(0 != ratio && ratio < 8);
   // Other candidates: 5/4, 7/5, 14/9, 16/10, 5/3, 21/9, 12/5
-  constexpr Rational kRatios[7] = {Rational(1, 1),    // square
-                                   Rational(12, 10),  //
-                                   Rational(4, 3),    // camera
-                                   Rational(3, 2),    // mobile camera
-                                   Rational(16, 9),   // camera/display
-                                   Rational(5, 4),    //
-                                   Rational(2, 1)};   //
+  static constexpr std::array<Rational, 7> kRatios = {{
+      Rational(1, 1),    // square
+      Rational(12, 10),  //
+      Rational(4, 3),    // camera
+      Rational(3, 2),    // mobile camera
+      Rational(16, 9),   // camera/display
+      Rational(5, 4),    //
+      Rational(2, 1),    //
+  }};
   return kRatios[ratio - 1];
 }
 
 uint32_t FindAspectRatio(uint32_t xsize, uint32_t ysize) {
   for (uint32_t r = 1; r < 8; ++r) {
-    if (xsize == FixedAspectRatios(r).MulTruncate(ysize)) {
+    if (static_cast<uint64_t>(xsize) ==
+        FixedAspectRatios(r).MulTruncate(ysize)) {
       return r;
     }
   }
@@ -58,10 +62,10 @@ uint32_t FindAspectRatio(uint32_t xsize, uint32_t ysize) {
 
 size_t SizeHeader::xsize() const {
   if (ratio_ != 0) {
-    return FixedAspectRatios(ratio_).MulTruncate(
-        static_cast<uint32_t>(ysize()));
+    return static_cast<size_t>(
+        FixedAspectRatios(ratio_).MulTruncate(static_cast<uint32_t>(ysize())));
   }
-  return small_ ? ((xsize_div8_minus_1_ + 1) * 8) : xsize_;
+  return small_ ? ((static_cast<size_t>(xsize_div8_minus_1_) + 1) * 8) : xsize_;
 }
 
 Status SizeHeader::Set(size_t xsize64, size_t ysize64) {
@@ -94,6 +98,10 @@ Status SizeHeader::Set(size_t xsize64, size_t ysize64) {
 }
 
 Status PreviewHeader::Set(size_t xsize64, size_t ysize64) {
+  constexpr size_t kDimensionCap = std::numeric_limits<uint32_t>::max();
+  if (xsize64 > kDimensionCap || ysize64 > kDimensionCap) {
+    return JXL_FAILURE("Preview too large");
+  }
   const uint32_t xsize32 = static_cast<uint32_t>(xsize64);
   const uint32_t ysize32 = static_cast<uint32_t>(ysize64);
   if (xsize64 == 0 || ysize64 == 0) return JXL_FAILURE("Empty preview");
@@ -119,10 +127,10 @@ Status PreviewHeader::Set(size_t xsize64, size_t ysize64) {
 
 size_t PreviewHeader::xsize() const {
   if (ratio_ != 0) {
-    return FixedAspectRatios(ratio_).MulTruncate(
-        static_cast<uint32_t>(ysize()));
+    return static_cast<size_t>(
+        FixedAspectRatios(ratio_).MulTruncate(static_cast<uint32_t>(ysize())));
   }
-  return div8_ ? (xsize_div8_ * 8) : xsize_;
+  return div8_ ? (static_cast<size_t>(xsize_div8_) * 8) : xsize_;
 }
 
 SizeHeader::SizeHeader() { Bundle::Init(this); }

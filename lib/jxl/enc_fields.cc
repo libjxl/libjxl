@@ -98,8 +98,8 @@ Status Bundle::Write(const Fields& fields, BitWriter* writer, LayerType layer,
 // Returns false if the value is too large to encode.
 Status BitsCoder::Write(const size_t bits, const uint32_t value,
                         BitWriter* JXL_RESTRICT writer) {
-  if (value >= (1ULL << bits)) {
-    return JXL_FAILURE("Value %d too large to encode in %" PRIu64 " bits",
+  if (bits > 32 || (bits < 32 && value >= (1ULL << bits))) {
+    return JXL_FAILURE("Value %u too large to encode in %" PRIu64 " bits",
                        value, static_cast<uint64_t>(bits));
   }
   writer->Write(bits, value);
