@@ -11,7 +11,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -21,6 +20,7 @@
 #include "lib/jxl/base/common.h"
 #include "lib/jxl/base/data_parallel.h"
 #include "lib/jxl/base/printf_macros.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 
 namespace jxl {
@@ -28,6 +28,73 @@ namespace extras {
 namespace {
 
 constexpr size_t kMaxHeaderSize = 2000;
+
+// Input rows may contain alignment padding, but PNM rows are tightly packed.
+StatusOr<Bytes> PackedRow(const PackedImage& image, size_t y) {
+  size_t offset, width;
+  if (!SafeMul(y, image.stride, offset) ||
+      !SafeMul(image.xsize, image.pixel_stride(), width) ||
+      width > image.stride) {
+    return JXL_FAILURE("Invalid PNM row layout");
+  }
+  return Bytes(static_cast<const uint8_t*>(image.pixels()), image.pixels_size)
+      .subspan(offset, width);
+}
+
+Status WriteRaster(const char* header, size_t header_size,
+                   const PackedImage& color, bool bottom_up,
+                   const std::vector<PackedImage>& extra_channels,
+                   std::vector<uint8_t>* bytes) {
+  size_t pixel_size = color.pixel_stride();
+  for (const auto& ec : extra_channels) {
+    if (ec.format.num_channels != 1 ||
+        !SafeAdd(pixel_size, ec.pixel_stride(), pixel_size)) {
+      return JXL_FAILURE("Invalid PAM extra channel");
+    }
+  }
+  size_t row_size, raster_size, total_size;
+  if (!SafeMul(color.xsize, pixel_size, row_size) ||
+      !SafeMul(color.ysize, row_size, raster_size) ||
+      !SafeAdd(header_size, raster_size, total_size) ||
+      total_size > bytes->max_size()) {
+    return JXL_FAILURE("PNM image too large");
+  }
+  bytes->clear();
+  bytes->reserve(total_size);
+  Bytes(header, header_size).AppendTo(*bytes);
+
+  // Keep the single bulk copy for tightly packed PGM, PPM and PAM images.
+  if (extra_channels.empty() && !bottom_up && row_size == color.stride &&
+      raster_size == color.pixels_size) {
+    Bytes(static_cast<const uint8_t*>(color.pixels()), raster_size)
+        .AppendTo(*bytes);
+    return true;
+  }
+
+  std::vector<Bytes> extra_rows(extra_channels.size());
+  for (size_t y = 0; y < color.ysize; ++y) {
+    const size_t src_y = bottom_up ? color.ysize - 1 - y : y;
+    JXL_ASSIGN_OR_RETURN(Bytes row, PackedRow(color, src_y));
+    if (extra_channels.empty()) {
+      row.AppendTo(*bytes);
+      continue;
+    }
+    for (size_t i = 0; i < extra_channels.size(); ++i) {
+      JXL_ASSIGN_OR_RETURN(extra_rows[i], PackedRow(extra_channels[i], src_y));
+    }
+    for (size_t x = 0; x < color.xsize; ++x) {
+      const size_t width = color.pixel_stride();
+      JXL_ASSIGN_OR_RETURN(Bytes pixel, row.subspan(x * width, width));
+      pixel.AppendTo(*bytes);
+      for (size_t i = 0; i < extra_rows.size(); ++i) {
+        const size_t size = extra_channels[i].pixel_stride();
+        JXL_ASSIGN_OR_RETURN(Bytes sample, extra_rows[i].subspan(x * size, size));
+        sample.AppendTo(*bytes);
+      }
+    }
+  }
+  return true;
+}
 
 class BasePNMEncoder : public Encoder {
  public:
@@ -98,11 +165,8 @@ class PNMEncoder : public BasePNMEncoder {
         snprintf(header, kMaxHeaderSize, "P%c\n%" PRIuS " %" PRIuS "\n%u\n",
                  type, image.xsize, image.ysize, maxval);
     JXL_RETURN_IF_ERROR(header_size < kMaxHeaderSize);
-    bytes->resize(header_size + image.pixels_size);
-    memcpy(bytes->data(), header, header_size);
-    memcpy(bytes->data() + header_size,
-           reinterpret_cast<uint8_t*>(image.pixels()), image.pixels_size);
-    return true;
+    return WriteRaster(header, header_size, image, /*bottom_up=*/false, {},
+                       bytes);
   }
 };
 
@@ -172,17 +236,8 @@ class PFMEncoder : public BasePNMEncoder {
         snprintf(header, kMaxHeaderSize, "P%c\n%" PRIuS " %" PRIuS "\n%.1f\n",
                  type, image.xsize, image.ysize, scale);
     JXL_RETURN_IF_ERROR(header_size < kMaxHeaderSize);
-    bytes->resize(header_size + image.pixels_size);
-    memcpy(bytes->data(), header, header_size);
-    const uint8_t* in = reinterpret_cast<const uint8_t*>(image.pixels());
-    uint8_t* out = bytes->data() + header_size;
-    for (size_t y = 0; y < image.ysize; ++y) {
-      size_t y_out = image.ysize - 1 - y;
-      const uint8_t* row_in = &in[y * image.stride];
-      uint8_t* row_out = &out[y_out * image.stride];
-      memcpy(row_out, row_in, image.stride);
-    }
-    return true;
+    return WriteRaster(header, header_size, image, /*bottom_up=*/true, {},
+                       bytes);
   }
 };
 
@@ -256,41 +311,8 @@ class PAMEncoder : public BasePNMEncoder {
       return JXL_FAILURE("PNM header is too long");
     }
     pos += n;
-    size_t total_size = color.pixels_size;
-    for (const auto& ec : frame.extra_channels) {
-      total_size += ec.pixels_size;
-    }
-    bytes->resize(pos + total_size);
-    memcpy(bytes->data(), header, pos);
-    // If we have no extra channels, just copy color pixel data over.
-    if (frame.extra_channels.empty()) {
-      memcpy(bytes->data() + pos, reinterpret_cast<uint8_t*>(color.pixels()),
-             color.pixels_size);
-      return true;
-    }
-    // Interleave color and extra channels.
-    const uint8_t* in = reinterpret_cast<const uint8_t*>(color.pixels());
-    std::vector<const uint8_t*> ec_in(frame.extra_channels.size());
-    for (size_t i = 0; i < frame.extra_channels.size(); ++i) {
-      ec_in[i] =
-          reinterpret_cast<const uint8_t*>(frame.extra_channels[i].pixels());
-    }
-    uint8_t* out = bytes->data() + pos;
-    JXL_RETURN_IF_ERROR(PackedImage::ValidateDataType(color.format.data_type));
-    size_t pwidth = PackedImage::BitsPerChannel(color.format.data_type) / 8;
-    for (size_t y = 0; y < color.ysize; ++y) {
-      for (size_t x = 0; x < color.xsize; ++x) {
-        memcpy(out, in, color.pixel_stride());
-        out += color.pixel_stride();
-        in += color.pixel_stride();
-        for (auto& p : ec_in) {
-          memcpy(out, p, pwidth);
-          out += pwidth;
-          p += pwidth;
-        }
-      }
-    }
-    return true;
+    return WriteRaster(header, pos, color, /*bottom_up=*/false,
+                       frame.extra_channels, bytes);
   }
   Status EncodeExtraChannel(const PackedImage& image, size_t bits_per_sample,
                             std::vector<uint8_t>* bytes) const override {
