@@ -427,6 +427,81 @@ TEST(CodecTest, TestRoundTrip) {
   }
 }
 
+TEST(CodecTest, PAMInterleavesExtraChannelsByRow) {
+  for (const auto type : {JXL_TYPE_UINT8, JXL_TYPE_UINT16}) {
+    PackedPixelFile ppf;
+    ppf.info.xsize = 2;
+    ppf.info.ysize = 2;
+    ppf.info.num_color_channels = 3;
+    const size_t sample_size = type == JXL_TYPE_UINT8 ? 1 : 2;
+    ppf.info.bits_per_sample = 8 * sample_size;
+    const JxlPixelFormat rgb{3, type, JXL_BIG_ENDIAN, 0};
+    JXL_TEST_ASSIGN_OR_DIE(PackedFrame frame, PackedFrame::Create(2, 2, rgb));
+
+    // Each plane has a different row stride. Padding is not a PAM sample.
+    for (const auto channel : {JXL_CHANNEL_DEPTH, JXL_CHANNEL_SELECTION_MASK}) {
+      PackedExtraChannel metadata{};
+      metadata.ec_info.type = channel;
+      metadata.ec_info.bits_per_sample = ppf.info.bits_per_sample;
+      ppf.extra_channels_info.push_back(metadata);
+      const JxlPixelFormat gray{1, type, JXL_BIG_ENDIAN,
+                                channel == JXL_CHANNEL_DEPTH ? 8u : 16u};
+      JXL_TEST_ASSIGN_OR_DIE(PackedImage plane, PackedImage::Create(2, 2, gray));
+      memset(plane.pixels(), 0, plane.pixels_size);
+      frame.extra_channels.emplace_back(std::move(plane));
+    }
+    std::vector<uint8_t> expected;
+    for (size_t y = 0; y < 2; ++y) {
+      for (size_t x = 0; x < 2; ++x) {
+        for (size_t c = 0; c < 5; ++c) {
+          uint8_t* sample = c < 3 ? frame.color.pixels(y, x, c)
+                                  : frame.extra_channels[c - 3].pixels(y, x, 0);
+          for (size_t i = 0; i < sample_size; ++i) {
+            sample[i] = static_cast<uint8_t>(expected.size() + 1);
+            expected.push_back(sample[i]);
+          }
+        }
+      }
+    }
+    ppf.frames.emplace_back(std::move(frame));
+    EncodedImage encoded;
+    ASSERT_TRUE(Encoder::FromExtension(".pam")->Encode(ppf, &encoded, nullptr));
+    ASSERT_EQ(1u, encoded.bitstreams.size());
+    const auto& bytes = encoded.bitstreams[0];
+    const std::string header =
+        "P7\nWIDTH 2\nHEIGHT 2\nDEPTH 5\nMAXVAL " +
+        std::to_string(sample_size == 1 ? 255 : 65535) +
+        "\nTUPLTYPE RGB\nTUPLTYPE Depth\nTUPLTYPE SelectionMask\nENDHDR\n";
+    ASSERT_EQ(header.size() + expected.size(), bytes.size());
+    EXPECT_TRUE(std::equal(header.begin(), header.end(), bytes.begin()));
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(),
+                           bytes.begin() + header.size()));
+  }
+}
+
+TEST(CodecTest, PFMWritesRowsBottomFirst) {
+  PackedPixelFile ppf;
+  ppf.info.xsize = 2;
+  ppf.info.ysize = 3;
+  ppf.info.num_color_channels = 1;
+  ppf.info.bits_per_sample = 32;
+  ppf.info.exponent_bits_per_sample = 8;
+  const JxlPixelFormat gray{1, JXL_TYPE_FLOAT, JXL_LITTLE_ENDIAN, 0};
+  JXL_TEST_ASSIGN_OR_DIE(PackedFrame frame, PackedFrame::Create(2, 3, gray));
+  for (size_t y = 0; y < 3; ++y) {
+    memset(frame.color.pixels(y, 0, 0), static_cast<int>(y + 1),
+           frame.color.stride);
+  }
+  ppf.frames.emplace_back(std::move(frame));
+  EncodedImage encoded;
+  ASSERT_TRUE(Encoder::FromExtension(".pfm")->Encode(ppf, &encoded, nullptr));
+  ASSERT_EQ(1u, encoded.bitstreams.size());
+  const std::string header = "Pf\n2 3\n-1.0\n";
+  std::vector<uint8_t> expected(header.begin(), header.end());
+  for (uint8_t value : {3, 2, 1}) expected.insert(expected.end(), 8, value);
+  EXPECT_EQ(expected, encoded.bitstreams[0]);
+}
+
 TEST(CodecTest, LosslessPNMRoundtrip) {
   ThreadPoolForTests pool(12);
 
