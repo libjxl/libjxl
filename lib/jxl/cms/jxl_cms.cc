@@ -15,11 +15,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -57,12 +59,77 @@ namespace {
 
 using ::jxl::cms::ColorEncoding;
 
+#if !JPEGXL_ENABLE_SKCMS && LCMS_VERSION >= 2190
+// Cache only normalized integer samples. Let Little CMS evaluate the
+// remaining stages so matrix rounding stays the same near cancellation.
+struct InputCurves {
+  using RGB = std::array<float, 3>;
+  cmsPipeline* tail = nullptr;
+  RGB bytes[256];
+
+  void Init(cmsHTRANSFORM transform) {
+    // The optimized pipeline belongs to the transform. Split only a copy.
+    const cmsPipeline* lut = cmsGetTransformPipeline(transform);
+    cmsStage *first, *matrix, *last;
+    if (!lut ||
+        !cmsPipelineCheckAndRetreiveStages(
+            lut, 3, cmsSigCurveSetElemType, cmsSigMatrixElemType,
+            cmsSigCurveSetElemType, &first, &matrix, &last) ||
+        cmsStageInputChannels(first) != 3 || cmsStageOutputChannels(first) != 3)
+      return;
+    tail = cmsPipelineDup(lut);
+    if (!tail) return;
+    cmsPipelineUnlinkStage(tail, cmsAT_BEGIN, nullptr);
+    cmsPipeline* input = cmsPipelineDup(lut);
+    if (!input) {
+      cmsPipelineFree(tail);
+      tail = nullptr;
+      return;
+    }
+    cmsPipelineUnlinkStage(input, cmsAT_END, nullptr);
+    cmsPipelineUnlinkStage(input, cmsAT_END, nullptr);
+    for (int i = 0; i < 256; ++i) {
+      const float x = i * (1.0f / 255);
+      const RGB sample = {x, x, x};
+      cmsPipelineEvalFloat(sample.data(), bytes[i].data(), input);
+    }
+    cmsPipelineFree(input);
+  }
+
+  ~InputCurves() {
+    if (tail) cmsPipelineFree(tail);
+  }
+
+  size_t RunPrefix(const float* src, float* dst, size_t count) const {
+    if (!tail || src == dst || std::fegetround() != FE_TONEAREST) return 0;
+    for (size_t i = 0; i < count; ++i, src += 3, dst += 3) {
+      RGB linear;
+      for (size_t c = 0; c < 3; ++c) {
+        const float x = src[c];
+        uint32_t bits;
+        memcpy(&bits, &x, sizeof(bits));
+        // Exclude negative zero, nonfinite values and extended range.
+        if (bits > 0x3f800000u) return i;
+        const int b = static_cast<int>(x * 255 + 0.5f);
+        if (x != b * (1.0f / 255)) return i;
+        linear[c] = bytes[b][c];
+      }
+      cmsPipelineEvalFloat(linear.data(), dst, tail);
+    }
+    return count;
+  }
+};
+#endif
+
 struct JxlCms {
 #if JPEGXL_ENABLE_SKCMS
   IccBytes icc_src, icc_dst;
   skcms_ICCProfile profile_src, profile_dst;
 #else
   void* lcms_transform;
+#if LCMS_VERSION >= 2190
+  std::unique_ptr<InputCurves> curves;
+#endif
 #endif
 
   // These fields are used when the HLG OOTF or inverse OOTF must be applied.
@@ -293,9 +360,18 @@ Status DoColorSpaceTransform(void* cms_data, const size_t thread,
         buf_dst[x] = xform_dst[x * 3];
       }
     }
-#else   // JPEGXL_ENABLE_SKCMS
-    cmsDoTransform(t->lcms_transform, xform_src, buf_dst,
-                   static_cast<cmsUInt32Number>(xsize));
+#else  // JPEGXL_ENABLE_SKCMS
+    size_t done = 0;
+#if LCMS_VERSION >= 2190
+    if (t->curves) done = t->curves->RunPrefix(xform_src, buf_dst, xsize);
+#endif
+    // Only RGB transforms can have a cached prefix. Resume at the first
+    // pixel with an off-grid channel, leaving completed pixels untouched.
+    if (done < xsize) {
+      cmsDoTransform(t->lcms_transform, xform_src + 3 * done,
+                     buf_dst + 3 * done,
+                     static_cast<cmsUInt32Number>(xsize - done));
+    }
 #endif  // JPEGXL_ENABLE_SKCMS
   }
 #if JXL_CMS_VERBOSE >= 2
@@ -1604,6 +1680,18 @@ void* JxlCmsInit(void* init_data, size_t num_threads, size_t xsize,
     JXL_NOTIFY_ERROR("Failed to create transform");
     return nullptr;
   }
+#if LCMS_VERSION >= 2190
+  if (xsize >= 512 && type_src == TYPE_RGB_FLT && type_dst == TYPE_RGB_FLT &&
+      dst_linear && (c_src.tf.IsSRGB() || c_src.tf.Is709()) &&
+      std::fegetround() == FE_TONEAREST &&
+      cmsIsMatrixShaper(profile_src.get()) &&
+      cmsIsMatrixShaper(profile_dst.get()) &&
+      !cmsIsCLUT(profile_src.get(), intent, LCMS_USED_AS_INPUT) &&
+      !cmsIsCLUT(profile_dst.get(), intent, LCMS_USED_AS_OUTPUT)) {
+    t->curves.reset(new (std::nothrow) InputCurves);
+    if (t->curves) t->curves->Init(t->lcms_transform);
+  }
+#endif
 #endif  // !JPEGXL_ENABLE_SKCMS
 
   // Ideally LCMS would convert directly from External to Image3. However,
