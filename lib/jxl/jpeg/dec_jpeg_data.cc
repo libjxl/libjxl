@@ -37,6 +37,9 @@ Status DecodeJPEGData(Span<const uint8_t> encoded, JPEGData* jpeg_data) {
 
   BrotliDecoderState* brotli_dec =
       BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
+  if (!brotli_dec) {
+    return JXL_FAILURE("Failed to create Brotli decoder");
+  }
 
   struct BrotliDecDeleter {
     BrotliDecoderState* brotli_dec;

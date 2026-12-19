@@ -71,6 +71,7 @@ JxlDecoderStatus JxlBoxContentDecoder::Process(const uint8_t* next_in,
 
     if (!brotli_dec) {
       brotli_dec = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
+      if (!brotli_dec) return JXL_DEC_ERROR;
     }
 
     size_t avail_in_brotli = avail_in;
@@ -110,7 +111,9 @@ JxlDecoderStatus JxlBoxContentDecoder::Process(const uint8_t* next_in,
     size_t can_read = avail_in;
     if (!box_until_eof_) can_read = std::min<size_t>(can_read, remaining_);
     size_t to_write = std::min<size_t>(can_read, *avail_out);
-    memcpy(*next_out, next_in, to_write);
+    if (to_write > 0) {
+      memcpy(*next_out, next_in, to_write);
+    }
 
     *next_out += to_write;
     *avail_out -= to_write;
