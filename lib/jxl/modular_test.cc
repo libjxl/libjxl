@@ -775,6 +775,47 @@ TEST(ModularTest, RoundtripLosslessFloat32MixedSign) {
   }
 }
 
+TEST(ModularTest, ZeroNorthContexts) {
+  // Include abs(INT32_MIN) and a split tie.
+  constexpr size_t kSize = 64;
+  JXL_TEST_ASSIGN_OR_DIE(Image img, Image::Create(jxl::test::MemoryManager(),
+                                                  kSize, kSize, 32, 1));
+  constexpr pixel_type values[] = {INT32_MIN, -4, 6, 0, -8192, INT32_MAX - 1};
+  for (size_t y = 0; y < kSize; ++y) {
+    for (size_t x = 0; x < kSize; ++x) {
+      img.channel[0].Row(y)[x] = values[(x + 2 * y) % 6];
+    }
+  }
+  auto check = [&](int split, uint32_t context) {
+    Tree tree = {PropertyDecisionNode::Split(4, split, 1, 2),
+                 PropertyDecisionNode::Leaf(Predictor::Zero, 0, 2),
+                 PropertyDecisionNode::Leaf(Predictor::Zero, 0, 2)};
+    tree[1].lchild = context;
+    tree[2].lchild = 1;
+
+    auto encode = [&](bool skip, std::vector<Token>& tokens) {
+      ModularOptions opts;
+      opts.skip_encoder_fast_path = skip;
+      GroupHeader header;
+      size_t width = 0;
+      ASSERT_TRUE(ModularCompress(img, opts, 0, tree, header, tokens, &width));
+      ASSERT_EQ(tokens.size(), kSize * kSize);
+    };
+    std::vector<Token> fast, generic;
+    encode(false, fast);
+    encode(true, generic);
+    ASSERT_EQ(fast.size(), generic.size());
+    for (size_t i = 0; i < fast.size(); ++i) {
+      EXPECT_EQ(fast[i].context, generic[i].context) << i;
+      EXPECT_EQ(fast[i].value, generic[i].value) << i;
+    }
+  };
+  check(4, 257);
+  // Neither the split nor the context may be truncated to fit the table.
+  check(-kPropRangeFast - 1, 257);
+  check(4, 65536);
+}
+
 TEST(ModularTest, GradientFastPathProperty9Wrap) {
   JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
   constexpr size_t kWidth = 4;

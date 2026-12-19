@@ -66,9 +66,11 @@ struct TreeLut {
   std::array<int8_t, HAS_MULTIPLIERS ? (2 * kPropRangeFast) : 0> multipliers;
 };
 
+// Without a multiplier table, all leaves must use the supplied multiplier.
 template <typename T, bool HAS_OFFSETS, bool HAS_MULTIPLIERS>
 bool TreeToLookupTable(const FlatTree &tree,
-                       TreeLut<T, HAS_OFFSETS, HAS_MULTIPLIERS> &lut) {
+                       TreeLut<T, HAS_OFFSETS, HAS_MULTIPLIERS> &lut,
+                       int32_t common_multiplier = 1) {
   struct TreeRange {
     // Begin *excluded*, end *included*. This works best with > vs <= decision
     // nodes.
@@ -96,7 +98,7 @@ bool TreeToLookupTable(const FlatTree &tree,
           node.multiplier > std::numeric_limits<int8_t>::max()) {
         return false;
       }
-      if (!HAS_MULTIPLIERS && node.multiplier != 1) {
+      if (!HAS_MULTIPLIERS && node.multiplier != common_multiplier) {
         return false;
       }
       if (!HAS_OFFSETS && node.predictor_offset != 0) {

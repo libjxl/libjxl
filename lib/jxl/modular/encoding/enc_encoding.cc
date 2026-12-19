@@ -235,6 +235,31 @@ StatusOr<Tree> LearnTree(
   return tree;
 }
 
+// After filtering, property 4 is absolute north and property 0 in a
+// second-level decision stands for a duplicated leaf.
+bool IsZeroNorthTree(const FlatTree &tree) {
+  if (tree.size() < 2 || tree.back().multiplier <= 0) return false;
+  for (const auto &node : tree) {
+    if (node.property0 == -1) {
+      if (node.predictor != Predictor::Zero || node.childID > UINT16_MAX) {
+        return false;
+      }
+    } else {
+      // A split at the lookup builder's excluded lower sentinel would
+      // misclassify INT32_MIN after clamping.
+      if (node.property0 != 4 || node.splitval0 < -kPropRangeFast ||
+          node.splitvals[0] < -kPropRangeFast ||
+          node.splitvals[1] < -kPropRangeFast) {
+        return false;
+      }
+      for (int property : node.properties) {
+        if (property != 0 && property != 4) return false;
+      }
+    }
+  }
+  return true;
+}
+
 Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
                                  const weighted::Header &wp_header,
                                  const Tree &global_tree, Token **tokenpp,
@@ -264,6 +289,8 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
   size_t num_props;
   FlatTree tree = FilterTree(global_tree, static_props, &num_props, &use_wp,
                              &is_wp_only, &is_gradient_only);
+  // Amortize the cost of filling the absolute north table.
+  constexpr size_t kMinNorthPixels = 4096;
   MATreeLookup tree_lookup(tree);
   JXL_DEBUG_V(3, "Encoding using a MA tree with %" PRIuS " nodes", tree.size());
 
@@ -385,6 +412,32 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
       }
     }
 
+  } else if (!skip_encoder_fast_path && !use_wp &&
+             channel.w * channel.h >= kMinNorthPixels &&
+             IsZeroNorthTree(tree) &&
+             TreeToLookupTable(tree, *tree_lut, tree.back().multiplier)) {
+    const int32_t multiplier = tree.back().multiplier;
+    if (kWantDebug) {
+      for (size_t c = 0; c < 3; c++) {
+        FillImage(static_cast<float>(PredictorColor(Predictor::Zero)[c]),
+                  &predictor_img.Plane(c));
+      }
+    }
+    for (size_t y = 0; y < channel.h; y++) {
+      const pixel_type *row = channel.Row(y);
+      const pixel_type *above = y ? channel.Row(y - 1) : nullptr;
+      for (size_t x = 0; x < channel.w; x++) {
+        const pixel_type_w top = y ? above[x] : (x ? row[x - 1] : 0);
+        // Match Predict's narrowing of abs(INT32_MIN) before clamping.
+        const PropertyVal prop = static_cast<PropertyVal>(
+            static_cast<uint32_t>(top > 0 ? top : -top));
+        const int pos = kPropRangeFast +
+                        jxl::Clamp1(prop, -kPropRangeFast, kPropRangeFast - 1);
+        JXL_DASSERT(row[x] % multiplier == 0);
+        *tokenp++ = Token(tree_lut->context_lookup[pos],
+                          PackSigned(row[x] / multiplier));
+      }
+    }
   } else if (!use_wp && !skip_encoder_fast_path) {
     const ptrdiff_t onerow = channel.plane.PixelsPerRow();
     Properties properties(num_props);
