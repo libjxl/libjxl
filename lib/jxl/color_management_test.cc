@@ -767,6 +767,43 @@ TEST_F(ColorManagementTest, P3HlgTo2020Hlg) {
   EXPECT_ARRAY_NEAR(rec2020_hlg_values, rec2020_hlg_expected, 1e-4);
 }
 
+TEST_F(ColorManagementTest, RgbInputCurves) {
+  for (const auto& profile :
+       {std::make_pair(Primaries::kP3, TransferFunction::kSRGB),
+        std::make_pair(Primaries::k2100, TransferFunction::k709)}) {
+    ColorEncoding src_encoding = ColorEncoding::SRGB();
+    ASSERT_TRUE(src_encoding.SetPrimariesType(profile.first));
+    src_encoding.Tf().SetTransferFunction(profile.second);
+    ASSERT_TRUE(src_encoding.CreateICC());
+    ColorSpaceTransform transform(*JxlGetDefaultCms());
+    constexpr size_t kPixels = 2048;
+    ASSERT_TRUE(transform.Init(src_encoding, ColorEncoding::LinearSRGB(), 255,
+                               kPixels, 1));
+    // Short rows use the original transform without the input curve cache.
+    ColorSpaceTransform reference(*JxlGetDefaultCms());
+    constexpr size_t kChunk = 256;
+    ASSERT_TRUE(reference.Init(src_encoding, ColorEncoding::LinearSRGB(), 255,
+                               kChunk, 1));
+    std::vector<float> src(3 * kPixels), dst(src.size()), expected(src.size());
+    for (int row = 0; row < 4; ++row) {
+      for (size_t i = 0; i < src.size(); ++i) {
+        src[i] = row == 1 ? ((i * 3571 + row) % 65536) * (1.0f / 65535)
+                          : ((i + row) % 256) * (1.0f / 255);
+      }
+      // Resume at the first unmatched pixel, including its earlier channels.
+      if (row == 2) src.back() = 0.5f;
+      if (row == 3) src[3 * 513 + 1] = 0.5f;
+      ASSERT_TRUE(transform.Run(0, src.data(), dst.data(), kPixels));
+      for (size_t x = 0; x < kPixels; x += kChunk) {
+        ASSERT_TRUE(reference.Run(0, src.data() + 3 * x,
+                                  expected.data() + 3 * x, kChunk));
+      }
+      EXPECT_EQ(
+          0, memcmp(expected.data(), dst.data(), src.size() * sizeof(float)));
+    }
+  }
+}
+
 TEST_F(ColorManagementTest, HlgOotf) {
   ColorEncoding p3_hlg;
   p3_hlg.SetColorSpace(ColorSpace::kRGB);
