@@ -258,7 +258,7 @@ struct CompressArgs {
         "1 = stream input for large images. "
         "2 = stream input with a lower threshold.\n    "
         "3 = deprecated; use --output_mode to control output streaming.",
-        &buffering, &ParseInt64, -1);
+        &buffering, &ParseInt64, 2);
 
     cmdline->AddOptionValue('\0', "faster_decoding", "0..4",
                             "Higher values improve decode speed "
@@ -370,7 +370,7 @@ struct CompressArgs {
         "Disable/enable LF Smoothing for lossless "
         "JPEG reconstruction.\n"
         "    -1 = default (let encoder decide), 0 = disable, 1 = enable.",
-        &jpeg_reconstruction_lfs, &ParseInt64, -1);
+        &jpeg_reconstruction_lfs, &ParseInt64, 3);
 
     cmdline->AddOptionValue('\0', "num_reps", "REPS",
                             "How many times to compress, for benchmarking.",
