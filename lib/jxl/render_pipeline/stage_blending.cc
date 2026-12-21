@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -50,21 +51,64 @@ class BlendingStage : public RenderPipelineStage {
     info_ = frame_header_.blending_info;
     const std::vector<BlendingInfo>& ec_info =
         frame_header_.extra_channel_blending_info;
-    const ImageBundle& bg = *state_.reference_frames[info_.source].frame;
-    bg_ = &bg;
-    if (bg.xsize() == 0 || bg.ysize() == 0) {
-      zeroes_.resize(image_xsize_, 0.f);
-    } else if (state_.reference_frames[info_.source].ib_is_in_xyb) {
-      initialized_ = JXL_FAILURE(
-          "Trying to blend XYB reference frame %i and non-XYB frame",
-          info_.source);
-      return;
-    } else if (std::any_of(ec_info.begin(), ec_info.end(),
-                           [this](const BlendingInfo& info) {
-                             const ImageBundle& bg =
-                                 *state_.reference_frames[info.source].frame;
-                             return bg.xsize() == 0 || bg.ysize() == 0;
-                           })) {
+    // Per ISO/IEC 18181-1 Clause F.2, a channel's blending source is unread
+    // (omitted from the bitstream, defaulting to 0) when `full_frame` is true
+    // and its mode is `kReplace`.
+    color_source_used_ = info_.nonserialized_is_partial_frame ||
+                         info_.mode != BlendMode::kReplace;
+    ec_source_used_.resize(ec_info.size(), 0);
+    for (size_t i = 0; i < ec_info.size(); ++i) {
+      ec_source_used_[i] = (ec_info[i].nonserialized_is_partial_frame ||
+                            ec_info[i].mode != BlendMode::kReplace)
+                               ? 1
+                               : 0;
+    }
+    // Unassociated `kBlend` on another channel also reads `old_alpha` from the
+    // alpha channel's blending source.
+    bool has_alpha =
+        std::any_of(extra_channel_info_->begin(), extra_channel_info_->end(),
+                    [](const ExtraChannelInfo& eci) {
+                      return eci.type == ExtraChannel::kAlpha;
+                    });
+    if (has_alpha && info_.mode == BlendMode::kBlend &&
+        info_.alpha_channel < ec_source_used_.size() &&
+        !(*extra_channel_info_)[info_.alpha_channel].alpha_associated) {
+      ec_source_used_[info_.alpha_channel] = 1;
+    }
+    for (size_t i = 0; i < ec_info.size(); ++i) {
+      if (ec_info[i].mode == BlendMode::kBlend &&
+          ec_info[i].alpha_channel != i &&
+          ec_info[i].alpha_channel < ec_source_used_.size() &&
+          !(*extra_channel_info_)[ec_info[i].alpha_channel].alpha_associated) {
+        ec_source_used_[ec_info[i].alpha_channel] = 1;
+      }
+    }
+
+    bool need_zeroes = !color_source_used_;
+    bg_ = color_source_used_ ? state_.reference_frames[info_.source].frame.get()
+                             : nullptr;
+    if (bg_ != nullptr) {
+      if (bg_->xsize() == 0 || bg_->ysize() == 0) {
+        need_zeroes = true;
+      } else if (state_.reference_frames[info_.source].ib_is_in_xyb) {
+        initialized_ = JXL_FAILURE(
+            "Trying to blend XYB reference frame %i and non-XYB frame",
+            info_.source);
+        return;
+      }
+    }
+    for (size_t i = 0; i < ec_info.size(); ++i) {
+      if (!ec_source_used_[i]) {
+        need_zeroes = true;
+        continue;
+      }
+      const ImageBundle& ec_bg =
+          *state_.reference_frames[ec_info[i].source].frame;
+      if (ec_bg.xsize() == 0 || ec_bg.ysize() == 0) {
+        need_zeroes = true;
+      }
+    }
+    if (need_zeroes) {
       zeroes_.resize(image_xsize_, 0.f);
     }
 
@@ -79,9 +123,11 @@ class BlendingStage : public RenderPipelineStage {
       return true;
     };
 
-    Status ok = verify_bg_size(bg);
-    for (const auto& info : ec_info) {
-      const ImageBundle& ec_bg = *state_.reference_frames[info.source].frame;
+    Status ok = (bg_ != nullptr) ? verify_bg_size(*bg_) : true;
+    for (size_t i = 0; i < ec_info.size(); ++i) {
+      if (!ec_source_used_[i]) continue;
+      const ImageBundle& ec_bg =
+          *state_.reference_frames[ec_info[i].source].frame;
       if (!!ok) ok = verify_bg_size(ec_bg);
     }
     if (!ok) {
@@ -162,9 +208,12 @@ class BlendingStage : public RenderPipelineStage {
     for (size_t c = 0; c < num_c; ++c) {
       fg_row_ptrs_[c] = GetInputRow(input_rows, c, 0) + offset;
       if (c < 3) {
-        bg_row_ptrs_[c] = bg_->xsize() != 0 && bg_->ysize() != 0
-                              ? bg_->color().ConstPlaneRow(c, bg_ypos) + bg_xpos
-                              : zeroes_.data();
+        bg_row_ptrs_[c] =
+            bg_ != nullptr && bg_->xsize() != 0 && bg_->ysize() != 0
+                ? bg_->color().ConstPlaneRow(c, bg_ypos) + bg_xpos
+                : zeroes_.data();
+      } else if (!ec_source_used_[c - 3]) {
+        bg_row_ptrs_[c] = zeroes_.data();
       } else {
         const ImageBundle& ec_bg =
             *state_
@@ -198,7 +247,7 @@ class BlendingStage : public RenderPipelineStage {
 
   void ProcessPaddingRow(const RowInfo& output_rows, size_t xsize, size_t xpos,
                          size_t ypos) const override {
-    if (bg_->xsize() == 0 || bg_->ysize() == 0) {
+    if (bg_ == nullptr || bg_->xsize() == 0 || bg_->ysize() == 0) {
       for (size_t c = 0; c < 3; ++c) {
         memset(GetInputRow(output_rows, c, 0), 0, xsize * sizeof(float));
       }
@@ -210,6 +259,10 @@ class BlendingStage : public RenderPipelineStage {
       }
     }
     for (size_t ec = 0; ec < extra_channel_info_->size(); ++ec) {
+      if (!ec_source_used_[ec]) {
+        memset(GetInputRow(output_rows, 3 + ec, 0), 0, xsize * sizeof(float));
+        continue;
+      }
       const ImageBundle& ec_bg =
           *state_
                .reference_frames[frame_header_.extra_channel_blending_info[ec]
@@ -231,6 +284,8 @@ class BlendingStage : public RenderPipelineStage {
   const FrameHeader& frame_header_;
   const PassesSharedState& state_;
   BlendingInfo info_;
+  bool color_source_used_ = true;
+  std::vector<uint8_t> ec_source_used_;
   const ImageBundle* bg_;
   Status initialized_ = true;
   size_t image_xsize_;
