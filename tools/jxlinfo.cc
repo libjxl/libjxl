@@ -500,7 +500,7 @@ static int print_basic_info_filename(const char* jxl_filename, int verbose) {
   fclose(file);
   if (!status) {
     fprintf(stderr, "Error reading file: %s\n", jxl_filename);
-    return status;
+    return 1;
   }
 
   return 0;
