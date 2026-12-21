@@ -5988,3 +5988,55 @@ TEST(DecodeTest, Non444AdaptiveDCSmoothing) {
                                         pixels.size()));
   EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderProcessInput(dec.get()));
 }
+
+TEST(DecodeTest, BlendingUnreadFullFrameReplacePreCtSlot0) {
+  // K2d: 1x1 kGrey + alpha, frame 0 saved before CT in slot 0, frame 1 uses
+  // full-frame kReplace on colour (unread slot 0) and kAdd from empty slot 1
+  // on alpha.
+  const std::vector<uint8_t> k2d = {
+      0xff, 0x0a, 0x00, 0x00, 0x00, 0x80, 0x01, 0x00, 0xc5, 0x8d,
+      0x0c, 0x08, 0x01, 0x00, 0x0c, 0x00, 0xcb, 0xe7, 0x1b, 0x08,
+      0x08, 0x54, 0x00, 0x00, 0x0c, 0x00, 0xcb, 0xe7, 0x1b,
+  };
+  // K2g: 4x4 kGrey + associated alpha, cropped 2x2 pre-CT reference in unread
+  // slot 0, frame 1 uses kBlend from empty slot 1 on colour and full-frame
+  // kReplace on alpha (no old_alpha read since alpha is associated).
+  const std::vector<uint8_t> k2g = {
+      0xff, 0x0a, 0x18, 0x00, 0x06, 0x80, 0x01, 0x10, 0xc5, 0x8d, 0x0c,
+      0x28, 0x02, 0x08, 0x10, 0x00, 0x0c, 0x00, 0xcb, 0xe7, 0x1b, 0x08,
+      0x08, 0x22, 0x02, 0x00, 0x0c, 0x00, 0xcb, 0xe7, 0x1b,
+  };
+  for (const auto& data : {k2d, k2g}) {
+    JxlDecoderPtr dec = JxlDecoderMake(nullptr);
+    EXPECT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSubscribeEvents(
+                  dec.get(), JXL_DEC_BASIC_INFO | JXL_DEC_FULL_IMAGE));
+    EXPECT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSetInput(dec.get(), data.data(), data.size()));
+    JxlDecoderCloseInput(dec.get());
+
+    JxlPixelFormat format = {4, JXL_TYPE_UINT8, JXL_LITTLE_ENDIAN, 0};
+    std::vector<uint8_t> pixels;
+    size_t full_images = 0;
+    for (;;) {
+      JxlDecoderStatus status = JxlDecoderProcessInput(dec.get());
+      if (status == JXL_DEC_BASIC_INFO) {
+        continue;
+      } else if (status == JXL_DEC_NEED_IMAGE_OUT_BUFFER) {
+        size_t buffer_size = 0;
+        ASSERT_EQ(JXL_DEC_SUCCESS, JxlDecoderImageOutBufferSize(
+                                       dec.get(), &format, &buffer_size));
+        pixels.resize(buffer_size);
+        ASSERT_EQ(JXL_DEC_SUCCESS,
+                  JxlDecoderSetImageOutBuffer(dec.get(), &format, pixels.data(),
+                                              pixels.size()));
+      } else if (status == JXL_DEC_FULL_IMAGE) {
+        full_images++;
+      } else {
+        EXPECT_EQ(JXL_DEC_SUCCESS, status);
+        break;
+      }
+    }
+    EXPECT_EQ(1u, full_images);
+  }
+}
