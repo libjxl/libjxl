@@ -13,6 +13,7 @@
 #include <map>
 #include <vector>
 
+#include "lib/jxl/base/common.h"
 #include "lib/jxl/base/compiler_specific.h"
 #include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
@@ -23,37 +24,44 @@
 #include "lib/jxl/icc_codec_common.h"
 #include "lib/jxl/padded_bytes.h"
 
+// Keep direct buffer arithmetic out of the ICC encoder.
+#ifdef __clang__
+#pragma clang diagnostic push
+#if __has_warning("-Wunsafe-buffer-usage")
+#pragma clang diagnostic error "-Wunsafe-buffer-usage"
+#endif
+#endif
+
 namespace jxl {
 namespace {
 
-// Unshuffles or de-interleaves bytes, for example with width 2, turns
-// "AaBbCcDc" into "ABCDabcd", this for example de-interleaves UTF-16 bytes into
-// first all the high order bytes, then all the low order bytes.
-// Transposes a matrix of width columns and ceil(size / width) rows. There are
-// size elements, size may be < width * height, if so the
-// last elements of the bottom row are missing, the missing spots are
-// transposed along with the filled spots, and the result has the missing
-// elements at the bottom of the rightmost column. The input is the input matrix
-// in scanline order, the output is the result matrix in scanline order, with
-// missing elements skipped over (this may occur at multiple positions).
-Status Unshuffle(JxlMemoryManager* memory_manager, uint8_t* data, size_t size,
-                 size_t width) {
-  size_t height = (size + width - 1) / width;  // amount of rows of input
-  PaddedBytes result(memory_manager);
-  JXL_ASSIGN_OR_RETURN(result,
-                       PaddedBytes::WithInitialSpace(memory_manager, size));
-
-  // i = input index, j output index
-  size_t s = 0;
-  size_t j = 0;
-  for (size_t i = 0; i < size; i++) {
-    result[j] = data[i];
-    j += height;
-    if (j >= size) j = ++s;
+// Append the prediction residuals in de-interleaved order. For example,
+// width 2 with a zero predictor turns "AaBbCcDd" into "ABCDabcd".
+// The input must not alias result, which can reallocate when resized.
+template <typename Predict>
+Status AppendUnshuffled(Bytes input, size_t width, Predict predict,
+                        PaddedBytes* result) {
+  JXL_ENSURE(width == 1 || width == 2 || width == 4);
+  if (input.empty()) return true;
+  const size_t start = result->size();
+  size_t end;
+  if (!SafeAdd(start, input.size(), end)) {
+    return JXL_FAILURE("ICC output size overflow");
   }
+  JXL_RETURN_IF_ERROR(result->resize(end));
+  const Span<uint8_t> bytes(result->data(), result->size());
+  JXL_ASSIGN_OR_RETURN(Span<uint8_t> output,
+                       bytes.subspan(start, input.size()));
 
-  for (size_t i = 0; i < size; i++) {
-    data[i] = result[i];
+  // Each row visits one residue class modulo height, so even a partial
+  // last row needs no padding. Read the input once in prediction order.
+  const size_t height = DivCeil(input.size(), width);
+  size_t i = 0;
+  for (size_t row = 0; row < height; ++row) {
+    for (size_t j = row; j < output.size(); j += height) {
+      output[j] = static_cast<uint8_t>(input[i] - predict(i));
+      ++i;
+    }
   }
   return true;
 }
@@ -62,50 +70,28 @@ Status Unshuffle(JxlMemoryManager* memory_manager, uint8_t* data, size_t size,
 // random byte stream (not just byte streams that are a valid ICC profile), so
 // an error returned by this function is an implementation error.
 Status PredictAndShuffle(size_t stride, size_t width, int order, size_t num,
-                         const uint8_t* data, size_t size, size_t* pos,
-                         PaddedBytes* result) {
-  JXL_RETURN_IF_ERROR(CheckOutOfBounds(*pos, num, size));
-  JxlMemoryManager* memory_manager = result->memory_manager();
-  // Required by the specification, see decoder. stride * 4 must be < *pos.
-  if (!*pos || ((*pos - 1u) >> 2u) < stride) {
+                         Bytes data, size_t* pos, PaddedBytes* result) {
+  JXL_ASSIGN_OR_RETURN(Bytes input, data.subspan(*pos, num));
+  // The specification requires 4 * stride < *pos. Compare without multiplying.
+  if (*pos == 0 || stride > (*pos - 1) / 4) {
     return JXL_FAILURE("Invalid stride");
   }
-  if (*pos < stride * 4) return JXL_FAILURE("Too large stride");
-  size_t start = result->size();
-  for (size_t i = 0; i < num; i++) {
-    uint8_t predicted =
-        LinearPredictICCValue(data, *pos, i, stride, width, order);
-    JXL_RETURN_IF_ERROR(result->push_back(data[*pos + i] - predicted));
-  }
-  *pos += num;
-  if (width > 1) {
-    JXL_RETURN_IF_ERROR(
-        Unshuffle(memory_manager, result->data() + start, num, width));
-  }
+  const size_t start = *pos;
+  const auto predict = [=](size_t i) {
+    return LinearPredictICCValue(data.data(), start, i, stride, width, order);
+  };
+  JXL_RETURN_IF_ERROR(AppendUnshuffled(input, width, predict, result));
+  *pos += input.size();
   return true;
 }
 
 inline Status EncodeVarInt(uint64_t value, PaddedBytes* data) {
-  size_t pos = data->size();
-  JXL_RETURN_IF_ERROR(data->resize(data->size() + 9));
-  size_t output_size = data->size();
-  uint8_t* output = data->data();
-
-  // While more than 7 bits of data are left,
-  // store 7 bits and set the next byte flag
   while (value > 127) {
-    // TODO(eustas): should it be `<` ?
-    JXL_ENSURE(pos <= output_size);
-    // |128: Set the next byte flag
-    output[pos++] = (static_cast<uint8_t>(value & 127)) | 128;
-    // Remove the seven bits we just wrote
+    JXL_RETURN_IF_ERROR(
+        data->push_back(static_cast<uint8_t>((value & 127) | 128)));
     value >>= 7;
   }
-  // TODO(eustas): should it be `<` ?
-  JXL_ENSURE(pos <= output_size);
-  output[pos++] = static_cast<uint8_t>(value & 127);
-
-  return data->resize(pos);
+  return data->push_back(static_cast<uint8_t>(value));
 }
 
 constexpr size_t kSizeLimit = std::numeric_limits<uint32_t>::max() >> 2;
@@ -128,6 +114,7 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
     return JXL_FAILURE("ICC profile is too large");
   }
 
+  const Bytes profile(icc, size);
   JXL_RETURN_IF_ERROR(EncodeVarInt(size, result));
 
   // Header
@@ -135,20 +122,20 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
   JXL_RETURN_IF_ERROR(header.append(ICCInitialHeaderPrediction(size)));
   for (size_t i = 0; i < kICCHeaderSize && i < size; i++) {
     ICCPredictHeader(icc, size, header.data(), i);
-    JXL_RETURN_IF_ERROR(data.push_back(icc[i] - header[i]));
+    JXL_RETURN_IF_ERROR(data.push_back(profile[i] - header[i]));
   }
   if (size <= kICCHeaderSize) {
     JXL_RETURN_IF_ERROR(EncodeVarInt(0, result));  // 0 commands
-    for (uint8_t b : data) {
-      JXL_RETURN_IF_ERROR(result->push_back(b));
-    }
-    return true;
+    return result->append(data);
   }
 
   std::vector<Tag> tags;
   std::vector<size_t> tagstarts;
   std::vector<size_t> tagsizes;
   std::map<size_t, size_t> tagmap;
+
+  const Span<const Tag* const> tag_strings(kTagStrings);
+  const Span<const Tag* const> type_strings(kTypeStrings);
 
   // Tag list
   size_t pos = kICCHeaderSize;
@@ -172,8 +159,8 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
       tagmap[tagstart] = tags.size() - 1;
 
       uint8_t tagcode = kCommandTagUnknown;
-      for (size_t j = 0; j < kNumTagStrings; j++) {
-        if (tag == *kTagStrings[j]) {
+      for (size_t j = 0; j < tag_strings.size(); j++) {
+        if (tag == *tag_strings[j]) {
           tagcode = j + kCommandTagStringFirst;
           break;
         }
@@ -183,12 +170,10 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
         bool ok = true;
         ok &= DecodeKeyword(icc, size, pos + 0) == kGtrcTag;
         ok &= DecodeKeyword(icc, size, pos + 12) == kBtrcTag;
-        if (ok) {
-          for (size_t kk = 0; kk < 8; kk++) {
-            if (icc[pos - 8 + kk] != icc[pos + 4 + kk]) ok = false;
-            if (icc[pos - 8 + kk] != icc[pos + 16 + kk]) ok = false;
-          }
-        }
+        ok &= DecodeUint32(icc, size, pos + 4) == tagstart;
+        ok &= DecodeUint32(icc, size, pos + 8) == tagsize;
+        ok &= DecodeUint32(icc, size, pos + 16) == tagstart;
+        ok &= DecodeUint32(icc, size, pos + 20) == tagsize;
         if (ok) {
           tagcode = kCommandTagTRC;
           pos += 24;
@@ -275,7 +260,7 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
 
     // This means the loop brought the position beyond the tag end.
     // If tagsize is nonsensical, any pos looks "ok-ish".
-    if ((pos > tagstart + tagsize) && (tagsize < kSizeLimit)) {
+    if (tagsize < kSizeLimit && pos > tagstart + tagsize) {
       tag = {{0, 0, 0, 0}};  // nonsensical value
     }
 
@@ -287,25 +272,20 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
       tagsize = tagsizes[index];
 
       if (tag == kMlucTag && tag_sane() && pos + tagsize <= size &&
-          icc[pos + 4] == 0 && icc[pos + 5] == 0 && icc[pos + 6] == 0 &&
-          icc[pos + 7] == 0) {
+          DecodeUint32(icc, size, pos + 4) == 0) {
         size_t num = tagsize - 8;
         JXL_RETURN_IF_ERROR(commands_add.push_back(kCommandTypeStartFirst + 3));
         pos += 8;
         JXL_RETURN_IF_ERROR(commands_add.push_back(kCommandShuffle2));
         JXL_RETURN_IF_ERROR(EncodeVarInt(num, &commands_add));
-        size_t start = data_add.size();
-        for (size_t i = 0; i < num; i++) {
-          JXL_RETURN_IF_ERROR(data_add.push_back(icc[pos]));
-          pos++;
-        }
+        JXL_ASSIGN_OR_RETURN(Bytes text, profile.subspan(pos, num));
         JXL_RETURN_IF_ERROR(
-            Unshuffle(memory_manager, data_add.data() + start, num, 2));
+            AppendUnshuffled(text, 2, [](size_t) { return 0; }, &data_add));
+        pos += text.size();
       }
 
       if (tag == kCurvTag && tag_sane() && pos + tagsize <= size &&
-          icc[pos + 4] == 0 && icc[pos + 5] == 0 && icc[pos + 6] == 0 &&
-          icc[pos + 7] == 0) {
+          DecodeUint32(icc, size, pos + 4) == 0) {
         size_t num = tagsize - 8;
         if (num > 16 && num < (1 << 28) && pos + num <= size && pos > 0) {
           JXL_RETURN_IF_ERROR(
@@ -318,8 +298,8 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
           JXL_RETURN_IF_ERROR(
               commands_add.push_back((order << 2) | (width - 1)));
           JXL_RETURN_IF_ERROR(EncodeVarInt(num, &commands_add));
-          JXL_RETURN_IF_ERROR(PredictAndShuffle(stride, width, order, num, icc,
-                                                size, &pos, &data_add));
+          JXL_RETURN_IF_ERROR(PredictAndShuffle(stride, width, order, num,
+                                                profile, &pos, &data_add));
         }
       }
     }
@@ -328,8 +308,9 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
       Tag subTag = DecodeKeyword(icc, size, pos);
       if (pos + 12 < size && (subTag == kCurvTag || subTag == kVcgtTag) &&
           DecodeUint32(icc, size, pos + 4) == 0) {
-        uint32_t num = DecodeUint32(icc, size, pos + 8) * 2;
-        if (num > 16 && num < (1 << 28) && pos + 12 + num <= size) {
+        size_t num;
+        if (SafeMul(DecodeUint32(icc, size, pos + 8), 2, num) && num > 16 &&
+            num < (1 << 28) && pos + 12 + num <= size) {
           pos += 12;
           last1 = pos;
           JXL_RETURN_IF_ERROR(commands_add.push_back(kCommandPredict));
@@ -339,8 +320,8 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
           JXL_RETURN_IF_ERROR(
               commands_add.push_back((order << 2) | (width - 1)));
           JXL_RETURN_IF_ERROR(EncodeVarInt(num, &commands_add));
-          JXL_RETURN_IF_ERROR(PredictAndShuffle(stride, width, order, num, icc,
-                                                size, &pos, &data_add));
+          JXL_RETURN_IF_ERROR(PredictAndShuffle(stride, width, order, num,
+                                                profile, &pos, &data_add));
         }
       }
 
@@ -348,20 +329,24 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
         // Note that this value can be remembered for next iterations of the
         // loop, so the "pos == clutstart" if below can trigger during a later
         // iteration.
-        clutstart = tagstart + DecodeUint32(icc, size, pos);
+        const size_t offset = DecodeUint32(icc, size, pos);
+        clutstart = offset <= size - tagstart ? tagstart + offset : 0;
       }
 
-      if (pos == clutstart && clutstart + 16 < size) {
-        size_t numi = icc[tagstart + 8];
-        size_t numo = icc[tagstart + 9];
-        size_t width = icc[clutstart + 16];
-        size_t stride = width * numo;
-        size_t num = width * numo;
-        for (size_t i = 0; i < numi && clutstart + i < size; i++) {
-          num *= icc[clutstart + i];
+      if (pos == clutstart && size - pos > 16) {
+        JXL_ASSIGN_OR_RETURN(Bytes channels, profile.subspan(tagstart + 8, 2));
+        JXL_ASSIGN_OR_RETURN(Bytes clut, profile.subspan(pos));
+        const size_t numi = channels[0];
+        const size_t numo = channels[1];
+        const size_t width = clut[16];
+        const size_t stride = width * numo;
+        size_t num = stride;
+        for (size_t i = 0; i < numi && i < clut.size(); i++) {
+          // SafeMul sets num to zero on overflow, skipping this prediction.
+          if (!SafeMul(num, clut[i], num)) break;
         }
         if ((width == 1 || width == 2) && num > 64 && num < (1 << 28) &&
-            pos + num <= size && pos > stride * 4) {
+            num <= size - pos && pos > stride * 4) {
           JXL_RETURN_IF_ERROR(commands_add.push_back(kCommandPredict));
           int order = 1;
           uint8_t flags =
@@ -371,8 +356,8 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
             JXL_RETURN_IF_ERROR(EncodeVarInt(stride, &commands_add));
           }
           JXL_RETURN_IF_ERROR(EncodeVarInt(num, &commands_add));
-          JXL_RETURN_IF_ERROR(PredictAndShuffle(stride, width, order, num, icc,
-                                                size, &pos, &data_add));
+          JXL_RETURN_IF_ERROR(PredictAndShuffle(stride, width, order, num,
+                                                profile, &pos, &data_add));
         }
       }
     }
@@ -391,8 +376,8 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
         JXL_RETURN_IF_ERROR(EncodeVarInt(stride, &commands_add));
       }
       JXL_RETURN_IF_ERROR(EncodeVarInt(num, &commands_add));
-      JXL_RETURN_IF_ERROR(PredictAndShuffle(stride, width, order, num, icc,
-                                            size, &pos, &data_add));
+      JXL_RETURN_IF_ERROR(PredictAndShuffle(stride, width, order, num, profile,
+                                            &pos, &data_add));
     }
 
     if (commands_add.empty() && data_add.empty() && pos + 20 <= size) {
@@ -400,17 +385,17 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
       if (subTag == kXyz_Tag && DecodeUint32(icc, size, pos + 4) == 0) {
         JXL_RETURN_IF_ERROR(commands_add.push_back(kCommandXYZ));
         pos += 8;
-        for (size_t j = 0; j < 12; j++) {
-          JXL_RETURN_IF_ERROR(data_add.push_back(icc[pos++]));
-        }
+        JXL_ASSIGN_OR_RETURN(Bytes xyz, profile.subspan(pos, 12));
+        JXL_RETURN_IF_ERROR(data_add.append(xyz));
+        pos += xyz.size();
       }
     }
 
     if (commands_add.empty() && data_add.empty() && pos + 8 <= size) {
       if (DecodeUint32(icc, size, pos + 4) == 0) {
         Tag subTag = DecodeKeyword(icc, size, pos);
-        for (size_t i = 0; i < kNumTypeStrings; i++) {
-          if (subTag == *kTypeStrings[i]) {
+        for (size_t i = 0; i < type_strings.size(); i++) {
+          if (subTag == *type_strings[i]) {
             JXL_RETURN_IF_ERROR(
                 commands_add.push_back(kCommandTypeStartFirst + i));
             pos += 8;
@@ -424,16 +409,12 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
       if (last0 < last1) {
         JXL_RETURN_IF_ERROR(commands.push_back(kCommandInsert));
         JXL_RETURN_IF_ERROR(EncodeVarInt(last1 - last0, &commands));
-        while (last0 < last1) {
-          JXL_RETURN_IF_ERROR(data.push_back(icc[last0++]));
-        }
+        JXL_ASSIGN_OR_RETURN(Bytes literal,
+                             profile.subspan(last0, last1 - last0));
+        JXL_RETURN_IF_ERROR(data.append(literal));
       }
-      for (uint8_t b : commands_add) {
-        JXL_RETURN_IF_ERROR(commands.push_back(b));
-      }
-      for (uint8_t b : data_add) {
-        JXL_RETURN_IF_ERROR(data.push_back(b));
-      }
+      JXL_RETURN_IF_ERROR(commands.append(commands_add));
+      JXL_RETURN_IF_ERROR(data.append(data_add));
       last0 = pos;
     }
     if (commands_add.empty() && data_add.empty()) {
@@ -442,14 +423,8 @@ Status PredictICC(const uint8_t* icc, size_t size, PaddedBytes* result) {
   }
 
   JXL_RETURN_IF_ERROR(EncodeVarInt(commands.size(), result));
-  for (uint8_t b : commands) {
-    JXL_RETURN_IF_ERROR(result->push_back(b));
-  }
-  for (uint8_t b : data) {
-    JXL_RETURN_IF_ERROR(result->push_back(b));
-  }
-
-  return true;
+  JXL_RETURN_IF_ERROR(result->append(commands));
+  return result->append(data);
 }
 
 Status WriteICC(const Span<const uint8_t> icc, BitWriter* JXL_RESTRICT writer,
@@ -482,3 +457,7 @@ Status WriteICC(const Span<const uint8_t> icc, BitWriter* JXL_RESTRICT writer,
 }
 
 }  // namespace jxl
+
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif
