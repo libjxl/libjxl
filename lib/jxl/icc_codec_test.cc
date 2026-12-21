@@ -10,12 +10,14 @@
 #include <string>
 #include <vector>
 
+#include "lib/jxl/base/byte_order.h"
 #include "lib/jxl/base/span.h"
 #include "lib/jxl/color_encoding_internal.h"
 #include "lib/jxl/dec_bit_reader.h"
 #include "lib/jxl/enc_aux_out.h"
 #include "lib/jxl/enc_bit_writer.h"
 #include "lib/jxl/enc_icc_codec.h"
+#include "lib/jxl/icc_codec_common.h"
 #include "lib/jxl/test_memory_manager.h"
 #include "lib/jxl/test_utils.h"
 #include "lib/jxl/testing.h"
@@ -46,6 +48,24 @@ void TestProfile(const std::string& icc) {
   IccBytes data;
   Bytes(icc).AppendTo(data);
   TestProfile(data);
+}
+
+// The codec also accepts arbitrary bytes. Build just enough of a one-tag
+// profile to exercise the indicated transform, including partial rows.
+IccBytes SingleTagProfile(const Tag& type, const IccBytes& payload) {
+  constexpr size_t kTagStart = kICCHeaderSize + 4 + 12;
+  IccBytes profile(kICCHeaderSize);
+  profile.insert(profile.end(), {0, 0, 0, 1});
+  Bytes(kCprtTag).AppendTo(profile);
+  profile.resize(kTagStart);
+  Bytes(type).AppendTo(profile);
+  profile.resize(kTagStart + 8);
+  Bytes(payload).AppendTo(profile);
+  StoreBE32(static_cast<uint32_t>(profile.size()), profile.data());
+  StoreBE32(kTagStart, &profile[kTagStart - 8]);
+  StoreBE32(static_cast<uint32_t>(profile.size() - kTagStart),
+            &profile[kTagStart - 4]);
+  return profile;
 }
 
 // Valid profile from one of the images output by the decoder.
@@ -158,6 +178,52 @@ TEST(IccCodecTest, Icc) {
       TestProfile(profile);
     }
   }
+}
+
+TEST(IccCodecTest, UnshuffleRoundTrip) {
+  // Two-byte text, two-byte prediction and four-byte prediction. Cover
+  // every final row length and both sides of the one-byte varint limit.
+  for (const Tag& type : {kMlucTag, kCurvTag, kGbd_Tag}) {
+    for (size_t size : {17, 18, 19, 20, 127, 128, 129}) {
+      SCOPED_TRACE(testing::Message()
+                   << "type=" << type[0] << " size=" << size);
+      IccBytes payload(size);
+      for (size_t i = 0; i < size; ++i) {
+        payload[i] = static_cast<uint8_t>(i * i + 3 * i + 7);
+      }
+      TestProfile(SingleTagProfile(type, payload));
+    }
+  }
+}
+
+TEST(IccCodecTest, ColorLookupTableRoundTrip) {
+  for (uint8_t width : {1, 2}) {
+    // A 3x3x3 grid with three output channels. The table starts at
+    // offset 32 from the tag, after the type and 24 bytes of fields.
+    IccBytes payload(24 + 20 + 3 * 3 * 3 * 3 * width);
+    payload[0] = payload[1] = 3;
+    StoreBE32(32, &payload[16]);
+    payload[24] = payload[25] = payload[26] = 3;
+    payload[24 + 16] = width;
+    for (size_t i = 24 + 20; i < payload.size(); ++i) {
+      payload[i] = static_cast<uint8_t>(i * 37);
+    }
+    TestProfile(SingleTagProfile(kMab_Tag, payload));
+  }
+}
+
+TEST(IccCodecTest, EmbeddedCurveRoundTrip) {
+  // One curve in a lutAToB tag. Each sample occupies two bytes.
+  IccBytes payload(24);
+  payload[0] = payload[1] = 1;
+  StoreBE32(32, &payload[4]);
+  Bytes(kCurvTag).AppendTo(payload);
+  payload.insert(payload.end(), {0, 0, 0, 0, 0, 0, 0, 16});
+  for (uint8_t i = 0; i < 16; ++i) {
+    payload.push_back(i * 17);
+    payload.push_back(i * 17);
+  }
+  TestProfile(SingleTagProfile(kMab_Tag, payload));
 }
 
 // kTestProfile after encoding with the ICC codec
