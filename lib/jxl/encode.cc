@@ -2577,6 +2577,9 @@ static bool CanDoFastLossless(const JxlEncoderFrameSettings* frame_settings,
   }
   // TODO(veluca): many of the following options could be made to work, but are
   // just not implemented in FJXL's frame header handling yet.
+  if (frame_settings->values.cparams.photon_noise_iso > 0) {
+    return false;
+  }
   if (frame_settings->values.frame_index_box) {
     return false;
   }

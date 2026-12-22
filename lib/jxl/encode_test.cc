@@ -31,6 +31,7 @@
 #include "lib/extras/dec/color_hints.h"
 #include "lib/extras/dec/decode.h"
 #include "lib/extras/dec/jxl.h"
+#include "lib/extras/enc/jxl.h"
 #include "lib/extras/metrics.h"
 #include "lib/extras/packed_image.h"
 #include "lib/jxl/base/byte_order.h"
@@ -259,6 +260,30 @@ TEST(EncodeTest, FrameEncodingTest) {
       JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
   ASSERT_NE(nullptr, frame_settings);
   VerifyFrameEncoding(enc.get(), frame_settings);
+}
+
+TEST(EncodeTest, FastLosslessPhotonNoise) {
+  jxl::test::TestImage image;
+  ASSERT_TRUE(image.SetDimensions(128, 128));
+  JXL_TEST_ASSIGN_OR_DIE(auto frame, image.AddFrame());
+  frame.RandomFill();
+
+  jxl::extras::JXLDecompressParams dparams;
+  dparams.accepted_formats = {image.ppf().frames[0].color.format};
+  for (float iso : {0.0f, 512000.0f}) {
+    jxl::extras::JXLCompressParams cparams;
+    cparams.distance = 0.0f;
+    cparams.AddOption(JXL_ENC_FRAME_SETTING_EFFORT, 1);
+    cparams.AddFloatOption(JXL_ENC_FRAME_SETTING_PHOTON_NOISE, iso);
+    jxl::extras::PackedPixelFile decoded;
+    jxl::test::Roundtrip(image.ppf(), cparams, dparams, nullptr, &decoded);
+    const float distance = jxl::test::ComputeDistance2(image.ppf(), decoded);
+    if (iso == 0) {
+      EXPECT_EQ(0.0f, distance);
+    } else {
+      EXPECT_GT(distance, 0.0f);
+    }
+  }
 }
 
 TEST(EncodeTest, EncoderResetTest) {
