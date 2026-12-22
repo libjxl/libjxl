@@ -106,8 +106,14 @@ Status ParseDouble(const std::string& num, double* d) {
   if (*d == 0.0 && end == num.c_str()) {
     return JXL_FAILURE("Invalid double: %s", num.c_str());
   }
+  if (end != num.c_str() + num.size()) {
+    return JXL_FAILURE("Invalid double: %s", num.c_str());
+  }
   if (std::isnan(*d)) {
     return JXL_FAILURE("Invalid double: %s", num.c_str());
+  }
+  if (std::isinf(*d)) {
+    return JXL_FAILURE("Double out of range: %s", num.c_str());
   }
   if (errno == ERANGE) {
     return JXL_FAILURE("Double out of range: %s", num.c_str());
@@ -269,6 +275,10 @@ Status ParseDescription(const std::string& description, JxlColorEncoding* c) {
     JXL_RETURN_IF_ERROR(ParsePrimaries(&tokenizer, c));
     JXL_RETURN_IF_ERROR(ParseRenderingIntent(&tokenizer, c));
     JXL_RETURN_IF_ERROR(ParseTransferFunction(&tokenizer, c));
+    std::string extra;
+    if (tokenizer.Next(&extra)) {
+      return JXL_FAILURE("Trailing data in description: %s", extra.c_str());
+    }
   }
   return true;
 }
