@@ -224,6 +224,10 @@ Status FrameDecoder::InitFrameOutput() {
       return JXL_FAILURE("Cannot decode to JPEG an XYB image");
     }
     bool is_gray = (num_components == 1);
+    if (is_gray && (frame_header_.chroma_subsampling.HShift(1) != 0 ||
+                    frame_header_.chroma_subsampling.VShift(1) != 0)) {
+      return JXL_FAILURE("Cannot decode subsampled grayscale image to JPEG");
+    }
     auto jpeg_c_map = JpegOrder(ColorTransform::kYCbCr, is_gray);
     if (frame_dim_.xsize > static_cast<size_t>(jpeg::kMaxDimPixels) ||
         frame_dim_.ysize > static_cast<size_t>(jpeg::kMaxDimPixels)) {

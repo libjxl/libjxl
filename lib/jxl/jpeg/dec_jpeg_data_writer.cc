@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring> /* for memset, memcpy */
 #include <deque>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -20,6 +21,7 @@
 #include "lib/jxl/base/byte_order.h"
 #include "lib/jxl/base/common.h"
 #include "lib/jxl/base/compiler_specific.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/frame_dimensions.h"
 #include "lib/jxl/jpeg/dec_jpeg_output_chunk.h"
@@ -39,6 +41,30 @@ enum struct SerializationStatus {
 };
 
 const int kJpegPrecision = 8;
+constexpr size_t kMaxJpegMarkerLen = 65535;
+
+// Bounds-checked cursor for writing fixed-length JPEG marker segments.
+class SpanWriter {
+ public:
+  explicit SpanWriter(Span<uint8_t> out) : out_(out) {}
+
+  bool WriteU8(uint8_t value) {
+    if (pos_ >= out_.size()) return false;
+    out_[pos_++] = value;
+    return true;
+  }
+
+  bool WriteBE16(uint16_t value) {
+    return WriteU8(static_cast<uint8_t>(value >> 8u)) &&
+           WriteU8(static_cast<uint8_t>(value & 0xFFu));
+  }
+
+  bool Finished() const { return pos_ == out_.size(); }
+
+ private:
+  Span<uint8_t> out_;
+  size_t pos_ = 0;
+};
 
 // JpegBitWriter: buffer size
 const size_t kJpegBitWriterChunkSize = 16384;
@@ -205,7 +231,7 @@ JXL_INLINE void WriteSymbol(int symbol, HuffmanCodeTable* table,
 JXL_INLINE void WriteSymbolBits(int symbol, HuffmanCodeTable* table,
                                 JpegBitWriter* bw, int nbits, uint64_t bits) {
   WriteBits(bw, nbits + table->depth[symbol],
-            bits | (table->code[symbol] << nbits));
+            bits | (static_cast<uint64_t>(table->code[symbol]) << nbits));
 }
 
 // Emit all buffered data to the bit stream using the given Huffman code and
@@ -217,7 +243,7 @@ JXL_INLINE void Flush(DCTCodingState* s, JpegBitWriter* bw) {
     int symbol = nbits << 4u;
     WriteSymbol(symbol, s->cur_ac_huff_, bw);
     if (nbits > 0) {
-      WriteBits(bw, nbits, s->eob_run_ & ((1 << nbits) - 1));
+      WriteBits(bw, nbits, s->eob_run_ & ((1u << nbits) - 1));
     }
     s->eob_run_ = 0;
   }
@@ -282,16 +308,19 @@ JXL_INLINE void BufferEndOfBand(DCTCodingState* s, HuffmanCodeTable* ac_huff,
 
 bool BuildHuffmanCodeTable(const JPEGHuffmanCode& huff,
                            HuffmanCodeTable* table) {
+  if (huff.counts[0] != 0) {
+    return false;
+  }
   int huff_code[kJpegHuffmanAlphabetSize];
   // +1 for a sentinel element.
   uint32_t huff_size[kJpegHuffmanAlphabetSize + 1];
   int p = 0;
   for (size_t l = 1; l <= kJpegHuffmanMaxBitLength; ++l) {
-    int i = huff.counts[l];
-    if (p + i > kJpegHuffmanAlphabetSize + 1) {
+    uint32_t count = huff.counts[l];
+    if (count > static_cast<uint32_t>(kJpegHuffmanAlphabetSize + 1 - p)) {
       return false;
     }
-    while (i--) huff_size[p++] = l;
+    while (count--) huff_size[p++] = l;
   }
 
   if (p == 0) {
@@ -300,6 +329,9 @@ bool BuildHuffmanCodeTable(const JPEGHuffmanCode& huff,
 
   // Reuse sentinel element.
   int last_p = p - 1;
+  if (static_cast<size_t>(last_p) > huff.values.size()) {
+    return false;
+  }
   huff_size[last_p] = 0;
 
   int code = 0;
@@ -314,9 +346,12 @@ bool BuildHuffmanCodeTable(const JPEGHuffmanCode& huff,
     si++;
   }
   for (p = 0; p < last_p; p++) {
-    int i = huff.values[p];
-    table->depth[i] = huff_size[p];
-    table->code[i] = huff_code[p];
+    uint32_t symbol = huff.values[p];
+    if (symbol >= kJpegHuffmanAlphabetSize) {
+      return false;
+    }
+    table->depth[symbol] = huff_size[p];
+    table->code[symbol] = huff_code[p];
   }
   return true;
 }
@@ -336,82 +371,107 @@ bool EncodeSOF(const JPEGData& jpg, uint8_t marker, SerializationState* state) {
   if (marker <= 0xC2) state->is_progressive = (marker == 0xC2);
 
   const size_t n_comps = jpg.components.size();
+  if (n_comps > 255) return false;
   const size_t marker_len = 8 + 3 * n_comps;
+  if (marker_len > kMaxJpegMarkerLen) return false;
   state->output_queue.emplace_back(marker_len + 2);
-  uint8_t* data = state->output_queue.back().buffer->data();
-  size_t pos = 0;
-  data[pos++] = 0xFF;
-  data[pos++] = marker;
-  data[pos++] = marker_len >> 8u;
-  data[pos++] = marker_len & 0xFFu;
-  data[pos++] = kJpegPrecision;
-  data[pos++] = jpg.height >> 8u;
-  data[pos++] = jpg.height & 0xFFu;
-  data[pos++] = jpg.width >> 8u;
-  data[pos++] = jpg.width & 0xFFu;
-  data[pos++] = n_comps;
+  auto& buf = *state->output_queue.back().buffer;
+  SpanWriter writer(Span<uint8_t>(buf.data(), buf.size()));
+  if (!writer.WriteU8(0xFF) || !writer.WriteU8(marker) ||
+      !writer.WriteBE16(static_cast<uint16_t>(marker_len)) ||
+      !writer.WriteU8(kJpegPrecision) ||
+      !writer.WriteBE16(static_cast<uint16_t>(jpg.height)) ||
+      !writer.WriteBE16(static_cast<uint16_t>(jpg.width)) ||
+      !writer.WriteU8(static_cast<uint8_t>(n_comps))) {
+    return false;
+  }
   for (size_t i = 0; i < n_comps; ++i) {
-    data[pos++] = jpg.components[i].id;
-    data[pos++] = ((jpg.components[i].h_samp_factor << 4u) |
-                   (jpg.components[i].v_samp_factor));
     const size_t quant_idx = jpg.components[i].quant_idx;
     if (quant_idx >= jpg.quant.size()) return false;
-    data[pos++] = jpg.quant[quant_idx].index;
+    if (!writer.WriteU8(static_cast<uint8_t>(jpg.components[i].id)) ||
+        !writer.WriteU8(static_cast<uint8_t>(
+            (jpg.components[i].h_samp_factor << 4u) |
+            jpg.components[i].v_samp_factor)) ||
+        !writer.WriteU8(static_cast<uint8_t>(jpg.quant[quant_idx].index))) {
+      return false;
+    }
   }
-  return true;
+  return writer.Finished();
 }
 
 bool EncodeSOS(const JPEGData& jpg, const JPEGScanInfo& scan_info,
                SerializationState* state) {
   const size_t n_scans = scan_info.num_components;
+  if (n_scans > scan_info.components.size() || n_scans > 255) return false;
   const size_t marker_len = 6 + 2 * n_scans;
+  if (marker_len > kMaxJpegMarkerLen) return false;
   state->output_queue.emplace_back(marker_len + 2);
-  uint8_t* data = state->output_queue.back().buffer->data();
-  size_t pos = 0;
-  data[pos++] = 0xFF;
-  data[pos++] = 0xDA;
-  data[pos++] = marker_len >> 8u;
-  data[pos++] = marker_len & 0xFFu;
-  data[pos++] = n_scans;
+  auto& buf = *state->output_queue.back().buffer;
+  SpanWriter writer(Span<uint8_t>(buf.data(), buf.size()));
+  if (!writer.WriteU8(0xFF) || !writer.WriteU8(0xDA) ||
+      !writer.WriteBE16(static_cast<uint16_t>(marker_len)) ||
+      !writer.WriteU8(static_cast<uint8_t>(n_scans))) {
+    return false;
+  }
   for (size_t i = 0; i < n_scans; ++i) {
     const JPEGComponentScanInfo& si = scan_info.components[i];
     if (si.comp_idx >= jpg.components.size()) return false;
-    data[pos++] = jpg.components[si.comp_idx].id;
-    data[pos++] = (si.dc_tbl_idx << 4u) + si.ac_tbl_idx;
+    if (!writer.WriteU8(static_cast<uint8_t>(jpg.components[si.comp_idx].id)) ||
+        !writer.WriteU8(
+            static_cast<uint8_t>((si.dc_tbl_idx << 4u) + si.ac_tbl_idx))) {
+      return false;
+    }
   }
-  data[pos++] = scan_info.Ss;
-  data[pos++] = scan_info.Se;
-  data[pos++] = ((scan_info.Ah << 4u) | (scan_info.Al));
-  return true;
+  if (!writer.WriteU8(static_cast<uint8_t>(scan_info.Ss)) ||
+      !writer.WriteU8(static_cast<uint8_t>(scan_info.Se)) ||
+      !writer.WriteU8(static_cast<uint8_t>((scan_info.Ah << 4u) | scan_info.Al))) {
+    return false;
+  }
+  return writer.Finished();
 }
 
 bool EncodeDHT(const JPEGData& jpg, SerializationState* state) {
   const std::vector<JPEGHuffmanCode>& huffman_code = jpg.huffman_code;
+  if (state->dht_index < 0 ||
+      static_cast<size_t>(state->dht_index) >= huffman_code.size()) {
+    return false;
+  }
 
   size_t marker_len = 2;
   for (size_t i = state->dht_index; i < huffman_code.size(); ++i) {
     const JPEGHuffmanCode& huff = huffman_code[i];
+    if (huff.counts[0] != 0) return false;
+    size_t table_count = 0;
     for (uint32_t count : huff.counts) {
-      marker_len += count;
+      if (!SafeAdd(table_count, static_cast<size_t>(count), table_count)) {
+        return false;
+      }
     }
-    // special case: empty DHT marker
-    if (marker_len == 2) break;
-    marker_len += kJpegHuffmanMaxBitLength;
+    // Special case: empty DHT marker.
+    if (table_count == 0) break;
+    size_t table_len = 0;
+    if (!SafeAdd(table_count, static_cast<size_t>(kJpegHuffmanMaxBitLength),
+                 table_len) ||
+        !SafeAdd(marker_len, table_len, marker_len) ||
+        marker_len > kMaxJpegMarkerLen) {
+      return false;
+    }
     if (huff.is_last) break;
   }
   state->output_queue.emplace_back(marker_len + 2);
-  uint8_t* data = state->output_queue.back().buffer->data();
-  size_t pos = 0;
-  data[pos++] = 0xFF;
-  data[pos++] = 0xC4;
-  data[pos++] = marker_len >> 8u;
-  data[pos++] = marker_len & 0xFFu;
+  auto& buf = *state->output_queue.back().buffer;
+  SpanWriter writer(Span<uint8_t>(buf.data(), buf.size()));
+  if (!writer.WriteU8(0xFF) || !writer.WriteU8(0xC4) ||
+      !writer.WriteBE16(static_cast<uint16_t>(marker_len))) {
+    return false;
+  }
   while (true) {
     const size_t huffman_code_index = state->dht_index++;
     if (huffman_code_index >= huffman_code.size()) {
       return false;
     }
     const JPEGHuffmanCode& huff = huffman_code[huffman_code_index];
+    if (huff.counts[0] != 0) return false;
     size_t index = huff.slot_id;
     HuffmanCodeTable* huff_table;
     size_t total_count = 0;
@@ -422,13 +482,15 @@ bool EncodeDHT(const JPEGData& jpg, SerializationState* state) {
       }
       total_count += huff.counts[i];
     }
-    // Empty DHT marker
+    // Empty DHT marker.
     if (total_count == 0) break;
 
     if (index & 0x10) {
       index -= 0x10;
+      if (index >= state->ac_huff_table.size()) return false;
       huff_table = &state->ac_huff_table[index];
     } else {
+      if (index >= state->dc_huff_table.size()) return false;
       huff_table = &state->dc_huff_table[index];
     }
     // TODO(eustas): cache
@@ -438,50 +500,66 @@ bool EncodeDHT(const JPEGData& jpg, SerializationState* state) {
     }
     huff_table->initialized = true;
     --total_count;
-    data[pos++] = huff.slot_id;
+    if (total_count > huff.values.size()) return false;
+    if (!writer.WriteU8(static_cast<uint8_t>(huff.slot_id))) return false;
     for (size_t i = 1; i <= kJpegHuffmanMaxBitLength; ++i) {
-      data[pos++] = (i == max_length ? huff.counts[i] - 1 : huff.counts[i]);
+      if (!writer.WriteU8(static_cast<uint8_t>(
+              i == max_length ? huff.counts[i] - 1 : huff.counts[i]))) {
+        return false;
+      }
     }
     for (size_t i = 0; i < total_count; ++i) {
-      data[pos++] = huff.values[i];
+      if (!writer.WriteU8(static_cast<uint8_t>(huff.values[i]))) return false;
     }
     if (huff.is_last) break;
   }
-  return true;
+  return writer.Finished();
 }
 
 bool EncodeDQT(const JPEGData& jpg, SerializationState* state) {
-  int marker_len = 2;
+  if (state->dqt_index < 0 ||
+      static_cast<size_t>(state->dqt_index) >= jpg.quant.size()) {
+    return false;
+  }
+  size_t marker_len = 2;
   for (size_t i = state->dqt_index; i < jpg.quant.size(); ++i) {
     const JPEGQuantTable& table = jpg.quant[i];
-    marker_len += 1 + (table.precision ? 2 : 1) * kDCTBlockSize;
+    const size_t table_len = 1 + (table.precision ? 2 : 1) * kDCTBlockSize;
+    if (!SafeAdd(marker_len, table_len, marker_len) ||
+        marker_len > kMaxJpegMarkerLen) {
+      return false;
+    }
     if (table.is_last) break;
   }
   state->output_queue.emplace_back(marker_len + 2);
-  uint8_t* data = state->output_queue.back().buffer->data();
-  size_t pos = 0;
-  data[pos++] = 0xFF;
-  data[pos++] = 0xDB;
-  data[pos++] = marker_len >> 8u;
-  data[pos++] = marker_len & 0xFFu;
+  auto& buf = *state->output_queue.back().buffer;
+  SpanWriter writer(Span<uint8_t>(buf.data(), buf.size()));
+  if (!writer.WriteU8(0xFF) || !writer.WriteU8(0xDB) ||
+      !writer.WriteBE16(static_cast<uint16_t>(marker_len))) {
+    return false;
+  }
   while (true) {
     const size_t idx = state->dqt_index++;
     if (idx >= jpg.quant.size()) {
       return false;  // corrupt input
     }
     const JPEGQuantTable& table = jpg.quant[idx];
-    data[pos++] = (table.precision << 4u) + table.index;
+    if (!writer.WriteU8(
+            static_cast<uint8_t>((table.precision << 4u) + table.index))) {
+      return false;
+    }
     for (size_t i = 0; i < kDCTBlockSize; ++i) {
       int val_idx = kJPEGNaturalOrder[i];
       int val = table.values[val_idx];
       if (table.precision) {
-        data[pos++] = val >> 8u;
+        if (!writer.WriteBE16(static_cast<uint16_t>(val))) return false;
+      } else {
+        if (!writer.WriteU8(static_cast<uint8_t>(val & 0xFFu))) return false;
       }
-      data[pos++] = val & 0xFFu;
     }
     if (table.is_last) break;
   }
-  return true;
+  return writer.Finished();
 }
 
 bool EncodeDRI(const JPEGData& jpg, SerializationState* state) {
@@ -533,14 +611,14 @@ bool EncodeDCTBlockSequential(const coeff_t* coeffs, HuffmanCodeTable* dc_huff,
   coeff_t temp2;
   coeff_t temp;
   coeff_t litmus = 0;
-  temp2 = coeffs[0];
-  temp = temp2 - *last_dc_coeff;
-  *last_dc_coeff = temp2;
-  temp2 = temp >> (8 * sizeof(coeff_t) - 1);
-  temp += temp2;
-  temp2 ^= temp;
+  const coeff_t dc_val = coeffs[0];
+  int dc_diff = static_cast<int>(dc_val) - static_cast<int>(*last_dc_coeff);
+  *last_dc_coeff = dc_val;
+  uint32_t dc_abs =
+      static_cast<uint32_t>(dc_diff < 0 ? -dc_diff : dc_diff);
+  uint32_t dc_bits = static_cast<uint32_t>(dc_diff < 0 ? dc_diff - 1 : dc_diff);
 
-  int dc_nbits = (temp2 == 0) ? 0 : (FloorLog2Nonzero<uint32_t>(temp2) + 1);
+  int dc_nbits = (dc_abs == 0) ? 0 : (FloorLog2Nonzero<uint32_t>(dc_abs) + 1);
 
   Reserve(bw, 512);
   WriteSymbol(dc_nbits, dc_huff, bw);
@@ -552,7 +630,7 @@ bool EncodeDCTBlockSequential(const coeff_t* coeffs, HuffmanCodeTable* dc_huff,
   if (dc_nbits >= 12) return false;
 #endif
   if (dc_nbits) {
-    WriteBits(bw, dc_nbits, temp & ((1u << dc_nbits) - 1));
+    WriteBits(bw, dc_nbits, dc_bits & ((1u << dc_nbits) - 1));
   }
   int16_t r = 0;
 
@@ -561,6 +639,9 @@ bool EncodeDCTBlockSequential(const coeff_t* coeffs, HuffmanCodeTable* dc_huff,
     if (temp == 0) {
       r++;
     } else {
+      if (JXL_UNLIKELY(temp == std::numeric_limits<coeff_t>::min())) {
+        return false;
+      }
       temp2 = temp >> (8 * sizeof(coeff_t) - 1);
       temp += temp2;
       temp2 ^= temp;
@@ -581,7 +662,7 @@ bool EncodeDCTBlockSequential(const coeff_t* coeffs, HuffmanCodeTable* dc_huff,
           FloorLog2Nonzero<uint32_t>(static_cast<uint16_t>(temp2)) + 1;
       int symbol = (r << 4u) + ac_nbits;
       WriteSymbolBits(symbol, ac_huff, bw, ac_nbits,
-                      temp & ((1 << ac_nbits) - 1));
+                      static_cast<uint32_t>(temp) & ((1u << ac_nbits) - 1));
       r = 0;
     }
   }
@@ -618,7 +699,8 @@ bool EncodeDCTBlockProgressive(const coeff_t* coeffs, HuffmanCodeTable* dc_huff,
     Reserve(bw);
     WriteSymbol(nbits, dc_huff, bw);
     if (nbits) {
-      WriteBits(bw, nbits, temp2 & ((1 << nbits) - 1));
+      WriteBits(bw, nbits,
+                static_cast<uint32_t>(temp2) & ((1u << nbits) - 1));
     }
     ++Ss;
   }
@@ -654,7 +736,8 @@ bool EncodeDCTBlockProgressive(const coeff_t* coeffs, HuffmanCodeTable* dc_huff,
     int nbits = FloorLog2Nonzero<uint32_t>(temp) + 1;
     int symbol = (r << 4u) + nbits;
     WriteSymbol(symbol, ac_huff, bw);
-    WriteBits(bw, nbits, temp2 & ((1 << nbits) - 1));
+    WriteBits(bw, nbits,
+              static_cast<uint32_t>(temp2) & ((1u << nbits) - 1));
     r = 0;
   }
   if (num_zero_runs > 0) {
@@ -690,7 +773,7 @@ bool EncodeRefinementBits(const coeff_t* coeffs, HuffmanCodeTable* ac_huff,
   int abs_values[kDCTBlockSize];
   int eob = 0;
   for (int k = Ss; k <= Se; k++) {
-    const coeff_t abs_val = std::abs(coeffs[kJPEGNaturalOrder[k]]);
+    const int abs_val = std::abs(static_cast<int>(coeffs[kJPEGNaturalOrder[k]]));
     abs_values[k] = abs_val >> Al;
     if (abs_values[k] == 1) {
       eob = k;
@@ -787,14 +870,59 @@ SerializationStatus JXL_NOINLINE DoEncodeScan(const JPEGData& jpg,
 
   // "Non-interleaved" means color data comes in separate scans, in other words
   // each scan can contain only one color component.
+  if (scan_info.num_components == 0 ||
+      scan_info.num_components > scan_info.components.size()) {
+    return SerializationStatus::ERROR;
+  }
   const bool is_interleaved = (scan_info.num_components > 1);
-  int MCUs_per_row = 0;
-  int MCU_rows = 0;
-  jpg.CalculateMcuSize(scan_info, &MCUs_per_row, &MCU_rows);
   const bool is_progressive = state->is_progressive;
   const int Al = is_progressive ? scan_info.Al : 0;
   const int Ss = is_progressive ? scan_info.Ss : 0;
   const int Se = is_progressive ? scan_info.Se : 63;
+  if (Ss < 0 || Se < Ss || Se >= static_cast<int>(kDCTBlockSize) || Al < 0 ||
+      Al >= 16) {
+    return SerializationStatus::ERROR;
+  }
+  // Validate component and Huffman table indices up front before computing MCU
+  // dimensions or indexing component coefficient vectors.
+  for (size_t i = 0; i < scan_info.num_components; ++i) {
+    const JPEGComponentScanInfo& si = scan_info.components[i];
+    if (si.comp_idx >= jpg.components.size() || si.comp_idx >= kMaxComponents ||
+        si.dc_tbl_idx >= state->dc_huff_table.size() ||
+        si.ac_tbl_idx >= state->ac_huff_table.size()) {
+      return SerializationStatus::ERROR;
+    }
+    const JPEGComponent& c = jpg.components[si.comp_idx];
+    if (c.h_samp_factor <= 0 || c.v_samp_factor <= 0) {
+      return SerializationStatus::ERROR;
+    }
+  }
+  int MCUs_per_row = 0;
+  int MCU_rows = 0;
+  jpg.CalculateMcuSize(scan_info, &MCUs_per_row, &MCU_rows);
+  if (MCUs_per_row < 0 || MCU_rows < 0) {
+    return SerializationStatus::ERROR;
+  }
+  for (size_t i = 0; i < scan_info.num_components; ++i) {
+    const JPEGComponent& c = jpg.components[scan_info.components[i].comp_idx];
+    const size_t n_blocks_x =
+        static_cast<size_t>(is_interleaved ? c.h_samp_factor : 1);
+    const size_t n_blocks_y =
+        static_cast<size_t>(is_interleaved ? c.v_samp_factor : 1);
+    size_t req_blocks_x = 0;
+    size_t req_blocks_y = 0;
+    size_t total_blocks = 0;
+    size_t total_coeffs = 0;
+    if (!SafeMul(static_cast<size_t>(MCUs_per_row), n_blocks_x, req_blocks_x) ||
+        !SafeMul(static_cast<size_t>(MCU_rows), n_blocks_y, req_blocks_y) ||
+        req_blocks_x > c.width_in_blocks || req_blocks_y > c.height_in_blocks ||
+        !SafeMul(static_cast<size_t>(c.width_in_blocks),
+                 static_cast<size_t>(c.height_in_blocks), total_blocks) ||
+        !SafeMul(total_blocks, kDCTBlockSize, total_coeffs) ||
+        total_coeffs > c.coeffs.size()) {
+      return SerializationStatus::ERROR;
+    }
+  }
 
   // DC-only is defined by [0..0] spectral range.
   const bool want_ac = ((Ss != 0) || (Se != 0));
@@ -868,6 +996,7 @@ SerializationStatus JXL_NOINLINE DoEncodeScan(const JPEGData& jpg,
               ++ss.extra_zero_runs_pos;
               ss.next_extra_zero_run_index = get_next_extra_zero_run_index();
             }
+            JXL_DASSERT((block_idx + 1) * kDCTBlockSize <= c.coeffs.size());
             const coeff_t* coeffs = &c.coeffs[block_idx << 6];
             bool ok;
             if (kMode == 0) {
@@ -908,6 +1037,10 @@ SerializationStatus JXL_NOINLINE DoEncodeScan(const JPEGData& jpg,
 
 SerializationStatus JXL_INLINE EncodeScan(const JPEGData& jpg,
                                           SerializationState* state) {
+  if (state->scan_index < 0 ||
+      static_cast<size_t>(state->scan_index) >= jpg.scan_info.size()) {
+    return SerializationStatus::ERROR;
+  }
   const JPEGScanInfo& scan_info = jpg.scan_info[state->scan_index];
   const bool is_progressive = state->is_progressive;
   const int Al = is_progressive ? scan_info.Al : 0;
@@ -1004,6 +1137,10 @@ Status WriteJpegInternal(const JPEGData& jpg, const JPEGOutput& out,
         if (num_written == 0 && chunk.len > 0) {
           return JXL_NOT_ENOUGH_BYTES("Failed to write output");
         }
+        if (num_written > chunk.len) {
+          return JXL_FAILURE("Output callback wrote more bytes than requested");
+        }
+        chunk.next += num_written;
         chunk.len -= num_written;
         if (chunk.len == 0) {
           ss->output_queue.pop_front();

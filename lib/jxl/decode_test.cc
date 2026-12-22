@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <ostream>
 #include <set>
@@ -66,7 +67,9 @@
 #if JPEGXL_ENABLE_BOXES
 #include "lib/jxl/box_content_decoder.h"
 #endif  // JPEGXL_ENABLE_BOXES
+#include "lib/jxl/jpeg/dec_jpeg_data_writer.h"
 #include "lib/jxl/jpeg/enc_jpeg_data.h"
+#include "lib/jxl/jpeg/enc_jpeg_data_reader.h"
 #include "lib/jxl/jpeg/jpeg_data.h"
 #include "lib/jxl/padded_bytes.h"
 #include "lib/jxl/test_image.h"
@@ -5210,6 +5213,161 @@ JXL_TRANSCODE_JPEG_TEST(DecodeTest, JPEGReconstructionRewindInsideBox) {
   ASSERT_EQ(JXL_DEC_FULL_IMAGE, JxlDecoderProcessInput(dec.get()));
   EXPECT_EQ(0u, JxlDecoderReleaseJPEGBuffer(dec.get()));
   EXPECT_EQ(jpeg_codestream, reconstructed);
+}
+
+JXL_TRANSCODE_JPEG_TEST(DecodeTest, JPEGWriterBoundsAndInvariants) {
+  TEST_LIBJPEG_SUPPORT();
+  // Build a minimal valid 16x16 grayscale JPEGData via CreateTestJXLCodestream.
+  constexpr size_t kWidth = 16;
+  constexpr size_t kHeight = 16;
+  std::vector<uint8_t> pixels =
+      jxl::test::GetSomeTestImage(kWidth, kHeight, /*channels=*/1, /*seed=*/1);
+  std::vector<uint8_t> jpeg_bytes;
+  jxl::TestCodestreamParams params;
+  params.cparams.color_transform = jxl::ColorTransform::kNone;
+  params.box_format = kCSBF_Single;
+  params.jpeg_codestream = &jpeg_bytes;
+  std::vector<uint8_t> compressed = jxl::CreateTestJXLCodestream(
+      jxl::Bytes(pixels.data(), pixels.size()), kWidth, kHeight,
+      /*channels=*/1, params);
+  ASSERT_FALSE(compressed.empty());
+  ASSERT_FALSE(jpeg_bytes.empty());
+
+  jxl::jpeg::JPEGData valid_jpg;
+  ASSERT_TRUE(jxl::jpeg::ReadJpeg(jpeg_bytes.data(), jpeg_bytes.size(),
+                                  jxl::jpeg::JpegReadMode::kReadAll,
+                                  &valid_jpg));
+  ASSERT_EQ(1u, valid_jpg.components.size());
+
+  // 1. Full write vs 1-byte partial-write callback must produce identical
+  // output (chunk.next advancement), and over-reporting num_written must fail.
+  std::vector<uint8_t> full_out;
+  auto full_cb = [&full_out](const uint8_t* data, size_t len) -> size_t {
+    full_out.insert(full_out.end(), data, data + len);
+    return len;
+  };
+  ASSERT_TRUE(jxl::jpeg::WriteJpeg(valid_jpg, full_cb));
+  EXPECT_EQ(jpeg_bytes, full_out);
+
+  std::vector<uint8_t> partial_out;
+  auto partial_cb = [&partial_out](const uint8_t* data, size_t len) -> size_t {
+    if (len == 0) return 0;
+    partial_out.push_back(data[0]);
+    return 1;
+  };
+  ASSERT_TRUE(jxl::jpeg::WriteJpeg(valid_jpg, partial_cb));
+  EXPECT_EQ(full_out, partial_out);
+
+  auto overreport_cb = [](const uint8_t* /*data*/, size_t len) -> size_t {
+    return len + 1;
+  };
+  EXPECT_FALSE(jxl::jpeg::WriteJpeg(valid_jpg, overreport_cb));
+
+  // 2. Undersized component width_in_blocks/coeffs relative to MCU dimensions
+  // must be rejected before DoEncodeScan indexes c.coeffs.
+  {
+    jxl::jpeg::JPEGData bad = valid_jpg;
+    bad.components[0].width_in_blocks = 1;
+    bad.components[0].height_in_blocks = 1;
+    bad.components[0].coeffs.resize(jxl::kDCTBlockSize);
+    std::vector<uint8_t> tmp;
+    EXPECT_FALSE(jxl::jpeg::WriteJpeg(
+        bad, [&tmp](const uint8_t* d, size_t n) {
+          tmp.insert(tmp.end(), d, d + n);
+          return n;
+        }));
+  }
+
+  // 3. INT16_MIN in sequential AC/DC must be rejected cleanly without OOB read
+  // or shift UB, and progressive refinement with INT16_MIN must not OOB-index
+  // ac_huff->depth.
+  {
+    jxl::jpeg::JPEGData bad = valid_jpg;
+    bad.components[0].coeffs[0] = std::numeric_limits<jxl::jpeg::coeff_t>::min();
+    bad.components[0].coeffs[16] =
+        std::numeric_limits<jxl::jpeg::coeff_t>::min();
+    std::vector<uint8_t> tmp;
+    EXPECT_FALSE(jxl::jpeg::WriteJpeg(
+        bad, [&tmp](const uint8_t* d, size_t n) {
+          tmp.insert(tmp.end(), d, d + n);
+          return n;
+        }));
+  }
+  {
+    jxl::jpeg::JPEGData prog = valid_jpg;
+    for (uint8_t& m : prog.marker_order) {
+      if (m == 0xC0) m = 0xC2;
+    }
+    prog.scan_info[0].Ss = 1;
+    prog.scan_info[0].Se = 63;
+    prog.scan_info[0].Ah = 1;
+    prog.scan_info[0].Al = 0;
+    std::fill(prog.components[0].coeffs.begin(),
+              prog.components[0].coeffs.end(), 0);
+    // Place INT16_MIN at natural-order index 62 (k = 62 -> r = 61 if missed).
+    prog.components[0].coeffs[jxl::jpeg::kJPEGNaturalOrder[62]] =
+        std::numeric_limits<jxl::jpeg::coeff_t>::min();
+    // Progressive refinement with INT16_MIN must not OOB-index ac_huff->depth
+    // (returns false cleanly if the baseline AC Huffman table lacks progressive
+    // symbols, without ASan/UBSan violations).
+    std::vector<uint8_t> tmp;
+    EXPECT_FALSE(jxl::jpeg::WriteJpeg(prog, [&tmp](const uint8_t* d, size_t n) {
+      tmp.insert(tmp.end(), d, d + n);
+      return n;
+    }));
+  }
+
+  // 4. Malformed DHT metadata: counts[0] != 0, out-of-range slot_id, and
+  // non-empty DHT followed by empty DHT must all be handled safely.
+  {
+    jxl::jpeg::JPEGData bad = valid_jpg;
+    bad.huffman_code[0].counts[0] = 1;
+    std::vector<uint8_t> tmp;
+    EXPECT_FALSE(jxl::jpeg::WriteJpeg(
+        bad, [&tmp](const uint8_t* d, size_t n) {
+          tmp.insert(tmp.end(), d, d + n);
+          return n;
+        }));
+  }
+  {
+    jxl::jpeg::JPEGData bad = valid_jpg;
+    bad.huffman_code[0].slot_id = 0x1F;
+    std::vector<uint8_t> tmp;
+    EXPECT_FALSE(jxl::jpeg::WriteJpeg(
+        bad, [&tmp](const uint8_t* d, size_t n) {
+          tmp.insert(tmp.end(), d, d + n);
+          return n;
+        }));
+  }
+  {
+    jxl::jpeg::JPEGData bad = valid_jpg;
+    bad.huffman_code[0].is_last = false;
+    jxl::jpeg::JPEGHuffmanCode empty_huff;
+    empty_huff.counts.fill(0);
+    empty_huff.is_last = true;
+    bad.huffman_code.insert(bad.huffman_code.begin() + 1, empty_huff);
+    std::vector<uint8_t> tmp;
+    // Empty DHT terminates the first DHT marker cleanly without over-allocating
+    // or writing mismatched marker lengths, and the second DHT marker loads AC.
+    EXPECT_TRUE(jxl::jpeg::WriteJpeg(
+        bad, [&tmp](const uint8_t* d, size_t n) {
+          tmp.insert(tmp.end(), d, d + n);
+          return n;
+        }));
+    EXPECT_EQ(full_out, tmp);
+  }
+
+  // 5. Out-of-range scan_index (extra SOS marker) must fail cleanly.
+  {
+    jxl::jpeg::JPEGData bad = valid_jpg;
+    bad.marker_order.insert(bad.marker_order.end() - 1, 0xDA);
+    std::vector<uint8_t> tmp;
+    EXPECT_FALSE(jxl::jpeg::WriteJpeg(
+        bad, [&tmp](const uint8_t* d, size_t n) {
+          tmp.insert(tmp.end(), d, d + n);
+          return n;
+        }));
+  }
 }
 
 JXL_TRANSCODE_JPEG_TEST(DecodeTest, JPEGReconstructionTest) {
