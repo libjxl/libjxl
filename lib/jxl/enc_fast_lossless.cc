@@ -24,6 +24,19 @@
 #include "lib/jxl/encode_internal.h"
 #endif  // FJXL_STANDALONE
 
+static inline bool fjxl_safe_mul(size_t a, size_t b, size_t& result) {
+  if (a != 0 && b > std::numeric_limits<size_t>::max() / a) {
+    return false;
+  }
+  result = a * b;
+  return true;
+}
+
+static inline bool fjxl_safe_add(size_t a, size_t b, size_t& result) {
+  result = a + b;
+  return result >= a;
+}
+
 #if defined(__x86_64__) || defined(_M_X64)
 #define FJXL_ARCH_IS_X86_64 1
 #else
@@ -745,7 +758,12 @@ size_t JxlFastLosslessMaxRequiredOutput(
 bool JxlFastLosslessPrepareHeader(JxlFastLosslessFrameState* frame,
                                   int add_image_header, int is_last) {
   BitWriter* output = &frame->header;
-  if (!output->Allocate(1000 + frame->group_sizes.size() * 32)) return false;
+  size_t header_bits;
+  if (!fjxl_safe_mul(frame->group_sizes.size(), size_t{32}, header_bits) ||
+      !fjxl_safe_add(header_bits, size_t{1000}, header_bits)) {
+    return false;
+  }
+  if (!output->Allocate(header_bits)) return false;
 
   bool have_alpha = (frame->nb_chans == 2 || frame->nb_chans == 4);
 
@@ -2934,8 +2952,17 @@ constexpr uint8_t MoreThan14Bits::kMaxRawLength[];
 bool PrepareDCGlobalCommon(bool is_single_group, size_t width, size_t height,
                            size_t max_encoded_bits_per_sample,
                            const PrefixCode code[4], BitWriter* output) {
-  size_t num_samples = is_single_group ? (width * height) : 0;
-  if (!output->Allocate(100000 + num_samples * max_encoded_bits_per_sample)) {
+  size_t alloc_bits = 0;
+  if (is_single_group) {
+    if (!fjxl_safe_mul(width, height, alloc_bits) ||
+        !fjxl_safe_mul(alloc_bits, max_encoded_bits_per_sample, alloc_bits)) {
+      return false;
+    }
+  }
+  if (!fjxl_safe_add(alloc_bits, size_t{100000}, alloc_bits)) {
+    return false;
+  }
+  if (!output->Allocate(alloc_bits)) {
     return false;
   }
   // No patches, spline or noise.
@@ -3524,7 +3551,13 @@ bool WriteACSection(const unsigned char* rgba, size_t x0, size_t y0, size_t xs,
                     std::array<BitWriter, 4>& output) {
   for (size_t i = 0; i < nb_chans; i++) {
     if (is_single_group && i == 0) continue;
-    if (!output[i].Allocate(xs * ys * bitdepth.MaxEncodedBitsPerSample() + 4)) {
+    size_t ac_bits;
+    if (!fjxl_safe_mul(xs, ys, ac_bits) ||
+        !fjxl_safe_mul(ac_bits, bitdepth.MaxEncodedBitsPerSample(), ac_bits) ||
+        !fjxl_safe_add(ac_bits, size_t{4}, ac_bits)) {
+      return false;
+    }
+    if (!output[i].Allocate(ac_bits)) {
       return false;
     }
   }
@@ -3622,7 +3655,13 @@ bool WriteACSectionPalette(const unsigned char* rgba, size_t x0, size_t y0,
                            const int16_t* lookup, size_t nb_chans,
                            BitWriter& output) {
   if (!is_single_group) {
-    if (!output.Allocate(16 * xs * ys + 4)) return false;
+    size_t pal_bits;
+    if (!fjxl_safe_mul(xs, ys, pal_bits) ||
+        !fjxl_safe_mul(size_t{16}, pal_bits, pal_bits) ||
+        !fjxl_safe_add(pal_bits, size_t{4}, pal_bits)) {
+      return false;
+    }
+    if (!output.Allocate(pal_bits)) return false;
     // Group header for modular image.
     // When the image is single-group, the global modular image is the one
     // that contains the pixel data, and there is no group header.
