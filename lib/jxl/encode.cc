@@ -1746,6 +1746,10 @@ JXL_EXPORT JxlEncoderStatus JxlEncoderSetExtraChannelInfo(
     return JXL_API_ERROR(enc, JXL_ENC_ERR_API_USAGE, "Invalid bit depth");
   }
 
+  if (info->dim_shift > 3) {
+    return JXL_ENC_ERROR;
+  }
+
   jxl::ExtraChannelInfo& channel = enc->metadata.m.extra_channel_info[index];
   channel.type = static_cast<jxl::ExtraChannel>(info->type);
   channel.bit_depth.bits_per_sample = info->bits_per_sample;
