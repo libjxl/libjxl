@@ -486,6 +486,12 @@ Status MetaSqueeze(Image &image, std::vector<SqueezeParams> *parameters) {
     } else {
       offset = image.channel.size();
     }
+    // The shift check below does not limit meta channels, whose shifts are -1.
+    // The default squeeze of 3 + 256 channels stays below this limit.
+    constexpr size_t kMaxSqueezeChannels = 1 << 14;
+    if (image.channel.size() + parameter.num_c > kMaxSqueezeChannels) {
+      return JXL_FAILURE("Too many channels created by squeeze transforms");
+    }
     for (uint32_t c = beginc; c <= endc; c++) {
       if (image.channel[c].hshift > 30 || image.channel[c].vshift > 30) {
         return JXL_FAILURE("Too many squeezes: shift > 30");
