@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>     // memcpy
 #include <hwy/base.h>  // kMaxVectorSize
+#include <limits>
 
 #include "lib/jxl/base/common.h"
 #include "lib/jxl/base/status.h"
@@ -32,33 +33,47 @@ void MemoryManagerDefaultFree(void* opaque, void* address) { free(address); }
 }  // namespace
 
 void* MemoryManagerAlloc(const JxlMemoryManager* memory_manager, size_t size) {
+  if (memory_manager == nullptr || memory_manager->alloc == nullptr) {
+    return nullptr;
+  }
   return memory_manager->alloc(memory_manager->opaque, size);
 }
 
 void MemoryManagerFree(const JxlMemoryManager* memory_manager, void* address) {
+  if (memory_manager == nullptr || memory_manager->free == nullptr) {
+    return;
+  }
   memory_manager->free(memory_manager->opaque, address);
 }
 
 Status MemoryManagerInit(JxlMemoryManager* self,
                          const JxlMemoryManager* memory_manager) {
-  if (memory_manager) {
-    *self = *memory_manager;
-  } else {
-    memset(self, 0, sizeof(*self));
+  if (self == nullptr) {
+    return JXL_FAILURE("MemoryManagerInit: null output pointer");
   }
-  bool is_default_alloc = (self->alloc == nullptr);
-  bool is_default_free = (self->free == nullptr);
+  JxlMemoryManager result;
+  if (memory_manager) {
+    result = *memory_manager;
+  } else {
+    memset(&result, 0, sizeof(result));
+  }
+  bool is_default_alloc = (result.alloc == nullptr);
+  bool is_default_free = (result.free == nullptr);
   if (is_default_alloc != is_default_free) {
     return false;
   }
-  if (is_default_alloc) self->alloc = jxl::MemoryManagerDefaultAlloc;
-  if (is_default_free) self->free = jxl::MemoryManagerDefaultFree;
+  if (is_default_alloc) result.alloc = jxl::MemoryManagerDefaultAlloc;
+  if (is_default_free) result.free = jxl::MemoryManagerDefaultFree;
 
+  *self = result;
   return true;
 }
 
 StatusOr<size_t> BytesPerRow(const size_t xsize, const size_t sizeof_t) {
-  // Special case: we don't allow any ops -> don't need extra padding/
+  if (sizeof_t == 0) {
+    return JXL_FAILURE("Invalid sample size");
+  }
+  // Special case: we don't allow any ops -> don't need extra padding.
   if (xsize == 0) {
     return 0;
   }
@@ -70,10 +85,10 @@ StatusOr<size_t> BytesPerRow(const size_t xsize, const size_t sizeof_t) {
   }
 
   // Allow unaligned accesses starting at the last valid value.
-  // NB: in scalar build `vec_size` is `4` (one `float`); still worth checking.
-  if (vec_size != 0) {
-    // NB: in scalar build when T is "double" we "extra" would be negative.
-    JXL_ENSURE(vec_size >= sizeof_t);
+  // If `sizeof_t >= vec_size` (e.g. scalar build with 8-byte elements), the
+  // last valid value already spans at least one vector, so no extra tail
+  // padding is needed.
+  if (vec_size > sizeof_t) {
     size_t extra = vec_size - sizeof_t;
     if (!SafeAdd(valid_bytes, extra, valid_bytes)) {
       return JXL_FAILURE("Image dimensions are too large");
@@ -99,31 +114,41 @@ StatusOr<size_t> BytesPerRow(const size_t xsize, const size_t sizeof_t) {
     }
   }
 
+  if (bytes_per_row >
+      static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max())) {
+    return JXL_FAILURE("Image row stride exceeds ptrdiff_t limit");
+  }
+
   JXL_DASSERT(bytes_per_row % align == 0);
   return bytes_per_row;
 }
 
 StatusOr<AlignedMemory> AlignedMemory::Create(JxlMemoryManager* memory_manager,
                                               size_t size, size_t pre_padding) {
-  JXL_ENSURE(pre_padding <= memory_manager_internal::kAlias);
+  if (pre_padding > memory_manager_internal::kAlias) {
+    return JXL_FAILURE("Requested pre_padding is too large");
+  }
+  if (memory_manager == nullptr || memory_manager->alloc == nullptr ||
+      memory_manager->free == nullptr) {
+    return JXL_FAILURE("Invalid memory manager");
+  }
   size_t allocation_size;
   if (!SafeAdd<size_t>(size, pre_padding, allocation_size) ||
       !SafeAdd(allocation_size, memory_manager_internal::kAlias,
                allocation_size)) {
     return JXL_FAILURE("Requested allocation is too large");
   }
-  JXL_ENSURE(memory_manager);
   void* allocated =
       memory_manager->alloc(memory_manager->opaque, allocation_size);
   if (allocated == nullptr) {
     return JXL_FAILURE("Allocation failed");
   }
-  return AlignedMemory(memory_manager, allocated, pre_padding);
+  return AlignedMemory(memory_manager, allocated, size, pre_padding);
 }
 
 AlignedMemory::AlignedMemory(JxlMemoryManager* memory_manager, void* allocation,
-                             size_t pre_padding)
-    : allocation_(allocation), memory_manager_(memory_manager) {
+                             size_t size, size_t pre_padding)
+    : allocation_(allocation), memory_manager_(memory_manager), size_(size) {
   // Congruence to `offset` (mod kAlias) reduces cache conflicts and load/store
   // stalls, especially with large allocations that would otherwise have similar
   // alignments.
@@ -146,11 +171,15 @@ AlignedMemory::AlignedMemory(JxlMemoryManager* memory_manager, void* allocation,
   address_ = reinterpret_cast<void*>(aligned_address);  // NOLINT
 }
 
-AlignedMemory::AlignedMemory(AlignedMemory&& other) noexcept {
-  allocation_ = other.allocation_;
-  memory_manager_ = other.memory_manager_;
-  address_ = other.address_;
+AlignedMemory::AlignedMemory(AlignedMemory&& other) noexcept
+    : allocation_(other.allocation_),
+      memory_manager_(other.memory_manager_),
+      address_(other.address_),
+      size_(other.size_) {
+  other.allocation_ = nullptr;
   other.memory_manager_ = nullptr;
+  other.address_ = nullptr;
+  other.size_ = 0;
 }
 
 AlignedMemory& AlignedMemory::operator=(AlignedMemory&& other) noexcept {
@@ -161,12 +190,16 @@ AlignedMemory& AlignedMemory::operator=(AlignedMemory&& other) noexcept {
   allocation_ = other.allocation_;
   memory_manager_ = other.memory_manager_;
   address_ = other.address_;
+  size_ = other.size_;
+  other.allocation_ = nullptr;
   other.memory_manager_ = nullptr;
+  other.address_ = nullptr;
+  other.size_ = 0;
   return *this;
 }
 
 AlignedMemory::~AlignedMemory() {
-  if (memory_manager_ == nullptr) return;
+  if (memory_manager_ == nullptr || allocation_ == nullptr) return;
   memory_manager_->free(memory_manager_->opaque, allocation_);
 }
 

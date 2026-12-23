@@ -16,6 +16,7 @@
 
 #include "lib/jxl/base/common.h"
 #include "lib/jxl/base/compiler_specific.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 
 namespace jxl {
@@ -60,7 +61,9 @@ class MemoryManagerDeleteHelper {
       return;
     }
     address->~T();
-    return memory_manager_->free(memory_manager_->opaque, address);
+    if (memory_manager_ != nullptr && memory_manager_->free != nullptr) {
+      memory_manager_->free(memory_manager_->opaque, address);
+    }
   }
 
  private:
@@ -75,6 +78,10 @@ using MemoryManagerUniquePtr = std::unique_ptr<T, MemoryManagerDeleteHelper>;
 template <typename T, typename... Args>
 JXL_INLINE MemoryManagerUniquePtr<T> MemoryManagerMakeUniquePrivate(
     const JxlMemoryManager* memory_manager, Args&&... args) {
+  if (memory_manager == nullptr || memory_manager->alloc == nullptr) {
+    return MemoryManagerUniquePtr<T>(nullptr,
+                                     MemoryManagerDeleteHelper(memory_manager));
+  }
   T* mem =
       static_cast<T*>(memory_manager->alloc(memory_manager->opaque, sizeof(T)));
   if (!mem) {
@@ -103,7 +110,10 @@ StatusOr<size_t> BytesPerRow(size_t xsize, size_t sizeof_t);
 class AlignedMemory {
  public:
   AlignedMemory()
-      : allocation_(nullptr), memory_manager_(nullptr), address_(nullptr) {}
+      : allocation_(nullptr),
+        memory_manager_(nullptr),
+        address_(nullptr),
+        size_(0) {}
 
   // Copy disallowed.
   AlignedMemory(const AlignedMemory& other) = delete;
@@ -124,6 +134,18 @@ class AlignedMemory {
   T* address() const {
     return reinterpret_cast<T*>(address_);
   }
+
+  size_t size() const noexcept { return size_; }
+
+  Span<uint8_t> bytes() const noexcept {
+    return Span<uint8_t>(address<uint8_t>(), size_);
+  }
+
+  template <typename T>
+  Span<T> as_span() const noexcept {
+    return Span<T>(address<T>(), size_ / sizeof(T));
+  }
+
   JxlMemoryManager* memory_manager() const { return memory_manager_; }
 
   // TODO(eustas): we can offer "actually accessible" size; it is 0-2KiB bigger
@@ -131,12 +153,13 @@ class AlignedMemory {
   //               might be useful for resizeable containers (e.g. PaddedBytes)
 
  private:
-  AlignedMemory(JxlMemoryManager* memory_manager, void* allocation,
+  AlignedMemory(JxlMemoryManager* memory_manager, void* allocation, size_t size,
                 size_t pre_padding);
 
   void* allocation_;
   JxlMemoryManager* memory_manager_;
   void* address_;
+  size_t size_;
 };
 
 template <typename T>
@@ -146,17 +169,28 @@ class AlignedArray {
 
   static StatusOr<AlignedArray> Create(JxlMemoryManager* memory_manager,
                                        size_t size) {
+    static_assert(alignof(T) <= memory_manager_internal::kAlignment,
+                  "Type alignment exceeds AlignedMemory alignment");
+    if (memory_manager == nullptr || memory_manager->alloc == nullptr ||
+        memory_manager->free == nullptr) {
+      return JXL_FAILURE("Invalid memory manager");
+    }
+    if (size == 0) {
+      return AlignedArray<T>();
+    }
     size_t storage_size;
     if (!SafeMul(size, sizeof(T), storage_size)) {
       return JXL_FAILURE("Allocation too large");
     }
     JXL_ASSIGN_OR_RETURN(AlignedMemory storage,
                          AlignedMemory::Create(memory_manager, storage_size));
-    T* items = storage.address<T>();
+    AlignedArray<T> result(std::move(storage), 0);
+    Span<T> items(result.storage_.template address<T>(), size);
     for (size_t i = 0; i < size; ++i) {
-      new (items + i) T();
+      new (&items[i]) T();
+      result.size_ = i + 1;
     }
-    return AlignedArray<T>(std::move(storage), size);
+    return result;
   }
 
   // Copy disallowed.
@@ -164,40 +198,51 @@ class AlignedArray {
   AlignedArray& operator=(const AlignedArray& other) = delete;
 
   // Custom move.
-  AlignedArray(AlignedArray&& other) noexcept {
-    size_ = other.size_;
-    storage_ = std::move(other.storage_);
+  AlignedArray(AlignedArray&& other) noexcept
+      : size_(other.size_), storage_(std::move(other.storage_)) {
     other.size_ = 0;
   }
 
   AlignedArray& operator=(AlignedArray&& other) noexcept {
     if (this == &other) return *this;
+    Destroy();
     size_ = other.size_;
     storage_ = std::move(other.storage_);
     other.size_ = 0;
     return *this;
   }
 
-  ~AlignedArray() {
-    if (!size_) return;
-    T* items = storage_.address<T>();
-    for (size_t i = 0; i < size_; ++i) {
-      items[i].~T();
-    }
+  ~AlignedArray() { Destroy(); }
+
+  size_t size() const noexcept { return size_; }
+
+  Span<T> span() noexcept { return Span<T>(storage_.address<T>(), size_); }
+  Span<const T> span() const noexcept {
+    return Span<const T>(storage_.address<const T>(), size_);
   }
 
   T& operator[](const size_t i) {
     JXL_DASSERT(i < size_);
-    return *(storage_.address<T>() + i);
+    return span()[i];
   }
   const T& operator[](const size_t i) const {
     JXL_DASSERT(i < size_);
-    return *(storage_.address<T>() + i);
+    return span()[i];
   }
 
  private:
   explicit AlignedArray(AlignedMemory&& storage, size_t size)
       : size_(size), storage_(std::move(storage)) {}
+
+  void Destroy() noexcept {
+    if (size_ == 0) return;
+    Span<T> items = span();
+    for (size_t i = size_; i > 0; --i) {
+      items[i - 1].~T();
+    }
+    size_ = 0;
+  }
+
   size_t size_;
   AlignedMemory storage_;
 };

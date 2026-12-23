@@ -11,11 +11,12 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "lib/jxl/base/common.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/memory_manager_internal.h"
 
 #if defined(MEMORY_SANITIZER)
-#include "lib/jxl/base/common.h"
 #include "lib/jxl/base/sanitizers.h"
 #include "lib/jxl/simd_util.h"
 #endif
@@ -41,8 +42,9 @@ void InitializePadding(PlaneBase& plane, const size_t sizeof_t) {
   const size_t initialize_size = RoundUpTo(valid_size, vec_size);
   if (valid_size == initialize_size) return;
 
+  Span<uint8_t> plane_bytes = plane.byte_span();
   for (size_t y = 0; y < ysize; ++y) {
-    uint8_t* JXL_RESTRICT row = plane.bytes() + y * plane.bytes_per_row();
+    const size_t row_offset = y * plane.bytes_per_row();
 #if defined(__clang__) &&                                           \
     ((!defined(__apple_build_version__) && __clang_major__ <= 6) || \
      (defined(__apple_build_version__) &&                           \
@@ -50,9 +52,10 @@ void InitializePadding(PlaneBase& plane, const size_t sizeof_t) {
     // There's a bug in MSAN in clang-6 when handling AVX2 operations. This
     // workaround allows tests to pass on MSAN, although it is slower and
     // prevents MSAN warnings from uninitialized images.
-    std::fill(row, msan::kSanitizerSentinelByte, initialize_size);
+    memset(&plane_bytes[row_offset], msan::kSanitizerSentinelByte,
+           initialize_size);
 #else
-    memset(row + valid_size, msan::kSanitizerSentinelByte,
+    memset(&plane_bytes[row_offset + valid_size], msan::kSanitizerSentinelByte,
            initialize_size - valid_size);
 #endif  // clang6
   }
@@ -75,6 +78,12 @@ Status PlaneBase::Allocate(JxlMemoryManager* memory_manager,
   JXL_ENSURE(bytes_.address<void>() == nullptr);
   JXL_ENSURE(bytes_per_row_ == 0);
 
+  size_t pre_padding_bytes;
+  if (!SafeMul(pre_padding, sizeof_t_, pre_padding_bytes) ||
+      pre_padding_bytes > memory_manager_internal::kAlias) {
+    return JXL_FAILURE("Image pre_padding is too large");
+  }
+
   JXL_ASSIGN_OR_RETURN(bytes_per_row_, BytesPerRow(xsize_, sizeof_t_));
 
   // Dimensions can be zero, e.g. for lazily-allocated images. Only allocate
@@ -88,9 +97,9 @@ Status PlaneBase::Allocate(JxlMemoryManager* memory_manager,
     return JXL_FAILURE("Image dimensions are too large");
   }
 
-  JXL_ASSIGN_OR_RETURN(bytes_,
-                       AlignedMemory::Create(memory_manager, total_bytes,
-                                             pre_padding * sizeof_t_));
+  JXL_ASSIGN_OR_RETURN(
+      bytes_,
+      AlignedMemory::Create(memory_manager, total_bytes, pre_padding_bytes));
 
   InitializePadding(*this, sizeof_t_);
 
@@ -104,6 +113,7 @@ void PlaneBase::Swap(PlaneBase& other) {
   std::swap(orig_ysize_, other.orig_ysize_);
   std::swap(bytes_per_row_, other.bytes_per_row_);
   std::swap(bytes_, other.bytes_);
+  std::swap(sizeof_t_, other.sizeof_t_);
 }
 
 }  // namespace detail
