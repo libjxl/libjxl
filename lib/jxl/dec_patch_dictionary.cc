@@ -53,15 +53,23 @@ Status PatchDictionary::Decode(JxlMemoryManager* memory_manager, BitReader* br,
   size_t num_ref_patch = read_num(kNumRefPatchContext);
   // Limit max memory usage of patches to about 66 bytes per pixel (assuming 8
   // bytes per size_t)
-  const size_t num_pixels = xsize * ysize;
+  size_t num_pixels;
+  if (!SafeMul(xsize, ysize, num_pixels)) {
+    return JXL_FAILURE("Image dimensions are too large");
+  }
   const size_t max_ref_patches = 1024 + num_pixels / 4;
   const size_t max_patches = max_ref_patches * 4;
   const size_t max_blending_infos = max_patches * 4;
+  size_t max_total_area;
+  if (!SafeMul(num_pixels, 8, max_total_area)) {
+    return JXL_FAILURE("Image dimensions are too large");
+  }
   if (num_ref_patch > max_ref_patches) {
     return JXL_FAILURE("Too many patches in dictionary");
   }
 
   size_t total_patches = 0;
+  size_t total_area = 0;
   size_t next_size = 1;
 
   for (size_t id = 0; id < num_ref_patch; id++) {
@@ -98,6 +106,16 @@ Status PatchDictionary::Decode(JxlMemoryManager* memory_manager, BitReader* br,
     total_patches += id_count;
     if (total_patches > max_patches) {
       return JXL_FAILURE("Too many patches in dictionary");
+    }
+    size_t patch_area;
+    size_t patch_area_by_count;
+    if (!SafeMul(ref_pos.xsize, ref_pos.ysize, patch_area) ||
+        !SafeMul(patch_area, id_count, patch_area_by_count) ||
+        !SafeAdd(total_area, patch_area_by_count, total_area)) {
+      return JXL_FAILURE("Too large total patch area");
+    }
+    if (total_area > max_total_area) {
+      return JXL_FAILURE("Too large total patch area");
     }
     if (next_size < total_patches) {
       next_size *= 2;

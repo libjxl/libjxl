@@ -76,6 +76,42 @@ TEST(PatchDictionaryTest, GrayscaleVarDCT) {
   EXPECT_LE(ButteraugliDistance(ppf, ppf2), 1.1);
 }
 
+TEST(PatchDictionaryTest, TotalPatchAreaLimit) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  ImageMetadata metadata;
+  std::array<ReferenceFrame, 4> refs;
+  for (ReferenceFrame& ref : refs) {
+    ref.frame = jxl::make_unique<ImageBundle>(memory_manager, &metadata);
+  }
+  JXL_TEST_ASSIGN_OR_DIE(Image3F color, Image3F::Create(memory_manager, 8, 8));
+  FillImage(1.0f, &color);
+  ASSERT_TRUE(
+      refs[0].frame->SetFromImage(std::move(color), ColorEncoding::SRGB()));
+  refs[0].ib_is_in_xyb = true;
+
+  // Each patch covers the whole frame; the limit is 8 times the frame area.
+  for (size_t count : {8, 9}) {
+    PatchDictionary pdic(memory_manager);
+    PatchDictionaryEncoder::SetPositions(
+        &pdic, std::vector<PatchPosition>(count, {0, 0, 0}), {{0, 0, 0, 8, 8}},
+        std::vector<PatchBlending>(count, {PatchBlendMode::kAdd, 0, false}), 1);
+    BitWriter writer(memory_manager);
+    ASSERT_TRUE(PatchDictionaryEncoder::Encode(pdic, &writer,
+                                               LayerType::Dictionary, nullptr));
+    writer.ZeroPadToByte();
+    BitReader reader(writer.GetSpan());
+
+    PatchDictionary decoded(memory_manager);
+    decoded.SetShared(&refs);
+    bool uses_extra_channels = false;
+    const bool ok = static_cast<bool>(
+        decoded.Decode(memory_manager, &reader, 8, 8, 0, &uses_extra_channels));
+    // The reader must be closed even if decoding fails.
+    EXPECT_TRUE(reader.Close());
+    EXPECT_EQ(ok, count == 8);
+  }
+}
+
 // The dictionary object is reused across frames: decoding a frame's patches
 // must not keep the blend modes of a previous frame's patches.
 TEST(PatchDictionaryTest, DecodeReplacesPreviousFrameBlendModes) {
