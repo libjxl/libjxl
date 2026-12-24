@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1746,8 +1747,15 @@ JXL_EXPORT JxlEncoderStatus JxlEncoderSetExtraChannelInfo(
     return JXL_API_ERROR(enc, JXL_ENC_ERR_API_USAGE, "Invalid bit depth");
   }
 
+  int channel_type;
+  std::memcpy(&channel_type, &info->type, sizeof(channel_type));
+  if (channel_type < JXL_CHANNEL_ALPHA ||
+      channel_type > JXL_CHANNEL_OPTIONAL) {
+    return JXL_API_ERROR(enc, JXL_ENC_ERR_API_USAGE,
+                         "Invalid value for the type of extra channel");
+  }
   jxl::ExtraChannelInfo& channel = enc->metadata.m.extra_channel_info[index];
-  channel.type = static_cast<jxl::ExtraChannel>(info->type);
+  channel.type = static_cast<jxl::ExtraChannel>(channel_type);
   channel.bit_depth.bits_per_sample = info->bits_per_sample;
   enc->metadata.m.modular_16_bit_buffer_sufficient &=
       info->bits_per_sample <= 12;
@@ -1822,7 +1830,7 @@ JxlEncoderStatus JxlEncoderSetFrameLossless(
 
 JxlEncoderStatus JxlEncoderSetFrameDistance(
     JxlEncoderFrameSettings* frame_settings, float distance) {
-  if (distance < 0.f || distance > 25.f) {
+  if (!std::isfinite(distance) || distance < 0.f || distance > 25.f) {
     return JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_API_USAGE,
                          "Distance has to be in [0.0..25.0] (corresponding to "
                          "quality in [0.0..100.0])");
@@ -1843,7 +1851,8 @@ JxlEncoderStatus JxlEncoderSetExtraChannelDistance(
     return JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_API_USAGE,
                          "Invalid value for the index of extra channel");
   }
-  if (distance != -1.f && (distance < 0.f || distance > 25.f)) {
+  if (distance != -1.f &&
+      (!std::isfinite(distance) || distance < 0.f || distance > 25.f)) {
     return JXL_API_ERROR(
         frame_settings->enc, JXL_ENC_ERR_API_USAGE,
         "Distance has to be -1 or in [0.0..25.0] (corresponding to "
@@ -2974,19 +2983,37 @@ JxlEncoderStatus JxlEncoderProcessOutput(JxlEncoder* enc, uint8_t** next_out,
   return JxlErrorOrStatus::Success();
 }
 
+static bool CheckValidBlendInfo(const JxlBlendInfo* blend_info,
+                                size_t num_extra_channels,
+                                const char** error_message) {
+  int blendmode;
+  std::memcpy(&blendmode, &blend_info->blendmode, sizeof(blendmode));
+  if (blendmode < JXL_BLEND_REPLACE || blendmode > JXL_BLEND_MUL) {
+    *error_message = "invalid blend mode";
+    return false;
+  }
+  if (blend_info->source > 3) {
+    *error_message = "invalid blending source index";
+    return false;
+  }
+  // If there are no extra channels, it is ok for the value to be 0.
+  if (blend_info->alpha != 0 && blend_info->alpha >= num_extra_channels) {
+    *error_message = "alpha blend channel index out of bounds";
+    return false;
+  }
+  return true;
+}
+
 JxlEncoderStatus JxlEncoderSetFrameHeader(
     JxlEncoderFrameSettings* frame_settings,
     const JxlFrameHeader* frame_header) {
-  if (frame_header->layer_info.blend_info.source > 3) {
-    return JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_API_USAGE,
-                         "invalid blending source index");
-  }
-  // If there are no extra channels, it's ok for the value to be 0.
-  if (frame_header->layer_info.blend_info.alpha != 0 &&
-      frame_header->layer_info.blend_info.alpha >=
-          frame_settings->enc->metadata.m.extra_channel_info.size()) {
-    return JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_API_USAGE,
-                         "alpha blend channel index out of bounds");
+  const char* error_message;
+  if (!CheckValidBlendInfo(
+          &frame_header->layer_info.blend_info,
+          frame_settings->enc->metadata.m.extra_channel_info.size(),
+          &error_message)) {
+    return JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_API_USAGE, "%s",
+                         error_message);
   }
 
   frame_settings->values.header = *frame_header;
@@ -3003,6 +3030,13 @@ JxlEncoderStatus JxlEncoderSetExtraChannelBlendInfo(
   if (index >= frame_settings->enc->metadata.m.num_extra_channels) {
     return JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_API_USAGE,
                          "Invalid value for the index of extra channel");
+  }
+  const char* error_message;
+  if (!CheckValidBlendInfo(blend_info,
+                           frame_settings->enc->metadata.m.num_extra_channels,
+                           &error_message)) {
+    return JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_API_USAGE, "%s",
+                         error_message);
   }
 
   if (frame_settings->values.extra_channel_blend_info.size() !=
