@@ -8,6 +8,7 @@
 set(JPEGXL_INTERNAL_BASE_SOURCES
   jxl/base/arch_macros.h
   jxl/base/bits.h
+  jxl/base/byte_cursor.h
   jxl/base/byte_order.h
   jxl/base/c_callback_support.h
   jxl/base/common.h
@@ -497,6 +498,7 @@ set(JPEGXL_INTERNAL_TESTS
   jxl/alpha_test.cc
   jxl/ans_common_test.cc
   jxl/ans_test.cc
+  jxl/base/exif_test.cc
   jxl/base/span_test.cc
   jxl/bit_reader_test.cc
   jxl/bits_test.cc
