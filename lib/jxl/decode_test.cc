@@ -2141,6 +2141,88 @@ TEST(DecodeTest, PixelTestOpaqueSrgbLossyNoise) {
   }
 }
 
+// Streaming decode must not change the frame index used for noise synthesis
+// when the TOC is split across input chunks.
+TEST(DecodeTest, NoiseStreamingMatchesOneShot) {
+  const size_t xsize = 64;
+  const size_t ysize = 64;
+  std::vector<uint8_t> pixels =
+      jxl::test::GetSomeTestImage(xsize, ysize, 3, 0);
+  jxl::TestCodestreamParams params;
+  params.cparams.noise = jxl::Override::kOn;
+  // Use a manual noise LUT so the noise flag is kept even for this smooth
+  // test image at the default distance.
+  params.cparams.manual_noise.assign(8, 0.05f);
+  std::vector<uint8_t> compressed = jxl::CreateTestJXLCodestream(
+      jxl::Bytes(pixels.data(), pixels.size()), xsize, ysize, 3, params);
+  JxlPixelFormat format = {3, JXL_TYPE_UINT8, JXL_LITTLE_ENDIAN, 0};
+
+  std::vector<uint8_t> expected = jxl::DecodeWithAPI(
+      jxl::Bytes(compressed.data(), compressed.size()), format,
+      /*use_callback=*/false, /*set_buffer_early=*/true,
+      /*use_resizable_runner=*/false, /*require_boxes=*/false,
+      /*expect_success=*/true);
+  ASSERT_FALSE(expected.empty());
+
+  for (size_t increment : {size_t{1}, size_t{7}, size_t{113}}) {
+    JxlDecoder* dec = JxlDecoderCreate(nullptr);
+    ASSERT_NE(dec, nullptr);
+    EXPECT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSubscribeEvents(
+                  dec, JXL_DEC_BASIC_INFO | JXL_DEC_FULL_IMAGE));
+
+    const uint8_t* next_in = compressed.data();
+    size_t avail_in = 0;
+    size_t total_size = 0;
+    bool seen_basic_info = false;
+    bool seen_full_image = false;
+    bool done = false;
+    std::vector<uint8_t> actual;
+
+    for (;;) {
+      EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetInput(dec, next_in, avail_in));
+      JxlDecoderStatus status = JxlDecoderProcessInput(dec);
+      size_t remaining = JxlDecoderReleaseInput(dec);
+      EXPECT_LE(remaining, avail_in);
+      next_in += avail_in - remaining;
+      avail_in = remaining;
+
+      if (status == JXL_DEC_NEED_MORE_INPUT) {
+        ASSERT_LT(total_size, compressed.size());
+        size_t step = std::min(increment, compressed.size() - total_size);
+        total_size += step;
+        avail_in += step;
+      } else if (status == JXL_DEC_BASIC_INFO) {
+        EXPECT_FALSE(seen_basic_info);
+        seen_basic_info = true;
+      } else if (status == JXL_DEC_NEED_IMAGE_OUT_BUFFER) {
+        size_t buffer_size = 0;
+        EXPECT_EQ(JXL_DEC_SUCCESS,
+                  JxlDecoderImageOutBufferSize(dec, &format, &buffer_size));
+        actual.resize(buffer_size);
+        EXPECT_EQ(JXL_DEC_SUCCESS,
+                  JxlDecoderSetImageOutBuffer(dec, &format, actual.data(),
+                                              actual.size()));
+      } else if (status == JXL_DEC_FULL_IMAGE) {
+        EXPECT_FALSE(seen_full_image);
+        seen_full_image = true;
+      } else if (status == JXL_DEC_SUCCESS) {
+        done = true;
+        break;
+      } else {
+        FAIL() << "Unexpected status " << status;
+        break;
+      }
+    }
+
+    EXPECT_TRUE(seen_basic_info);
+    EXPECT_TRUE(seen_full_image);
+    EXPECT_TRUE(done);
+    EXPECT_EQ(expected, actual) << "chunk increment " << increment;
+    JxlDecoderDestroy(dec);
+  }
+}
+
 TEST(DecodeTest, ProcessEmptyInputWithBoxes) {
   size_t xsize = 123;
   size_t ysize = 77;

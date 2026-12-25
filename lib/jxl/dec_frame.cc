@@ -157,16 +157,6 @@ Status FrameDecoder::InitFrame(BitReader* JXL_RESTRICT br, ImageBundle* decoded,
 
   decoded->duration = frame_header_.animation_frame.duration;
 
-  if (!frame_header_.nonserialized_is_preview &&
-      (frame_header_.is_last || frame_header_.animation_frame.duration > 0) &&
-      (frame_header_.frame_type == kRegularFrame ||
-       frame_header_.frame_type == kSkipProgressive)) {
-    ++dec_state_->visible_frame_index;
-    dec_state_->nonvisible_frame_index = 0;
-  } else {
-    ++dec_state_->nonvisible_frame_index;
-  }
-
   // Read TOC.
   const size_t toc_entries =
       NumTocEntries(num_groups, frame_dim_.num_dc_groups, num_passes);
@@ -201,6 +191,18 @@ Status FrameDecoder::InitFrame(BitReader* JXL_RESTRICT br, ImageBundle* decoded,
   // Overflow check.
   if (group_codes_begin + section_sizes_sum_ < group_codes_begin) {
     return JXL_FAILURE("Invalid group codes");
+  }
+
+  // Update the frame indices only after the TOC has been read and validated,
+  // because a partial read can be retried from the start of InitFrame().
+  if (!frame_header_.nonserialized_is_preview &&
+      (frame_header_.is_last || frame_header_.animation_frame.duration > 0) &&
+      (frame_header_.frame_type == kRegularFrame ||
+       frame_header_.frame_type == kSkipProgressive)) {
+    ++dec_state_->visible_frame_index;
+    dec_state_->nonvisible_frame_index = 0;
+  } else {
+    ++dec_state_->nonvisible_frame_index;
   }
   return true;
 }
