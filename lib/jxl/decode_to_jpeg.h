@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/common.h"  // JPEGXL_ENABLE_TRANSCODE_JPEG
 #include "lib/jxl/image_bundle.h"
@@ -45,6 +46,7 @@ class JxlToJpegDecoder {
   // Sets the output buffer used when producing JPEG output.
   JxlDecoderStatus SetOutputBuffer(uint8_t* data, size_t size) {
     if (next_out_) return JXL_DEC_ERROR;
+    if (data == nullptr && size > 0) return JXL_DEC_ERROR;
     next_out_ = data;
     avail_size_ = size;
     return JXL_DEC_SUCCESS;
@@ -77,11 +79,8 @@ class JxlToJpegDecoder {
     // A new box implies that we clear the buffer.
     buffer_.clear();
     inside_box_ = true;
-    if (box_until_eof) {
-      box_until_eof_ = true;
-    } else {
-      box_size_ = contents_size;
-    }
+    box_until_eof_ = box_until_eof;
+    box_size_ = box_until_eof ? 0 : contents_size;
   }
 
   // Consumes data from next_in/avail_in to reconstruct JPEG data.
@@ -136,25 +135,24 @@ class JxlToJpegDecoder {
 
   JxlDecoderStatus WriteOutput(const jpeg::JPEGData& jpeg_data) {
     // Copy JPEG bytestream if desired.
-    uint8_t* tmp_next_out = next_out_;
-    size_t tmp_avail_size = avail_size_;
-    auto write = [&tmp_next_out, &tmp_avail_size](const uint8_t* buf,
-                                                  size_t len) {
-      size_t to_write = std::min<size_t>(tmp_avail_size, len);
-      if (to_write != 0) memcpy(tmp_next_out, buf, to_write);
-      tmp_next_out += to_write;
-      tmp_avail_size -= to_write;
+    Span<uint8_t> out(next_out_, avail_size_);
+    auto write = [&out](const uint8_t* buf, size_t len) -> size_t {
+      size_t to_write = std::min<size_t>(out.size(), len);
+      if (to_write != 0) {
+        memcpy(out.data(), buf, to_write);
+        if (!out.remove_prefix(to_write)) return 0;
+      }
       return to_write;
     };
     Status write_result = jpeg::WriteJpeg(jpeg_data, write);
     if (!write_result) {
-      if (tmp_avail_size == 0) {
+      if (out.empty()) {
         return JXL_DEC_JPEG_NEED_MORE_OUTPUT;
       }
       return JXL_DEC_ERROR;
     }
-    next_out_ = tmp_next_out;
-    avail_size_ = tmp_avail_size;
+    next_out_ = out.data();
+    avail_size_ = out.size();
     return JXL_DEC_SUCCESS;
   }
 
@@ -210,12 +208,12 @@ class JxlToJpegDecoder {
     return 0;
   }
   static size_t NumXmpMarkers(const jpeg::JPEGData& /*jpeg_data*/) { return 0; }
-  static size_t ExifBoxContentSize(const jpeg::JPEGData& /*jpeg_data*/,
-                                   size_t* /*size*/) {
+  static JxlDecoderStatus ExifBoxContentSize(
+      const jpeg::JPEGData& /*jpeg_data*/, size_t* /*size*/) {
     return JXL_DEC_ERROR;
   }
-  static size_t XmlBoxContentSize(const jpeg::JPEGData& /*jpeg_data*/,
-                                  size_t* /*size*/) {
+  static JxlDecoderStatus XmlBoxContentSize(const jpeg::JPEGData& /*jpeg_data*/,
+                                            size_t* /*size*/) {
     return JXL_DEC_ERROR;
   }
   static JxlDecoderStatus SetExif(const uint8_t* /*data*/, size_t /*size*/,

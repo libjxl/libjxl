@@ -23,6 +23,79 @@ namespace jxl {
 
 #if JPEGXL_ENABLE_TRANSCODE_JPEG
 
+namespace {
+
+void CopySpan(Bytes src, Span<uint8_t> dst) {
+  JXL_DASSERT(src.size() == dst.size());
+  if (!src.empty()) {
+    memcpy(dst.data(), src.data(), src.size());
+  }
+}
+
+Status AdvanceInput(Bytes input, size_t count, const uint8_t** next_in,
+                    size_t* avail_in, Bytes* consumed) {
+  if (count == 0) {
+    *consumed = Bytes();
+    return true;
+  }
+  JXL_ASSIGN_OR_RETURN(*consumed, input.subspan(0, count));
+  JXL_ASSIGN_OR_RETURN(Bytes remaining, input.subspan(count));
+  *next_in = remaining.data();
+  *avail_in = remaining.size();
+  return true;
+}
+
+Status SetMetadataMarker(Bytes tag, Bytes payload, uint8_t marker_byte,
+                         jpeg::AppMarkerType marker_type,
+                         jpeg::JPEGData* jpeg_data) {
+  if (jpeg_data == nullptr ||
+      jpeg_data->app_data.size() != jpeg_data->app_marker_type.size()) {
+    return JXL_FAILURE("Invalid JPEGData for metadata marker");
+  }
+  const size_t header_size = 3 + tag.size();
+  for (size_t i = 0; i < jpeg_data->app_data.size(); ++i) {
+    if (jpeg_data->app_marker_type[i] == marker_type) {
+      Span<uint8_t> app(jpeg_data->app_data[i].data(),
+                        jpeg_data->app_data[i].size());
+      if (app.size() < header_size ||
+          app.size() - header_size != payload.size()) {
+        return JXL_FAILURE("Metadata size does not match APP marker");
+      }
+      JXL_ASSIGN_OR_RETURN(Span<uint8_t> tag_dst, app.subspan(3, tag.size()));
+      JXL_ASSIGN_OR_RETURN(Span<uint8_t> payload_dst,
+                           app.subspan(header_size, payload.size()));
+      app[0] = marker_byte;
+      // The second and third byte are already filled in correctly.
+      CopySpan(tag, tag_dst);
+      CopySpan(payload, payload_dst);
+      return true;
+    }
+  }
+  return JXL_FAILURE("Metadata APP marker not found");
+}
+
+Status SetExifImpl(const uint8_t* data, size_t size,
+                   jpeg::JPEGData* jpeg_data) {
+  if (data == nullptr && size > 0) {
+    return JXL_FAILURE("Null Exif data with non-zero size");
+  }
+  // The first 4 bytes are the TIFF header from the box contents, and are not
+  // included in the JPEG.
+  JXL_ASSIGN_OR_RETURN(Bytes payload, Bytes(data, size).subspan(4));
+  return SetMetadataMarker(Bytes(jpeg::kExifTag), payload, jpeg::kApp1,
+                           jpeg::AppMarkerType::kExif, jpeg_data);
+}
+
+Status SetXmpImpl(const uint8_t* data, size_t size, jpeg::JPEGData* jpeg_data) {
+  if (data == nullptr && size > 0) {
+    return JXL_FAILURE("Null XMP data with non-zero size");
+  }
+  return SetMetadataMarker(Bytes(jpeg::kXMPTag), Bytes(data, size), jpeg::kApp1,
+                           jpeg::AppMarkerType::kXMP, jpeg_data);
+}
+
+}  // namespace
+
 JxlDecoderStatus JxlToJpegDecoder::Process(const uint8_t** next_in,
                                            size_t* avail_in) {
   if (!inside_box_) {
@@ -31,25 +104,33 @@ JxlDecoderStatus JxlToJpegDecoder::Process(const uint8_t** next_in,
         "box");
     return JXL_DEC_ERROR;
   }
-  Span<const uint8_t> to_decode;
+  if (next_in == nullptr || avail_in == nullptr ||
+      (*next_in == nullptr && *avail_in > 0)) {
+    return JXL_DEC_ERROR;
+  }
+  Bytes input(*next_in, *avail_in);
+  Bytes to_decode;
   if (box_until_eof_) {
     // Until EOF means consume all data.
-    to_decode = Bytes(*next_in, *avail_in);
-    *next_in += *avail_in;
-    *avail_in = 0;
+    if (!AdvanceInput(input, input.size(), next_in, avail_in, &to_decode)) {
+      return JXL_DEC_ERROR;
+    }
   } else {
+    if (buffer_.size() > box_size_) {
+      JXL_WARNING("JPEG reconstruction buffer exceeds expected box size");
+      return JXL_DEC_ERROR;
+    }
     // Defined size means consume min(available, needed).
     size_t avail_recon_in =
-        std::min<size_t>(*avail_in, box_size_ - buffer_.size());
-    to_decode = Bytes(*next_in, avail_recon_in);
-    *next_in += avail_recon_in;
-    *avail_in -= avail_recon_in;
+        std::min<size_t>(input.size(), box_size_ - buffer_.size());
+    if (!AdvanceInput(input, avail_recon_in, next_in, avail_in, &to_decode)) {
+      return JXL_DEC_ERROR;
+    }
   }
   bool old_data_exists = !buffer_.empty();
   if (old_data_exists) {
     // Append incoming data to buffer if we already had data in the buffer.
-    buffer_.insert(buffer_.end(), to_decode.data(),
-                   to_decode.data() + to_decode.size());
+    to_decode.AppendTo(buffer_);
     to_decode = Bytes(buffer_.data(), buffer_.size());
   }
   if (!box_until_eof_ && to_decode.size() > box_size_) {
@@ -71,8 +152,7 @@ JxlDecoderStatus JxlToJpegDecoder::Process(const uint8_t** next_in,
       // Unsuccessful decoding and undefined size, assume incomplete data. Copy
       // the data if we haven't already.
       if (!old_data_exists) {
-        buffer_.insert(buffer_.end(), to_decode.data(),
-                       to_decode.data() + to_decode.size());
+        to_decode.AppendTo(buffer_);
       }
     } else {
       // Unsuccessful decoding of correct amount of data, assume error.
@@ -81,16 +161,17 @@ JxlDecoderStatus JxlToJpegDecoder::Process(const uint8_t** next_in,
   } else {
     // Not enough data, copy the data if we haven't already.
     if (!old_data_exists) {
-      buffer_.insert(buffer_.end(), to_decode.data(),
-                     to_decode.data() + to_decode.size());
+      to_decode.AppendTo(buffer_);
     }
   }
   return JXL_DEC_NEED_MORE_INPUT;
 }
 
 size_t JxlToJpegDecoder::NumExifMarkers(const jpeg::JPEGData& jpeg_data) {
+  const size_t n =
+      std::min(jpeg_data.app_data.size(), jpeg_data.app_marker_type.size());
   size_t num = 0;
-  for (size_t i = 0; i < jpeg_data.app_data.size(); ++i) {
+  for (size_t i = 0; i < n; ++i) {
     if (jpeg_data.app_marker_type[i] == jxl::jpeg::AppMarkerType::kExif) {
       num++;
     }
@@ -99,8 +180,10 @@ size_t JxlToJpegDecoder::NumExifMarkers(const jpeg::JPEGData& jpeg_data) {
 }
 
 size_t JxlToJpegDecoder::NumXmpMarkers(const jpeg::JPEGData& jpeg_data) {
+  const size_t n =
+      std::min(jpeg_data.app_data.size(), jpeg_data.app_marker_type.size());
   size_t num = 0;
-  for (size_t i = 0; i < jpeg_data.app_data.size(); ++i) {
+  for (size_t i = 0; i < n; ++i) {
     if (jpeg_data.app_marker_type[i] == jxl::jpeg::AppMarkerType::kXMP) {
       num++;
     }
@@ -110,6 +193,10 @@ size_t JxlToJpegDecoder::NumXmpMarkers(const jpeg::JPEGData& jpeg_data) {
 
 JxlDecoderStatus JxlToJpegDecoder::ExifBoxContentSize(
     const jpeg::JPEGData& jpeg_data, size_t* size) {
+  if (size == nullptr ||
+      jpeg_data.app_data.size() != jpeg_data.app_marker_type.size()) {
+    return JXL_DEC_ERROR;
+  }
   for (size_t i = 0; i < jpeg_data.app_data.size(); ++i) {
     if (jpeg_data.app_marker_type[i] == jxl::jpeg::AppMarkerType::kExif) {
       if (jpeg_data.app_data[i].size() < 3 + sizeof(jpeg::kExifTag)) {
@@ -127,6 +214,10 @@ JxlDecoderStatus JxlToJpegDecoder::ExifBoxContentSize(
 
 JxlDecoderStatus JxlToJpegDecoder::XmlBoxContentSize(
     const jpeg::JPEGData& jpeg_data, size_t* size) {
+  if (size == nullptr ||
+      jpeg_data.app_data.size() != jpeg_data.app_marker_type.size()) {
+    return JXL_DEC_ERROR;
+  }
   for (size_t i = 0; i < jpeg_data.app_data.size(); ++i) {
     if (jpeg_data.app_marker_type[i] == jxl::jpeg::AppMarkerType::kXMP) {
       if (jpeg_data.app_data[i].size() < 3 + sizeof(jpeg::kXMPTag)) {
@@ -142,42 +233,12 @@ JxlDecoderStatus JxlToJpegDecoder::XmlBoxContentSize(
 
 JxlDecoderStatus JxlToJpegDecoder::SetExif(const uint8_t* data, size_t size,
                                            jpeg::JPEGData* jpeg_data) {
-  for (size_t i = 0; i < jpeg_data->app_data.size(); ++i) {
-    if (jpeg_data->app_marker_type[i] == jxl::jpeg::AppMarkerType::kExif) {
-      if (jpeg_data->app_data[i].size() !=
-          size + 3 + sizeof(jpeg::kExifTag) - 4)
-        return JXL_DEC_ERROR;
-      // The first 9 bytes are used for JPEG marker header.
-      jpeg_data->app_data[i][0] = 0xE1;
-      // The second and third byte are already filled in correctly
-      memcpy(jpeg_data->app_data[i].data() + 3, jpeg::kExifTag,
-             sizeof(jpeg::kExifTag));
-      // The first 4 bytes are the TIFF header from the box contents, and are
-      // not included in the JPEG
-      memcpy(jpeg_data->app_data[i].data() + 3 + sizeof(jpeg::kExifTag),
-             data + 4, size - 4);
-      return JXL_DEC_SUCCESS;
-    }
-  }
-  return JXL_DEC_ERROR;
+  return SetExifImpl(data, size, jpeg_data) ? JXL_DEC_SUCCESS : JXL_DEC_ERROR;
 }
+
 JxlDecoderStatus JxlToJpegDecoder::SetXmp(const uint8_t* data, size_t size,
                                           jpeg::JPEGData* jpeg_data) {
-  for (size_t i = 0; i < jpeg_data->app_data.size(); ++i) {
-    if (jpeg_data->app_marker_type[i] == jxl::jpeg::AppMarkerType::kXMP) {
-      if (jpeg_data->app_data[i].size() != size + 3 + sizeof(jpeg::kXMPTag))
-        return JXL_DEC_ERROR;
-      // The first 9 bytes are used for JPEG marker header.
-      jpeg_data->app_data[i][0] = 0xE1;
-      // The second and third byte are already filled in correctly
-      memcpy(jpeg_data->app_data[i].data() + 3, jpeg::kXMPTag,
-             sizeof(jpeg::kXMPTag));
-      memcpy(jpeg_data->app_data[i].data() + 3 + sizeof(jpeg::kXMPTag), data,
-             size);
-      return JXL_DEC_SUCCESS;
-    }
-  }
-  return JXL_DEC_ERROR;
+  return SetXmpImpl(data, size, jpeg_data) ? JXL_DEC_SUCCESS : JXL_DEC_ERROR;
 }
 
 #endif  // JPEGXL_ENABLE_TRANSCODE_JPEG
