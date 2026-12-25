@@ -414,9 +414,11 @@ Status FwdPaletteIteration(Image &input, uint32_t begin_c, uint32_t end_c,
 
   if (lossy) {
     for (uint32_t i = 0; i < nb_deltas; i++) {
-      for (size_t c = 0; c < 3; c++) {
+      // Deltas are only searched over the first 3 channels; channels beyond
+      // that get a zero delta instead of uninitialized plane memory.
+      for (size_t c = 0; c < nb; c++) {
         p_palette[c * onerow + i] =
-            palette_iteration_data.frequent_deltas[c][i];
+            c < 3 ? palette_iteration_data.frequent_deltas[c][i] : 0;
       }
     }
   }

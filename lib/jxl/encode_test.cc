@@ -2739,3 +2739,111 @@ TEST(EncodeTest, LossyVarDCTExtremeFloat32Test) {
                        lossless_pos, /*lossless=*/true, /*patches=*/1,
                        /*effort=*/7));
 }
+
+namespace {
+
+// Fills every allocation with a fixed byte, so encoder output that depends on
+// uninitialized memory differs between two runs with different fill bytes.
+struct FillingAllocator {
+  explicit FillingAllocator(uint8_t fill) : fill(fill) {
+    mm.opaque = this;
+    mm.alloc = [](void* opaque, size_t size) -> void* {
+      void* p = malloc(size);
+      if (p) memset(p, static_cast<FillingAllocator*>(opaque)->fill, size);
+      return p;
+    };
+    mm.free = [](void* /*opaque*/, void* address) { free(address); };
+  }
+  uint8_t fill;
+  JxlMemoryManager mm;
+};
+
+std::vector<uint8_t> EncodeLossyPaletteWithExtraChannels(JxlMemoryManager* mm) {
+  constexpr uint32_t kSize = 128;
+  constexpr uint32_t kNumExtra = 2;
+  std::vector<uint8_t> rgb(kSize * kSize * 3);
+  std::vector<uint8_t> extra(kSize * kSize);
+  uint32_t seed = 7;
+  auto rnd = [&seed]() {
+    seed = seed * 1103515245 + 12345;
+    return seed >> 16;
+  };
+  for (size_t i = 0; i < kSize * kSize; i++) {
+    size_t base = (i % kSize) + (i / kSize);
+    rgb[i * 3 + 0] = base & 255;
+    rgb[i * 3 + 1] = (base * 3 + rnd() % 3) & 255;
+    rgb[i * 3 + 2] = (base * 5 + rnd() % 3) & 255;
+    extra[i] = (i * 13) & 255;
+  }
+
+  JxlEncoderPtr enc = JxlEncoderMake(mm);
+  EXPECT_NE(nullptr, enc.get());
+  JxlBasicInfo basic_info;
+  JxlEncoderInitBasicInfo(&basic_info);
+  basic_info.xsize = kSize;
+  basic_info.ysize = kSize;
+  basic_info.bits_per_sample = 8;
+  basic_info.uses_original_profile = JXL_TRUE;
+  basic_info.num_extra_channels = kNumExtra;
+  basic_info.alpha_bits = 8;
+  EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetBasicInfo(enc.get(), &basic_info));
+  for (uint32_t ec = 0; ec < kNumExtra; ec++) {
+    JxlExtraChannelInfo info;
+    JxlEncoderInitExtraChannelInfo(
+        ec == 0 ? JXL_CHANNEL_ALPHA : JXL_CHANNEL_DEPTH, &info);
+    info.bits_per_sample = 8;
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderSetExtraChannelInfo(enc.get(), ec, &info));
+  }
+  JxlColorEncoding color_encoding;
+  JxlColorEncodingSetToSRGB(&color_encoding, /*is_gray=*/JXL_FALSE);
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderSetColorEncoding(enc.get(), &color_encoding));
+
+  JxlEncoderFrameSettings* frame_settings =
+      JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderSetFrameLossless(frame_settings, JXL_TRUE));
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderFrameSettingsSetOption(frame_settings,
+                                             JXL_ENC_FRAME_SETTING_EFFORT, 7));
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderFrameSettingsSetOption(
+                frame_settings, JXL_ENC_FRAME_SETTING_LOSSY_PALETTE, 1));
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderFrameSettingsSetOption(
+                frame_settings, JXL_ENC_FRAME_SETTING_PALETTE_COLORS, 1024));
+
+  JxlPixelFormat rgb_format = {3, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
+  JxlPixelFormat extra_format = {1, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderAddImageFrame(frame_settings, &rgb_format, rgb.data(),
+                                    rgb.size()));
+  for (uint32_t ec = 0; ec < kNumExtra; ec++) {
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderSetExtraChannelBuffer(frame_settings, &extra_format,
+                                              extra.data(), extra.size(), ec));
+  }
+  JxlEncoderCloseInput(enc.get());
+
+  std::vector<uint8_t> compressed(64);
+  uint8_t* next_out = compressed.data();
+  size_t avail_out = compressed.size();
+  ProcessEncoder(enc.get(), compressed, next_out, avail_out);
+  return compressed;
+}
+
+}  // namespace
+
+// The lossy palette over all but the last channel (RGB plus the first extra
+// channel here) only searches deltas for the first 3 channels. The delta
+// entries of the 4th palette channel must not come from uninitialized memory.
+TEST(EncodeTest, LossyPaletteExtraChannelsDeterministic) {
+  FillingAllocator zeros(0x00);
+  FillingAllocator pattern(0xA5);
+  std::vector<uint8_t> a = EncodeLossyPaletteWithExtraChannels(&zeros.mm);
+  std::vector<uint8_t> b = EncodeLossyPaletteWithExtraChannels(&pattern.mm);
+  ASSERT_FALSE(a.empty());
+  EXPECT_EQ(a.size(), b.size());
+  EXPECT_TRUE(a == b);
+}
