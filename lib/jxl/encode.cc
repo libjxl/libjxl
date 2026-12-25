@@ -2989,6 +2989,25 @@ JxlEncoderStatus JxlEncoderSetFrameHeader(
                          "alpha blend channel index out of bounds");
   }
 
+  if (frame_header->layer_info.have_crop) {
+    // The frame origin is stored as a packed signed U32 with the
+    // distribution in FrameHeader::VisitFields, whose largest value is
+    // 18688 + 2^30 - 1. That bounds the origin to
+    // [-536880256, 536880255] and the frame size to 1073760511. Reject
+    // values the codestream cannot represent instead of failing later
+    // during header serialization.
+    const int32_t crop_x0 = frame_header->layer_info.crop_x0;
+    const int32_t crop_y0 = frame_header->layer_info.crop_y0;
+    if (crop_x0 < -536880256 || crop_x0 > 536880255 || crop_y0 < -536880256 ||
+        crop_y0 > 536880255 || frame_header->layer_info.xsize == 0 ||
+        frame_header->layer_info.ysize == 0 ||
+        frame_header->layer_info.xsize > 1073760511u ||
+        frame_header->layer_info.ysize > 1073760511u) {
+      return JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_API_USAGE,
+                           "frame crop origin or size out of range");
+    }
+  }
+
   frame_settings->values.header = *frame_header;
   // Setting the frame header resets the frame name, it must be set again with
   // JxlEncoderSetFrameName if desired.

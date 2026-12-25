@@ -346,10 +346,12 @@ Status FrameHeader::VisitFields(Visitor* JXL_RESTRICT visitor) {
           frame_type == FrameType::kSkipProgressive) {
         is_partial_frame |= frame_origin.x0 > 0;
         is_partial_frame |= frame_origin.y0 > 0;
-        is_partial_frame |= (static_cast<int32_t>(frame_size.xsize) +
-                             frame_origin.x0) < image_xsize;
-        is_partial_frame |= (static_cast<int32_t>(frame_size.ysize) +
-                             frame_origin.y0) < image_ysize;
+        is_partial_frame |=
+            (static_cast<int64_t>(frame_size.xsize) + frame_origin.x0) <
+            image_xsize;
+        is_partial_frame |=
+            (static_cast<int64_t>(frame_size.ysize) + frame_origin.y0) <
+            image_ysize;
       }
     }
   }
