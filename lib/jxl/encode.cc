@@ -1291,13 +1291,25 @@ jxl::Status JxlEncoder::ProcessOneEnqueuedInput() {
     if (MustUseContainer(output_mode) &&
         (output_mode != 2 || jxlp_counter == n1)) {
       JXL_RETURN_IF_ERROR(output_processor.Seek(frame_start_pos));
-      std::vector<uint8_t> box_header(box_header_size);
       // For mode 2 fallback the box wraps only the frame data (not
       // header_bytes).
       const size_t frame_content_size =
           output_mode == 2
               ? content_size - (frame_start_pos - content_start) - 12
               : content_size;
+      // Mode 2 reserved a fixed 12-byte jxlp header (small box + counter)
+      // regardless of the canvas-based large-box estimate, so a large box
+      // header cannot be written into that gap.
+      if (output_mode == 2) {
+        if (frame_content_size + 4 >= jxl::kLargeBoxContentSizeThreshold) {
+          return JXL_API_ERROR(this, JXL_ENC_ERR_NOT_SUPPORTED,
+                               "Frame too large for output mode 2 fallback");
+        }
+        use_large_box = false;
+      }
+      // Room for the largest header WriteBoxHeader can emit plus the counter.
+      std::vector<uint8_t> box_header(
+          std::max<size_t>(box_header_size, jxl::kLargeBoxHeaderSize + 4));
       if (!use_large_box &&
           frame_content_size >= jxl::kLargeBoxContentSizeThreshold) {
         // Assuming our upper bound estimate is correct, this should never
@@ -1320,6 +1332,7 @@ jxl::Status JxlEncoder::ProcessOneEnqueuedInput() {
         WriteJxlpBoxCounter(jxlp_counter++, last_frame,
                             &box_header[box_header_size - 4]);
       }
+      box_header.resize(box_header_size);
       JXL_RETURN_IF_ERROR(AppendData(output_processor, box_header));
       JXL_ENSURE(output_processor.CurrentPosition() ==
                  frame_start_pos + box_header_size);
