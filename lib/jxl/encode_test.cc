@@ -2282,6 +2282,68 @@ TEST(EncodeTest, OutputModeComparisonTest) {
   EXPECT_SLIGHTLY_BELOW(m2d.size() - m1d.size(), 750);
 }
 
+// Output mode 2 falls back to one jxlp box per frame when the frame cannot be
+// streamed (here: a cropped frame). The gap left for that box header is a
+// fixed 12 bytes, so it must use the small box form even when the canvas-based
+// size estimate would select a large box.
+TEST(EncodeTest, OutputMode2CroppedFrameOnLargeCanvas) {
+  constexpr uint32_t kCanvas = 32768;
+  constexpr uint32_t kFrame = 64;
+  JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+  ASSERT_NE(nullptr, enc.get());
+  JxlBasicInfo info;
+  JxlEncoderInitBasicInfo(&info);
+  info.xsize = kCanvas;
+  info.ysize = kCanvas;
+  info.bits_per_sample = 8;
+  info.num_color_channels = 3;
+  EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetBasicInfo(enc.get(), &info));
+  JxlColorEncoding color_encoding;
+  JxlColorEncodingSetToSRGB(&color_encoding, /*is_gray=*/JXL_FALSE);
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderSetColorEncoding(enc.get(), &color_encoding));
+  EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetCodestreamLevel(enc.get(), 10));
+  JxlEncoderFrameSettings* fs =
+      JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+  EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderFrameSettingsSetOption(
+                                 fs, JXL_ENC_FRAME_SETTING_OUTPUT_MODE, 2));
+  JxlFrameHeader header;
+  JxlEncoderInitFrameHeader(&header);
+  header.layer_info.have_crop = JXL_TRUE;
+  header.layer_info.xsize = kFrame;
+  header.layer_info.ysize = kFrame;
+  EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetFrameHeader(fs, &header));
+  std::vector<uint8_t> pixels(kFrame * kFrame * 3);
+  for (size_t i = 0; i < pixels.size(); ++i) pixels[i] = (i * 7) & 0xFF;
+  JxlPixelFormat format = {3, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderAddImageFrame(fs, &format, pixels.data(), pixels.size()));
+  JxlEncoderCloseInput(enc.get());
+  std::vector<uint8_t> compressed(64);
+  uint8_t* next_out = compressed.data();
+  size_t avail_out = compressed.size();
+  ProcessEncoder(enc.get(), compressed, next_out, avail_out);
+
+  JxlDecoderPtr dec = JxlDecoderMake(nullptr);
+  EXPECT_EQ(
+      JXL_DEC_SUCCESS,
+      JxlDecoderSubscribeEvents(dec.get(), JXL_DEC_BASIC_INFO | JXL_DEC_FRAME));
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetCoalescing(dec.get(), JXL_FALSE));
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetInput(dec.get(), compressed.data(),
+                                                compressed.size()));
+  JxlDecoderCloseInput(dec.get());
+  EXPECT_EQ(JXL_DEC_BASIC_INFO, JxlDecoderProcessInput(dec.get()));
+  JxlBasicInfo dec_info;
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderGetBasicInfo(dec.get(), &dec_info));
+  EXPECT_EQ(kCanvas, dec_info.xsize);
+  EXPECT_EQ(kCanvas, dec_info.ysize);
+  EXPECT_EQ(JXL_DEC_FRAME, JxlDecoderProcessInput(dec.get()));
+  JxlFrameHeader dec_header;
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderGetFrameHeader(dec.get(), &dec_header));
+  EXPECT_EQ(kFrame, dec_header.layer_info.xsize);
+  EXPECT_EQ(kFrame, dec_header.layer_info.ysize);
+}
+
 TEST(EncodeTest, StripAlphaSetting) {
   auto encode_rgba = [](bool opaque, int strip_alpha, float distance,
                         bool animation = false, size_t num_frames = 1,
