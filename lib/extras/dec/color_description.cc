@@ -7,6 +7,7 @@
 
 #include <jxl/color_encoding.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cmath>
@@ -121,6 +122,17 @@ Status ParseDouble(Tokenizer* tokenizer, double* d) {
   return ParseDouble(num, d);
 }
 
+// Parses two `;`-separated doubles into `xy`.
+//
+// The coordinates are returned in a bounds-carrying std::array rather than
+// written through a raw pointer into JxlColorEncoding's C arrays, so callers
+// can move the values into the C struct with std::copy instead of forming
+// `array + index` pointers (Safe Buffers, issue #5016).
+Status ParseDoublePair(Tokenizer* tokenizer, std::array<double, 2>* xy) {
+  JXL_RETURN_IF_ERROR(ParseDouble(tokenizer, &(*xy)[0]));
+  return ParseDouble(tokenizer, &(*xy)[1]);
+}
+
 Status ParseColorSpace(Tokenizer* tokenizer, JxlColorEncoding* c) {
   std::string str;
   JXL_RETURN_IF_ERROR(tokenizer->Next(&str));
@@ -146,14 +158,15 @@ Status ParseWhitePoint(Tokenizer* tokenizer, JxlColorEncoding* c) {
 
   c->white_point = JXL_WHITE_POINT_CUSTOM;
   if (str == "D50") {
-    c->white_point_xy[0] = 0.345669;
-    c->white_point_xy[1] = 0.358496;
+    const std::array<double, 2> xy = {0.345669, 0.358496};
+    std::copy(xy.begin(), xy.end(), c->white_point_xy);
     return true;
   }
 
   Tokenizer xy_tokenizer(&str, ';');
-  JXL_RETURN_IF_ERROR(ParseDouble(&xy_tokenizer, c->white_point_xy + 0));
-  JXL_RETURN_IF_ERROR(ParseDouble(&xy_tokenizer, c->white_point_xy + 1));
+  std::array<double, 2> xy;
+  JXL_RETURN_IF_ERROR(ParseDoublePair(&xy_tokenizer, &xy));
+  std::copy(xy.begin(), xy.end(), c->white_point_xy);
   return true;
 }
 
@@ -169,34 +182,35 @@ Status ParsePrimaries(Tokenizer* tokenizer, JxlColorEncoding* c) {
   if (ParseEnum(str, kJxlPrimariesNames, &c->primaries)) return true;
   // Adobe98 primaries
   if (str == "Ado") {
-    c->primaries_red_xy[0] = 0.6400;
-    c->primaries_red_xy[1] = 0.3300;
-    c->primaries_green_xy[0] = 0.2100;
-    c->primaries_green_xy[1] = 0.7100;
-    c->primaries_blue_xy[0] = 0.1500;
-    c->primaries_blue_xy[1] = 0.0600;
+    const std::array<double, 2> red = {0.6400, 0.3300};
+    const std::array<double, 2> green = {0.2100, 0.7100};
+    const std::array<double, 2> blue = {0.1500, 0.0600};
+    std::copy(red.begin(), red.end(), c->primaries_red_xy);
+    std::copy(green.begin(), green.end(), c->primaries_green_xy);
+    std::copy(blue.begin(), blue.end(), c->primaries_blue_xy);
     c->primaries = JXL_PRIMARIES_CUSTOM;
     return true;
   }
   // ProPhoto primaries
   if (str == "Pro") {
-    c->primaries_red_xy[0] = 0.734699;
-    c->primaries_red_xy[1] = 0.265301;
-    c->primaries_green_xy[0] = 0.159597;
-    c->primaries_green_xy[1] = 0.840403;
-    c->primaries_blue_xy[0] = 0.036598;
-    c->primaries_blue_xy[1] = 0.000105;
+    const std::array<double, 2> red = {0.734699, 0.265301};
+    const std::array<double, 2> green = {0.159597, 0.840403};
+    const std::array<double, 2> blue = {0.036598, 0.000105};
+    std::copy(red.begin(), red.end(), c->primaries_red_xy);
+    std::copy(green.begin(), green.end(), c->primaries_green_xy);
+    std::copy(blue.begin(), blue.end(), c->primaries_blue_xy);
     c->primaries = JXL_PRIMARIES_CUSTOM;
     return true;
   }
 
   Tokenizer xy_tokenizer(&str, ';');
-  JXL_RETURN_IF_ERROR(ParseDouble(&xy_tokenizer, c->primaries_red_xy + 0));
-  JXL_RETURN_IF_ERROR(ParseDouble(&xy_tokenizer, c->primaries_red_xy + 1));
-  JXL_RETURN_IF_ERROR(ParseDouble(&xy_tokenizer, c->primaries_green_xy + 0));
-  JXL_RETURN_IF_ERROR(ParseDouble(&xy_tokenizer, c->primaries_green_xy + 1));
-  JXL_RETURN_IF_ERROR(ParseDouble(&xy_tokenizer, c->primaries_blue_xy + 0));
-  JXL_RETURN_IF_ERROR(ParseDouble(&xy_tokenizer, c->primaries_blue_xy + 1));
+  std::array<double, 2> red, green, blue;
+  JXL_RETURN_IF_ERROR(ParseDoublePair(&xy_tokenizer, &red));
+  JXL_RETURN_IF_ERROR(ParseDoublePair(&xy_tokenizer, &green));
+  JXL_RETURN_IF_ERROR(ParseDoublePair(&xy_tokenizer, &blue));
+  std::copy(red.begin(), red.end(), c->primaries_red_xy);
+  std::copy(green.begin(), green.end(), c->primaries_green_xy);
+  std::copy(blue.begin(), blue.end(), c->primaries_blue_xy);
   c->primaries = JXL_PRIMARIES_CUSTOM;
 
   return true;
