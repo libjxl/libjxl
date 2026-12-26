@@ -2843,6 +2843,16 @@ JxlEncoderStatus JxlEncoderAddBox(JxlEncoder* enc, const JxlBoxType type,
     return JXL_API_ERROR(enc, JXL_ENC_ERR_API_USAGE,
                          "Box input already closed");
   }
+  // Reserved box types are written by the encoder itself; accepting them
+  // here would produce a file the decoder rejects (duplicate/misplaced
+  // ftyp, jxlc, jxlp, jxll or jbrd boxes).
+  if (memcmp("ftyp", type, 4) == 0 || memcmp("jxlc", type, 4) == 0 ||
+      memcmp("jxlp", type, 4) == 0 || memcmp("jxll", type, 4) == 0 ||
+      memcmp("jbrd", type, 4) == 0) {
+    return JXL_API_ERROR(enc, JXL_ENC_ERR_API_USAGE,
+                         "box type is reserved and may not be added "
+                         "through JxlEncoderAddBox");
+  }
   if (compress_box) {
     if (memcmp("jxl", type, 3) == 0) {
       return JXL_API_ERROR(
