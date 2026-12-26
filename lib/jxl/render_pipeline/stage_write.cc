@@ -649,7 +649,7 @@ class WriteToOutputStage : public RenderPipelineStage {
         StoreInterleaved3(LoadU(d, &input[0][i]), LoadU(d, &input[1][i]),
                           LoadU(d, &input[2][i]), d, &output[3 * i]);
       }
-    } else {
+    } else if (out.num_channels_ == 4) {
       for (size_t i = 0; i < len; i += Lanes(d)) {
         StoreInterleaved4(LoadU(d, &input[0][i]), LoadU(d, &input[1][i]),
                           LoadU(d, &input[2][i]), LoadU(d, &input[3][i]), d,
