@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <ostream>
 #include <utility>
 #include <vector>
@@ -286,6 +287,49 @@ TEST(SplinesTest, DuplicatePoints) {
   ZeroFillImage(&image);
   EXPECT_FALSE(splines.InitializeDrawCache(image.xsize(), image.ysize(),
                                            color_correlation));
+}
+
+TEST(SplinesTest, DrawCacheSizeOverflow) {
+  if (JXL_CRASH_ON_ERROR) {
+    GTEST_SKIP() << "Skipping due to JXL_CRASH_ON_ERROR";
+  }
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  Splines splines{memory_manager};
+
+  // Row cache count addition overflow: image_ysize + 2 wraps.
+  EXPECT_FALSE(splines.InitializeDrawCache(
+      1, std::numeric_limits<size_t>::max() - 1, color_correlation));
+  // Row cache byte-size multiplication overflow: (image_ysize + 2) *
+  // sizeof(ptrdiff_t) wraps.
+  EXPECT_FALSE(splines.InitializeDrawCache(
+      1, std::numeric_limits<size_t>::max() / sizeof(ptrdiff_t),
+      color_correlation));
+
+  // On 32-bit targets, verify that cumulative spline coverage exceeding
+  // SIZE_MAX / sizeof(size_t) is rejected before allocating segment_indices_.
+#if SIZE_MAX <= UINT32_MAX
+  std::vector<QuantizedSpline> quantized_splines;
+  std::vector<Spline::Point> starting_points;
+  constexpr size_t kWidth = 65536;
+  constexpr size_t kHeight = 65536;
+  for (int i = 0; i < 2; ++i) {
+    Spline spline;
+    spline.control_points = {{10.f + 50.f * i, 10000.f},
+                             {10.f + 50.f * i, 55000.f}};
+    spline.color_dct = {};
+    spline.sigma_dct = {};
+    spline.sigma_dct[0] = 1136.f;
+    JXL_ASSIGN_OR_QUIT(
+        QuantizedSpline qspline,
+        QuantizedSpline::Create(spline, kQuantizationAdjustment, kYToX, kYToB),
+        "Failed to create QuantizedSpline.");
+    quantized_splines.emplace_back(std::move(qspline));
+    starting_points.push_back(spline.control_points.front());
+  }
+  splines.SetData({Span<const QuantizedSpline>(quantized_splines),
+                   Span<const Spline::Point>(starting_points)});
+  EXPECT_FALSE(splines.InitializeDrawCache(kWidth, kHeight, color_correlation));
+#endif
 }
 
 TEST(SplinesTest, Golden) {
