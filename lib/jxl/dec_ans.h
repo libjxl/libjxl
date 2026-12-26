@@ -13,6 +13,7 @@
 #include <jxl/types.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -489,7 +490,7 @@ class ANSSymbolReader {
   uint32_t lz77_min_length_ = 0;
   uint32_t lz77_threshold_ = 1 << 20;  // bigger than any symbol.
   HybridUintConfig lz77_length_uint_;
-  uint32_t special_distances_[kNumSpecialDistances]{};
+  std::array<uint32_t, kNumSpecialDistances> special_distances_{};
   uint32_t num_special_distances_{};
 };
 
