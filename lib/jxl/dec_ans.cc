@@ -8,6 +8,7 @@
 #include <jxl/memory_manager.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -61,7 +62,7 @@ Status ReadHistogram(int precision_bits, std::vector<int32_t>* counts,
   int simple_code = input->ReadBits(1);
   if (simple_code == 1) {
     int i;
-    int symbols[2] = {0};
+    std::array<int, 2> symbols{};
     int max_symbol = 0;
     const int num_symbols = input->ReadBits(1) + 1;
     for (i = 0; i < num_symbols; ++i) {
@@ -105,24 +106,30 @@ Status ReadHistogram(int precision_bits, std::vector<int32_t>* counts,
     counts->resize(length);
     int total_count = 0;
 
-    static const uint8_t huff[128][2] = {
-        {3, 10}, {7, 12}, {3, 7}, {4, 3}, {3, 6}, {3, 8}, {3, 9}, {4, 5},
-        {3, 10}, {4, 4},  {3, 7}, {4, 1}, {3, 6}, {3, 8}, {3, 9}, {4, 2},
-        {3, 10}, {5, 0},  {3, 7}, {4, 3}, {3, 6}, {3, 8}, {3, 9}, {4, 5},
-        {3, 10}, {4, 4},  {3, 7}, {4, 1}, {3, 6}, {3, 8}, {3, 9}, {4, 2},
-        {3, 10}, {6, 11}, {3, 7}, {4, 3}, {3, 6}, {3, 8}, {3, 9}, {4, 5},
-        {3, 10}, {4, 4},  {3, 7}, {4, 1}, {3, 6}, {3, 8}, {3, 9}, {4, 2},
-        {3, 10}, {5, 0},  {3, 7}, {4, 3}, {3, 6}, {3, 8}, {3, 9}, {4, 5},
-        {3, 10}, {4, 4},  {3, 7}, {4, 1}, {3, 6}, {3, 8}, {3, 9}, {4, 2},
-        {3, 10}, {7, 13}, {3, 7}, {4, 3}, {3, 6}, {3, 8}, {3, 9}, {4, 5},
-        {3, 10}, {4, 4},  {3, 7}, {4, 1}, {3, 6}, {3, 8}, {3, 9}, {4, 2},
-        {3, 10}, {5, 0},  {3, 7}, {4, 3}, {3, 6}, {3, 8}, {3, 9}, {4, 5},
-        {3, 10}, {4, 4},  {3, 7}, {4, 1}, {3, 6}, {3, 8}, {3, 9}, {4, 2},
-        {3, 10}, {6, 11}, {3, 7}, {4, 3}, {3, 6}, {3, 8}, {3, 9}, {4, 5},
-        {3, 10}, {4, 4},  {3, 7}, {4, 1}, {3, 6}, {3, 8}, {3, 9}, {4, 2},
-        {3, 10}, {5, 0},  {3, 7}, {4, 3}, {3, 6}, {3, 8}, {3, 9}, {4, 5},
-        {3, 10}, {4, 4},  {3, 7}, {4, 1}, {3, 6}, {3, 8}, {3, 9}, {4, 2},
-    };
+    static const std::array<std::array<uint8_t, 2>, 128> huff = {{
+        {{3, 10}}, {{7, 12}}, {{3, 7}},  {{4, 3}},  {{3, 6}},  {{3, 8}},
+        {{3, 9}},  {{4, 5}},  {{3, 10}}, {{4, 4}},  {{3, 7}},  {{4, 1}},
+        {{3, 6}},  {{3, 8}},  {{3, 9}},  {{4, 2}},  {{3, 10}}, {{5, 0}},
+        {{3, 7}},  {{4, 3}},  {{3, 6}},  {{3, 8}},  {{3, 9}},  {{4, 5}},
+        {{3, 10}}, {{4, 4}},  {{3, 7}},  {{4, 1}},  {{3, 6}},  {{3, 8}},
+        {{3, 9}},  {{4, 2}},  {{3, 10}}, {{6, 11}}, {{3, 7}},  {{4, 3}},
+        {{3, 6}},  {{3, 8}},  {{3, 9}},  {{4, 5}},  {{3, 10}}, {{4, 4}},
+        {{3, 7}},  {{4, 1}},  {{3, 6}},  {{3, 8}},  {{3, 9}},  {{4, 2}},
+        {{3, 10}}, {{5, 0}},  {{3, 7}},  {{4, 3}},  {{3, 6}},  {{3, 8}},
+        {{3, 9}},  {{4, 5}},  {{3, 10}}, {{4, 4}},  {{3, 7}},  {{4, 1}},
+        {{3, 6}},  {{3, 8}},  {{3, 9}},  {{4, 2}},  {{3, 10}}, {{7, 13}},
+        {{3, 7}},  {{4, 3}},  {{3, 6}},  {{3, 8}},  {{3, 9}},  {{4, 5}},
+        {{3, 10}}, {{4, 4}},  {{3, 7}},  {{4, 1}},  {{3, 6}},  {{3, 8}},
+        {{3, 9}},  {{4, 2}},  {{3, 10}}, {{5, 0}},  {{3, 7}},  {{4, 3}},
+        {{3, 6}},  {{3, 8}},  {{3, 9}},  {{4, 5}},  {{3, 10}}, {{4, 4}},
+        {{3, 7}},  {{4, 1}},  {{3, 6}},  {{3, 8}},  {{3, 9}},  {{4, 2}},
+        {{3, 10}}, {{6, 11}}, {{3, 7}},  {{4, 3}},  {{3, 6}},  {{3, 8}},
+        {{3, 9}},  {{4, 5}},  {{3, 10}}, {{4, 4}},  {{3, 7}},  {{4, 1}},
+        {{3, 6}},  {{3, 8}},  {{3, 9}},  {{4, 2}},  {{3, 10}}, {{5, 0}},
+        {{3, 7}},  {{4, 3}},  {{3, 6}},  {{3, 8}},  {{3, 9}},  {{4, 5}},
+        {{3, 10}}, {{4, 4}},  {{3, 7}},  {{4, 1}},  {{3, 6}},  {{3, 8}},
+        {{3, 9}},  {{4, 2}},
+    }};
 
     std::vector<int> logcounts(length);
     int omit_log = -1;
@@ -174,8 +181,8 @@ Status ReadHistogram(int precision_bits, std::vector<int32_t>* counts,
           (*counts)[i] = 1 << code;
         } else {
           int bitcount = GetPopulationCountPrecision(code, shift);
-          (*counts)[i] = (1 << code) +
-                         (input->ReadBits(bitcount) << (code - bitcount));
+          (*counts)[i] =
+              (1 << code) + (input->ReadBits(bitcount) << (code - bitcount));
         }
       }
       total_count += (*counts)[i];
@@ -231,12 +238,13 @@ Status DecodeANSCodes(JxlMemoryManager* memory_manager,
     }
   } else {
     JXL_ENSURE(max_alphabet_size <= ANS_MAX_ALPHABET_SIZE);
-    size_t alloc_size = num_histograms * (1 << result->log_alpha_size) *
-                        sizeof(AliasTable::Entry);
+    const size_t table_size = 1 << result->log_alpha_size;
+    size_t alloc_size = num_histograms * table_size * sizeof(AliasTable::Entry);
     JXL_ASSIGN_OR_RETURN(result->alias_tables,
                          AlignedMemory::Create(memory_manager, alloc_size));
-    AliasTable::Entry* alias_tables =
-        result->alias_tables.address<AliasTable::Entry>();
+    Span<AliasTable::Entry> alias_tables(
+        result->alias_tables.address<AliasTable::Entry>(),
+        num_histograms * table_size);
     for (size_t c = 0; c < num_histograms; ++c) {
       std::vector<int32_t> counts;
       if (!ReadHistogram(ANS_LOG_TAB_SIZE, &counts, in)) {
@@ -262,9 +270,10 @@ Status DecodeANSCodes(JxlMemoryManager* memory_manager,
         }
       }
       result->degenerate_symbols[c] = degenerate_symbol;
-      JXL_RETURN_IF_ERROR(
-          InitAliasTable(counts, ANS_LOG_TAB_SIZE, result->log_alpha_size,
-                         alias_tables + c * (1 << result->log_alpha_size)));
+      JXL_ASSIGN_OR_RETURN(Span<AliasTable::Entry> alias_table,
+                           alias_tables.subspan(c * table_size, table_size));
+      JXL_RETURN_IF_ERROR(InitAliasTable(counts, ANS_LOG_TAB_SIZE,
+                                         result->log_alpha_size, alias_table));
     }
   }
   return true;
