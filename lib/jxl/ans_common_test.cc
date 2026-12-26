@@ -22,7 +22,8 @@ void VerifyAliasDistribution(const std::vector<int32_t>& distribution,
   constexpr size_t log_alpha_size = 8;
   std::vector<AliasTable::Entry> table(1 << log_alpha_size);
   Status ok =
-      InitAliasTable(distribution, log_range, log_alpha_size, table.data());
+      InitAliasTable(distribution, log_range, log_alpha_size,
+                     Span<AliasTable::Entry>(table.data(), table.size()));
   ASSERT_TRUE(ok);
   uint32_t range = 1 << log_range;
   std::vector<std::vector<uint32_t>> offsets(distribution.size());
