@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "lib/jxl/alpha.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/dec_patch_dictionary.h"
 #include "lib/jxl/frame_header.h"
@@ -39,6 +40,20 @@ bool NeedsBlending(const FrameHeader& frame_header) {
   return true;
 }
 
+namespace {
+
+// Bounds-carrying replacement for the raw `row + x0` row-offset arithmetic:
+// every row handed to PerformBlending spans at least `x0 + xsize` pixels, so
+// the blend segment is taken through Span operations only (Safe Buffers).
+template <typename T>
+Span<T> BlendSegment(T* row, size_t x0, size_t xsize) {
+  Span<T> segment(row, x0 + xsize);
+  JXL_ENSURE(segment.remove_prefix(x0));
+  return segment;
+}
+
+}  // namespace
+
 Status PerformBlending(
     JxlMemoryManager* memory_manager, const float* const* bg,
     const float* const* fg, float* const* out, size_t x0, size_t xsize,
@@ -60,60 +75,86 @@ Status PerformBlending(
   }
   JXL_ASSIGN_OR_RETURN(ImageF tmp,
                        ImageF::Create(memory_manager, xsize, 3 + num_ec));
+  // Bounds-carrying views over the caller's row-pointer arrays (length
+  // 3 + num_ec for the color and extra channels). From here on, every buffer
+  // access goes through Span.
+  const Span<const float* const> bg_rows(bg, 3 + num_ec);
+  const Span<const float* const> fg_rows(fg, 3 + num_ec);
+  const Span<float* const> out_rows(out, 3 + num_ec);
+  const Span<const PatchBlending> ec_blendings(ec_blending, num_ec);
   // Blend extra channels first so that we use the pre-blending alpha.
   for (size_t i = 0; i < num_ec; i++) {
-    switch (ec_blending[i].mode) {
-      case PatchBlendMode::kAdd:
+    switch (ec_blendings[i].mode) {
+      case PatchBlendMode::kAdd: {
+        const Span<const float> bg_row =
+            BlendSegment(bg_rows[3 + i], x0, xsize);
+        const Span<const float> fg_row =
+            BlendSegment(fg_rows[3 + i], x0, xsize);
+        const Span<float> out_row(tmp.Row(3 + i), xsize);
         for (size_t x = 0; x < xsize; x++) {
-          tmp.Row(3 + i)[x] = bg[3 + i][x + x0] + fg[3 + i][x + x0];
+          out_row[x] = bg_row[x] + fg_row[x];
         }
         continue;
+      }
 
       case PatchBlendMode::kBlendAbove: {
-        size_t alpha = ec_blending[i].alpha_channel;
+        size_t alpha = ec_blendings[i].alpha_channel;
         bool is_premultiplied = extra_channel_info[alpha].alpha_associated;
-        PerformAlphaBlending(bg[3 + i] + x0, bg[3 + alpha] + x0, fg[3 + i] + x0,
-                             fg[3 + alpha] + x0, tmp.Row(3 + i), xsize,
-                             is_premultiplied, ec_blending[i].clamp);
+        PerformAlphaBlending(BlendSegment(bg_rows[3 + i], x0, xsize).data(),
+                             BlendSegment(bg_rows[3 + alpha], x0, xsize).data(),
+                             BlendSegment(fg_rows[3 + i], x0, xsize).data(),
+                             BlendSegment(fg_rows[3 + alpha], x0, xsize).data(),
+                             tmp.Row(3 + i), xsize, is_premultiplied,
+                             ec_blendings[i].clamp);
         continue;
       }
 
       case PatchBlendMode::kBlendBelow: {
-        size_t alpha = ec_blending[i].alpha_channel;
+        size_t alpha = ec_blendings[i].alpha_channel;
         bool is_premultiplied = extra_channel_info[alpha].alpha_associated;
-        PerformAlphaBlending(fg[3 + i] + x0, fg[3 + alpha] + x0, bg[3 + i] + x0,
-                             bg[3 + alpha] + x0, tmp.Row(3 + i), xsize,
-                             is_premultiplied, ec_blending[i].clamp);
+        PerformAlphaBlending(BlendSegment(fg_rows[3 + i], x0, xsize).data(),
+                             BlendSegment(fg_rows[3 + alpha], x0, xsize).data(),
+                             BlendSegment(bg_rows[3 + i], x0, xsize).data(),
+                             BlendSegment(bg_rows[3 + alpha], x0, xsize).data(),
+                             tmp.Row(3 + i), xsize, is_premultiplied,
+                             ec_blendings[i].clamp);
         continue;
       }
 
       case PatchBlendMode::kAlphaWeightedAddAbove: {
-        size_t alpha = ec_blending[i].alpha_channel;
-        PerformAlphaWeightedAdd(bg[3 + i] + x0, fg[3 + i] + x0,
-                                fg[3 + alpha] + x0, tmp.Row(3 + i), xsize,
-                                ec_blending[i].clamp);
+        size_t alpha = ec_blendings[i].alpha_channel;
+        PerformAlphaWeightedAdd(
+            BlendSegment(bg_rows[3 + i], x0, xsize).data(),
+            BlendSegment(fg_rows[3 + i], x0, xsize).data(),
+            BlendSegment(fg_rows[3 + alpha], x0, xsize).data(), tmp.Row(3 + i),
+            xsize, ec_blendings[i].clamp);
         continue;
       }
 
       case PatchBlendMode::kAlphaWeightedAddBelow: {
-        size_t alpha = ec_blending[i].alpha_channel;
-        PerformAlphaWeightedAdd(fg[3 + i] + x0, bg[3 + i] + x0,
-                                bg[3 + alpha] + x0, tmp.Row(3 + i), xsize,
-                                ec_blending[i].clamp);
+        size_t alpha = ec_blendings[i].alpha_channel;
+        PerformAlphaWeightedAdd(
+            BlendSegment(fg_rows[3 + i], x0, xsize).data(),
+            BlendSegment(bg_rows[3 + i], x0, xsize).data(),
+            BlendSegment(bg_rows[3 + alpha], x0, xsize).data(), tmp.Row(3 + i),
+            xsize, ec_blendings[i].clamp);
         continue;
       }
 
       case PatchBlendMode::kMul:
-        PerformMulBlending(bg[3 + i] + x0, fg[3 + i] + x0, tmp.Row(3 + i),
-                           xsize, ec_blending[i].clamp);
+        PerformMulBlending(BlendSegment(bg_rows[3 + i], x0, xsize).data(),
+                           BlendSegment(fg_rows[3 + i], x0, xsize).data(),
+                           tmp.Row(3 + i), xsize, ec_blendings[i].clamp);
         continue;
 
       case PatchBlendMode::kReplace:
-        memcpy(tmp.Row(3 + i), fg[3 + i] + x0, xsize * sizeof(**fg));
+        memcpy(tmp.Row(3 + i), BlendSegment(fg_rows[3 + i], x0, xsize).data(),
+               xsize * sizeof(float));
         continue;
 
       case PatchBlendMode::kNone:
-        memcpy(tmp.Row(3 + i), bg[3 + i] + x0, xsize * sizeof(**fg));
+        memcpy(tmp.Row(3 + i), BlendSegment(bg_rows[3 + i], x0, xsize).data(),
+               xsize * sizeof(float));
         continue;
     }
   }
@@ -121,37 +162,47 @@ Status PerformBlending(
 
   const auto add = [&]() {
     for (int p = 0; p < 3; p++) {
-      float* out = tmp.Row(p);
+      const Span<const float> bg_row = BlendSegment(bg_rows[p], x0, xsize);
+      const Span<const float> fg_row = BlendSegment(fg_rows[p], x0, xsize);
+      const Span<float> out_row(tmp.Row(p), xsize);
       for (size_t x = 0; x < xsize; x++) {
-        out[x] = bg[p][x + x0] + fg[p][x + x0];
+        out_row[x] = bg_row[x] + fg_row[x];
       }
     }
   };
 
-  const auto blend_weighted = [&](const float* const* bottom,
-                                  const float* const* top) {
+  const auto blend_weighted = [&](Span<const float* const> bottom,
+                                  Span<const float* const> top) {
     bool is_premultiplied = extra_channel_info[alpha].alpha_associated;
     PerformAlphaBlending(
-        {bottom[0] + x0, bottom[1] + x0, bottom[2] + x0,
-         bottom[3 + alpha] + x0},
-        {top[0] + x0, top[1] + x0, top[2] + x0, top[3 + alpha] + x0},
+        {BlendSegment(bottom[0], x0, xsize).data(),
+         BlendSegment(bottom[1], x0, xsize).data(),
+         BlendSegment(bottom[2], x0, xsize).data(),
+         BlendSegment(bottom[3 + alpha], x0, xsize).data()},
+        {BlendSegment(top[0], x0, xsize).data(),
+         BlendSegment(top[1], x0, xsize).data(),
+         BlendSegment(top[2], x0, xsize).data(),
+         BlendSegment(top[3 + alpha], x0, xsize).data()},
         {tmp.Row(0), tmp.Row(1), tmp.Row(2), tmp.Row(3 + alpha)}, xsize,
         is_premultiplied, color_blending.clamp);
   };
 
-  const auto add_weighted = [&](const float* const* bottom,
-                                const float* const* top) {
+  const auto add_weighted = [&](Span<const float* const> bottom,
+                                Span<const float* const> top) {
     for (size_t c = 0; c < 3; c++) {
-      PerformAlphaWeightedAdd(bottom[c] + x0, top[c] + x0, top[3 + alpha] + x0,
+      PerformAlphaWeightedAdd(BlendSegment(bottom[c], x0, xsize).data(),
+                              BlendSegment(top[c], x0, xsize).data(),
+                              BlendSegment(top[3 + alpha], x0, xsize).data(),
                               tmp.Row(c), xsize, color_blending.clamp);
     }
   };
 
-  const auto copy = [&](const float* const* src) {
+  const auto copy = [&](Span<const float* const> src) {
     // Reaching here implies xsize > 0: empty segments return before the
     // zero-width (unallocated) ImageF would hand memcpy a null destination.
     for (size_t p = 0; p < 3; p++) {
-      memcpy(tmp.Row(p), src[p] + x0, xsize * sizeof(**src));
+      memcpy(tmp.Row(p), BlendSegment(src[p], x0, xsize).data(),
+             xsize * sizeof(float));
     }
   };
 
@@ -161,38 +212,40 @@ Status PerformBlending(
       break;
 
     case PatchBlendMode::kAlphaWeightedAddAbove:
-      has_alpha ? add_weighted(bg, fg) : add();
+      has_alpha ? add_weighted(bg_rows, fg_rows) : add();
       break;
 
     case PatchBlendMode::kAlphaWeightedAddBelow:
-      has_alpha ? add_weighted(fg, bg) : add();
+      has_alpha ? add_weighted(fg_rows, bg_rows) : add();
       break;
 
     case PatchBlendMode::kBlendAbove:
-      has_alpha ? blend_weighted(bg, fg) : copy(fg);
+      has_alpha ? blend_weighted(bg_rows, fg_rows) : copy(fg_rows);
       break;
 
     case PatchBlendMode::kBlendBelow:
-      has_alpha ? blend_weighted(fg, bg) : copy(fg);
+      has_alpha ? blend_weighted(fg_rows, bg_rows) : copy(fg_rows);
       break;
 
     case PatchBlendMode::kMul:
       for (int p = 0; p < 3; p++) {
-        PerformMulBlending(bg[p] + x0, fg[p] + x0, tmp.Row(p), xsize,
-                           color_blending.clamp);
+        PerformMulBlending(BlendSegment(bg_rows[p], x0, xsize).data(),
+                           BlendSegment(fg_rows[p], x0, xsize).data(),
+                           tmp.Row(p), xsize, color_blending.clamp);
       }
       break;
 
     case PatchBlendMode::kReplace:
-      copy(fg);
+      copy(fg_rows);
       break;
 
     case PatchBlendMode::kNone:
-      copy(bg);
+      copy(bg_rows);
   }
 
   for (size_t i = 0; i < 3 + num_ec; i++) {
-    memcpy(out[i] + x0, tmp.Row(i), xsize * sizeof(**out));
+    memcpy(BlendSegment(out_rows[i], x0, xsize).data(), tmp.Row(i),
+           xsize * sizeof(float));
   }
   return true;
 }
