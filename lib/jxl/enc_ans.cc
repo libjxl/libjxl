@@ -678,7 +678,8 @@ StatusOr<size_t> EntropyEncodingData::BuildAndStoreANSEncodingData(
   AliasTable::Entry a[ANS_MAX_ALPHABET_SIZE];
 
   JXL_RETURN_IF_ERROR(
-      InitAliasTable(normalized.Counts(), ANS_LOG_TAB_SIZE, log_alpha_size, a));
+      InitAliasTable(normalized.Counts(), ANS_LOG_TAB_SIZE, log_alpha_size,
+                     Span<AliasTable::Entry>(a, 1 << log_alpha_size)));
   normalized.ANSBuildInfoTable(a, log_alpha_size, info);
   if (writer != nullptr) {
     // size_t start = writer->BitsWritten();
