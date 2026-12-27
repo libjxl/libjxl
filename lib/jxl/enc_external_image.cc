@@ -74,6 +74,21 @@ Status ConvertFromExternalPlaneNoSizeCheck(const uint8_t* data, size_t xsize,
   // Only for uint8/16.
   float scale = 1.0f / ((1ull << bits_per_sample) - 1);
 
+  // The farthest byte any row conversion below may touch: `ysize - 1` full
+  // `stride` rows, the `pixel_offset` of the requested channel within the
+  // last row, and the `xsize` valid samples of that row. Direct callers of
+  // this function must provide a buffer readable up to here (the size-checked
+  // wrapper ConvertFromExternal enforces it).
+  size_t bytes_to_read = 0;
+  if (ysize > 0) {
+    if (!SafeMul(stride, ysize - 1, bytes_to_read) ||
+        !SafeAdd(bytes_to_read, pixel_offset, bytes_to_read) ||
+        !SafeAdd(bytes_to_read, bytes_per_row, bytes_to_read)) {
+      return JXL_FAILURE("Image dimensions are too large");
+    }
+  }
+  const Span<const uint8_t> plane(data, bytes_to_read);
+
   const bool little_endian =
       format.endianness == JXL_LITTLE_ENDIAN ||
       (format.endianness == JXL_NATIVE_ENDIAN && IsLittleEndian());
@@ -81,12 +96,13 @@ Status ConvertFromExternalPlaneNoSizeCheck(const uint8_t* data, size_t xsize,
   const auto convert_row = [&](const uint32_t task,
                                size_t /*thread*/) -> Status {
     const size_t y = task;
-    size_t offset = y * stride + pixel_offset;
-    float* JXL_RESTRICT row_out = channel->Row(y);
+    const size_t offset = y * stride + pixel_offset;
+    Span<float> row_out(channel->Row(y), xsize);
     const auto save_value = [&](size_t index, float value) {
       row_out[index] = value;
     };
-    JXL_RETURN_IF_ERROR(LoadFloatRow(data + offset, xsize, bytes_per_pixel,
+    JXL_ASSIGN_OR_RETURN(const Span<const uint8_t> row, plane.subspan(offset));
+    JXL_RETURN_IF_ERROR(LoadFloatRow(row.data(), xsize, bytes_per_pixel,
                                      format.data_type, little_endian, scale,
                                      save_value));
     return true;
