@@ -31,7 +31,9 @@ const size_t kConvertMaxChannels = 4;
 // Note: if a pointer in channels[] is nullptr, a 1.0 value will be used
 // instead. This is useful for handling when a user requests an alpha channel
 // from an image that doesn't have one. The first channel in the list may not
-// be nullptr, since it is used to determine the image size.
+// be nullptr, since it is used to determine the image size. The input image
+// must be non-empty, and every non-null channel must match the dimensions of
+// in_channels[0].
 Status ConvertChannelsToExternal(const ImageF* in_channels[],
                                  size_t num_channels, size_t bits_per_sample,
                                  bool float_out, JxlEndianness endianness,

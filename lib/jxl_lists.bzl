@@ -520,6 +520,7 @@ libjxl_tests = [
     "jxl/convolve_test.cc",
     "jxl/data_parallel_test.cc",
     "jxl/dct_test.cc",
+    "jxl/dec_external_image_test.cc",
     "jxl/decode_test.cc",
     "jxl/enc_bit_writer_test.cc",
     "jxl/enc_external_image_test.cc",
