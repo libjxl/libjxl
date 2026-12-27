@@ -40,8 +40,7 @@ namespace jxl {
 // entry might be either overfull or underfull, and is pushed into the
 // corresponding stack.
 Status InitAliasTable(std::vector<int32_t> distribution, uint32_t log_range,
-                      size_t log_alpha_size,
-                      AliasTable::Entry* JXL_RESTRICT a) {
+                      size_t log_alpha_size, Span<AliasTable::Entry> a) {
   const uint32_t range = 1 << log_range;
   const size_t table_size = 1 << log_alpha_size;
   JXL_ENSURE(table_size <= range);
