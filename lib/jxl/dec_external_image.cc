@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -224,6 +225,9 @@ Status UndoOrientation(jxl::Orientation undo_orientation, const Plane<T>& image,
     JXL_RETURN_IF_ERROR(RunOnPool(pool, 0, static_cast<uint32_t>(ysize),
                                   ThreadPool::NoInit, process_row,
                                   "UndoOrientation"));
+  } else {
+    return JXL_FAILURE("Invalid orientation: %u",
+                       static_cast<unsigned>(undo_orientation));
   }
   return true;
 }
@@ -263,6 +267,21 @@ void StoreFloatRow(const float* JXL_RESTRICT* rows_in, size_t num_channels,
   }
 }
 
+template <StoreFuncType StoreFunc>
+void StoreF16Row(const hwy::float16_t* JXL_RESTRICT* rows_f16,
+                 size_t num_channels, size_t xsize, Span<uint8_t> out) {
+  static_assert(sizeof(hwy::float16_t) == sizeof(uint16_t),
+                "float16_t must be 2 bytes");
+  JXL_DASSERT(num_channels * xsize * sizeof(uint16_t) <= out.size());
+  for (size_t x = 0; x < xsize; ++x) {
+    for (size_t c = 0; c < num_channels; ++c) {
+      uint16_t bits;
+      memcpy(&bits, &rows_f16[c][x], sizeof(bits));
+      StoreFunc(bits, &out[(num_channels * x + c) * sizeof(uint16_t)]);
+    }
+  }
+}
+
 void JXL_INLINE Store8(uint32_t value, uint8_t* dest) { *dest = value & 0xff; }
 
 }  // namespace
@@ -274,11 +293,31 @@ Status ConvertChannelsToExternal(const ImageF* in_channels[],
                                  void* out_image, size_t out_size,
                                  const PixelCallback& out_callback,
                                  jxl::Orientation undo_orientation) {
-  JXL_ENSURE(num_channels != 0 && num_channels <= kConvertMaxChannels);
-  JXL_ENSURE(in_channels[0] != nullptr);
+  if (num_channels == 0 || num_channels > kConvertMaxChannels) {
+    return JXL_FAILURE("Invalid number of channels: %" PRIuS, num_channels);
+  }
+  if (in_channels == nullptr || in_channels[0] == nullptr) {
+    return JXL_FAILURE("First input channel must not be null");
+  }
+  const size_t in_xsize = in_channels[0]->xsize();
+  const size_t in_ysize = in_channels[0]->ysize();
+  if (in_xsize == 0 || in_ysize == 0) {
+    return JXL_FAILURE("Empty input image");
+  }
+  for (size_t c = 1; c < num_channels; ++c) {
+    if (in_channels[c] != nullptr && (in_channels[c]->xsize() != in_xsize ||
+                                      in_channels[c]->ysize() != in_ysize)) {
+      return JXL_FAILURE("Channel %" PRIuS " dimensions (%" PRIuS "x%" PRIuS
+                         ") do not match channel 0 (%" PRIuS "x%" PRIuS ")",
+                         c, in_channels[c]->xsize(), in_channels[c]->ysize(),
+                         in_xsize, in_ysize);
+    }
+  }
   JxlMemoryManager* memory_manager = in_channels[0]->memory_manager();
-  JXL_ENSURE(float_out ? bits_per_sample == 16 || bits_per_sample == 32
-                       : bits_per_sample > 0 && bits_per_sample <= 16);
+  if (float_out ? (bits_per_sample != 16 && bits_per_sample != 32)
+                : (bits_per_sample == 0 || bits_per_sample > 16)) {
+    return JXL_FAILURE("Invalid bits_per_sample: %" PRIuS, bits_per_sample);
+  }
   const bool has_out_image = (out_image != nullptr);
   if (has_out_image == out_callback.IsPresent()) {
     return JXL_FAILURE(
@@ -337,6 +376,10 @@ Status ConvertChannelsToExternal(const ImageF* in_channels[],
     }
   }
 
+  if (endianness != JXL_LITTLE_ENDIAN && endianness != JXL_BIG_ENDIAN &&
+      endianness != JXL_NATIVE_ENDIAN) {
+    return JXL_FAILURE("Invalid endianness: %d", static_cast<int>(endianness));
+  }
   const bool little_endian =
       endianness == JXL_LITTLE_ENDIAN ||
       (endianness == JXL_NATIVE_ENDIAN && IsLittleEndian());
@@ -354,12 +397,16 @@ Status ConvertChannelsToExternal(const ImageF* in_channels[],
 
   if (float_out) {
     if (bits_per_sample == 16) {
-      bool swap_endianness = little_endian != IsLittleEndian();
       Plane<hwy::float16_t> f16_cache;
       const auto init_cache = [&](size_t num_threads) -> Status {
+        size_t cache_height;
+        if (!SafeMul(num_channels, num_threads, cache_height) ||
+            cache_height > std::numeric_limits<uint32_t>::max()) {
+          return JXL_FAILURE("Thread cache dimensions overflow");
+        }
         JXL_ASSIGN_OR_RETURN(
-            f16_cache, Plane<hwy::float16_t>::Create(
-                           memory_manager, xsize, num_channels * num_threads));
+            f16_cache,
+            Plane<hwy::float16_t>::Create(memory_manager, xsize, cache_height));
         JXL_RETURN_IF_ERROR(InitOutCallback(num_threads));
         return true;
       };
@@ -370,11 +417,11 @@ Status ConvertChannelsToExternal(const ImageF* in_channels[],
         for (size_t c = 0; c < num_channels; c++) {
           row_in[c] = channels[c] ? channels[c]->Row(y) : ones.Row(0);
         }
-        hwy::float16_t* JXL_RESTRICT row_f16[kConvertMaxChannels];
+        const hwy::float16_t* JXL_RESTRICT row_f16[kConvertMaxChannels];
         for (size_t c = 0; c < num_channels; c++) {
-          row_f16[c] = f16_cache.Row(c + thread * num_channels);
-          HWY_DYNAMIC_DISPATCH(FloatToF16)
-          (row_in[c], row_f16[c], xsize);
+          hwy::float16_t* dst = f16_cache.Row(c + thread * num_channels);
+          HWY_DYNAMIC_DISPATCH(FloatToF16)(row_in[c], dst, xsize);
+          row_f16[c] = dst;
         }
         uint8_t* row_out =
             out_callback.IsPresent()
@@ -382,21 +429,11 @@ Status ConvertChannelsToExternal(const ImageF* in_channels[],
                 : &(reinterpret_cast<uint8_t*>(out_image))[stride * y];
         // Bounds-carrying view of exactly the validated scanline.
         Span<uint8_t> out_span(row_out, row_size);
-        // interleave the one scanline
-        Span<hwy::float16_t> row_f16_out(
-            reinterpret_cast<hwy::float16_t*>(row_out),
-            row_size / sizeof(hwy::float16_t));
-        JXL_DASSERT(xsize * num_channels <= row_f16_out.size());
-        for (size_t x = 0; x < xsize; x++) {
-          for (size_t c = 0; c < num_channels; c++) {
-            row_f16_out[x * num_channels + c] = row_f16[c][x];
-          }
-        }
-        if (swap_endianness) {
-          size_t size = xsize * num_channels * 2;
-          for (size_t i = 0; i < size; i += 2) {
-            std::swap(out_span[i + 0], out_span[i + 1]);
-          }
+        // Interleave and store without misaligned float16_t* casts.
+        if (little_endian) {
+          StoreF16Row<StoreLE16>(row_f16, num_channels, xsize, out_span);
+        } else {
+          StoreF16Row<StoreBE16>(row_f16, num_channels, xsize, out_span);
         }
         if (out_callback.IsPresent()) {
           out_callback.run(out_run_opaque.get(), thread, 0, y, xsize, row_out);
@@ -443,9 +480,14 @@ Status ConvertChannelsToExternal(const ImageF* in_channels[],
     float mul = (1ull << bits_per_sample) - 1;
     Plane<uint32_t> u32_cache;
     const auto init_cache = [&](size_t num_threads) -> Status {
-      JXL_ASSIGN_OR_RETURN(u32_cache,
-                           Plane<uint32_t>::Create(memory_manager, xsize,
-                                                   num_channels * num_threads));
+      size_t cache_height;
+      if (!SafeMul(num_channels, num_threads, cache_height) ||
+          cache_height > std::numeric_limits<uint32_t>::max()) {
+        return JXL_FAILURE("Thread cache dimensions overflow");
+      }
+      JXL_ASSIGN_OR_RETURN(
+          u32_cache,
+          Plane<uint32_t>::Create(memory_manager, xsize, cache_height));
       JXL_RETURN_IF_ERROR(InitOutCallback(num_threads));
       return true;
     };
@@ -497,6 +539,25 @@ Status ConvertToExternal(const jxl::ImageBundle& ib, size_t bits_per_sample,
                          size_t out_size, const PixelCallback& out_callback,
                          jxl::Orientation undo_orientation,
                          bool unpremul_alpha) {
+  if (num_channels == 0 || num_channels > kConvertMaxChannels) {
+    return JXL_FAILURE("Invalid number of channels: %" PRIuS, num_channels);
+  }
+  if (!ib.HasColor()) {
+    return JXL_FAILURE("ImageBundle has no color plane");
+  }
+  const ImageMetadata* metadata = ib.metadata();
+  const ExtraChannelInfo* alpha_info =
+      metadata != nullptr ? metadata->Find(ExtraChannel::kAlpha) : nullptr;
+  const ImageF* alpha = nullptr;
+  if (alpha_info != nullptr) {
+    const size_t alpha_idx =
+        static_cast<size_t>(alpha_info - metadata->extra_channel_info.data());
+    if (alpha_idx >= ib.extra_channels().size()) {
+      return JXL_FAILURE("Missing alpha extra channel plane");
+    }
+    alpha = &ib.extra_channels()[alpha_idx];
+  }
+
   bool want_alpha = num_channels == 2 || num_channels == 4;
   size_t color_channels = num_channels <= 2 ? 1 : 3;
 
@@ -504,12 +565,14 @@ Status ConvertToExternal(const jxl::ImageBundle& ib, size_t bits_per_sample,
   JxlMemoryManager* memory_manager = color->memory_manager();
   // Undo premultiplied alpha.
   Image3F unpremul;
-  if (ib.AlphaIsPremultiplied() && ib.HasAlpha() && unpremul_alpha) {
+  if (alpha_info != nullptr && alpha_info->alpha_associated && unpremul_alpha) {
+    if (alpha->xsize() != color->xsize() || alpha->ysize() != color->ysize()) {
+      return JXL_FAILURE("Alpha channel dimensions do not match color plane");
+    }
     JXL_ASSIGN_OR_RETURN(
         unpremul,
         Image3F::Create(memory_manager, color->xsize(), color->ysize()));
     JXL_RETURN_IF_ERROR(CopyImageTo(*color, &unpremul));
-    const ImageF* alpha = ib.alpha();
     for (size_t y = 0; y < unpremul.ysize(); y++) {
       UnpremultiplyAlpha(unpremul.PlaneRow(0, y), unpremul.PlaneRow(1, y),
                          unpremul.PlaneRow(2, y), alpha->Row(y),
@@ -524,9 +587,9 @@ Status ConvertToExternal(const jxl::ImageBundle& ib, size_t bits_per_sample,
     channels[c] = &color->Plane(c);
   }
   if (want_alpha) {
-    channels[c++] = ib.alpha();
+    channels[c++] = alpha;
   }
-  JXL_ENSURE(num_channels == c);
+  JXL_DASSERT(num_channels == c);
 
   return ConvertChannelsToExternal(
       channels, num_channels, bits_per_sample, float_out, endianness, stride,
