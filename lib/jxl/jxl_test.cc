@@ -1129,6 +1129,33 @@ JXL_SLOW_TEST(JxlTest, RoundtripLossless8LightningGradient) {
   EXPECT_EQ(ComputeDistance2(t.ppf(), ppf_out), 0.0);
 }
 
+TEST(JxlTest, FastLosslessRepeatedRows) {
+  constexpr size_t kHeight = 15;
+  for (size_t width : {255, 256, 257}) {
+    SCOPED_TRACE(width);
+    TestImage t;
+    ASSERT_TRUE(t.SetDimensions(width, kHeight));
+    JXL_TEST_ASSIGN_OR_DIE(auto frame, t.AddFrame());
+    for (size_t y = 0; y < kHeight; ++y) {
+      for (size_t x = 0; x < width; ++x) {
+        for (size_t c = 0; c < 3; ++c) {
+          // Repeat nonconstant rows, then interrupt the run near the end.
+          const uint8_t value = static_cast<uint8_t>(
+              x * (c + 1) + (y / 5) * 17 + (y % 5 == 4 && x + 1 == width));
+          ASSERT_TRUE(frame.SetValue(y, x, c, value / 255.0f));
+        }
+      }
+    }
+    JXLCompressParams cparams = test::CompressParamsForLossless();
+    cparams.AddOption(JXL_ENC_FRAME_SETTING_EFFORT, 1);
+    JXLDecompressParams dparams;
+    dparams.accepted_formats.push_back(t.ppf().frames[0].color.format);
+    PackedPixelFile ppf_out;
+    ASSERT_GT(Roundtrip(t.ppf(), cparams, dparams, nullptr, &ppf_out), 0u);
+    EXPECT_TRUE(test::SamePixels(t.ppf(), ppf_out));
+  }
+}
+
 JXL_SLOW_TEST(JxlTest, RoundtripLossless8Falcon) {
   ThreadPoolForTests pool(8);
   const std::vector<uint8_t> orig =

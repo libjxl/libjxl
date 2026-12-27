@@ -270,6 +270,14 @@ Status DecodeModularChannelMAANS(BitReader *br, ANSSymbolReader *reader,
           fl_run--;
         }
         r[0] = sv + guess_0;
+        if (y != 0 && channel.w > 1 && sv == 0 && fl_run >= channel.w - 1) {
+          // The first sample equals the one above. Each subsequent zero
+          // residual then has west equal to northwest, so its prediction
+          // is also the sample above.
+          std::copy_n(rtop + 1, channel.w - 1, r + 1);
+          fl_run -= channel.w - 1;
+          continue;
+        }
         for (size_t x = 1; x < channel.w; x++) {
           pixel_type left = r[x - 1];
           pixel_type top = rtop[x];
