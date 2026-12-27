@@ -9,6 +9,7 @@
 #include <jxl/types.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -46,48 +47,68 @@ using hwy::HWY_NAMESPACE::Mul;
 using hwy::HWY_NAMESPACE::NearestInt;
 
 // TODO(jon): check if this can be replaced by a FloatToU16 function
-void FloatToU32(const float* in, uint32_t* out, size_t num, float mul,
-                size_t bits_per_sample) {
+void FloatToU32(Span<const float> in, Span<uint32_t> out, size_t num,
+                float mul) {
   const HWY_FULL(float) d;
   const hwy::HWY_NAMESPACE::Rebind<uint32_t, decltype(d)> du;
+
+  // `in` and `out` cover the full padded rows (see the row padding contract in
+  // lib/jxl/image.h), so vector accesses of `Lanes(d)` elements starting at a
+  // valid sample never leave the spans.
+  const size_t num_round_up = RoundUpTo(num, Lanes(d));
+  JXL_DASSERT(num_round_up <= in.size());
+  JXL_DASSERT(num_round_up <= out.size());
 
   // Unpoison accessing partially-uninitialized vectors with memory sanitizer.
   // This is because we run NearestInt() on the vector, which triggers MSAN even
   // it is safe to do so since the values are not mixed between lanes.
-  const size_t num_round_up = RoundUpTo(num, Lanes(d));
-  msan::UnpoisonMemory(in + num, sizeof(in[0]) * (num_round_up - num));
+  if (num_round_up > num) {
+    msan::UnpoisonMemory(&in[num], sizeof(in[0]) * (num_round_up - num));
+  }
 
   const auto one = Set(d, 1.0f);
   const auto scale = Set(d, mul);
   for (size_t x = 0; x < num; x += Lanes(d)) {
-    auto v = Load(d, in + x);
+    auto v = Load(d, &in[x]);
     // Clamp turns NaN to 'min'.
     v = Clamp(v, Zero(d), one);
     auto i = NearestInt(Mul(v, scale));
-    Store(BitCast(du, i), du, out + x);
+    Store(BitCast(du, i), du, &out[x]);
   }
 
   // Poison back the output.
-  msan::PoisonMemory(out + num, sizeof(out[0]) * (num_round_up - num));
+  if (num_round_up > num) {
+    msan::PoisonMemory(&out[num], sizeof(out[0]) * (num_round_up - num));
+  }
 }
 
-void FloatToF16(const float* in, hwy::float16_t* out, size_t num) {
+void FloatToF16(Span<const float> in, Span<hwy::float16_t> out, size_t num) {
   const HWY_FULL(float) d;
   const hwy::HWY_NAMESPACE::Rebind<hwy::float16_t, decltype(d)> du;
 
+  // `in` and `out` cover the full padded rows (see the row padding contract in
+  // lib/jxl/image.h), so vector accesses of `Lanes(d)` elements starting at a
+  // valid sample never leave the spans.
+  const size_t num_round_up = RoundUpTo(num, Lanes(d));
+  JXL_DASSERT(num_round_up <= in.size());
+  JXL_DASSERT(num_round_up <= out.size());
+
   // Unpoison accessing partially-uninitialized vectors with memory sanitizer.
   // This is because we run DemoteTo() on the vector which triggers msan.
-  const size_t num_round_up = RoundUpTo(num, Lanes(d));
-  msan::UnpoisonMemory(in + num, sizeof(in[0]) * (num_round_up - num));
+  if (num_round_up > num) {
+    msan::UnpoisonMemory(&in[num], sizeof(in[0]) * (num_round_up - num));
+  }
 
   for (size_t x = 0; x < num; x += Lanes(d)) {
-    auto v = Load(d, in + x);
+    auto v = Load(d, &in[x]);
     auto v16 = DemoteTo(du, v);
-    Store(v16, du, out + x);
+    Store(v16, du, &out[x]);
   }
 
   // Poison back the output.
-  msan::PoisonMemory(out + num, sizeof(out[0]) * (num_round_up - num));
+  if (num_round_up > num) {
+    msan::PoisonMemory(&out[num], sizeof(out[0]) * (num_round_up - num));
+  }
 }
 
 // NOLINTNEXTLINE(google-readability-namespace-comments)
@@ -128,8 +149,8 @@ Status UndoOrientation(jxl::Orientation undo_orientation, const Plane<T>& image,
     const auto process_row = [&](const uint32_t task,
                                  size_t /*thread*/) -> Status {
       const int64_t y = task;
-      const T* JXL_RESTRICT row_in = image.Row(y);
-      T* JXL_RESTRICT row_out = out.Row(y);
+      const Span<const T> row_in(image.Row(y), xsize);
+      const Span<T> row_out(out.Row(y), xsize);
       for (size_t x = 0; x < xsize; ++x) {
         row_out[xsize - x - 1] = row_in[x];
       }
@@ -143,8 +164,8 @@ Status UndoOrientation(jxl::Orientation undo_orientation, const Plane<T>& image,
     const auto process_row = [&](const uint32_t task,
                                  size_t /*thread*/) -> Status {
       const int64_t y = task;
-      const T* JXL_RESTRICT row_in = image.Row(y);
-      T* JXL_RESTRICT row_out = out.Row(ysize - y - 1);
+      const Span<const T> row_in(image.Row(y), xsize);
+      const Span<T> row_out(out.Row(ysize - y - 1), xsize);
       for (size_t x = 0; x < xsize; ++x) {
         row_out[xsize - x - 1] = row_in[x];
       }
@@ -158,8 +179,8 @@ Status UndoOrientation(jxl::Orientation undo_orientation, const Plane<T>& image,
     const auto process_row = [&](const uint32_t task,
                                  size_t /*thread*/) -> Status {
       const int64_t y = task;
-      const T* JXL_RESTRICT row_in = image.Row(y);
-      T* JXL_RESTRICT row_out = out.Row(ysize - y - 1);
+      const Span<const T> row_in(image.Row(y), xsize);
+      const Span<T> row_out(out.Row(ysize - y - 1), xsize);
       for (size_t x = 0; x < xsize; ++x) {
         row_out[x] = row_in[x];
       }
@@ -173,9 +194,9 @@ Status UndoOrientation(jxl::Orientation undo_orientation, const Plane<T>& image,
     const auto process_row = [&](const uint32_t task,
                                  size_t /*thread*/) -> Status {
       const int64_t y = task;
-      const T* JXL_RESTRICT row_in = image.Row(y);
+      const Span<const T> row_in(image.Row(y), xsize);
       for (size_t x = 0; x < xsize; ++x) {
-        out.Row(x)[y] = row_in[x];
+        Span<T>(out.Row(x), ysize)[y] = row_in[x];
       }
       return true;
     };
@@ -187,9 +208,9 @@ Status UndoOrientation(jxl::Orientation undo_orientation, const Plane<T>& image,
     const auto process_row = [&](const uint32_t task,
                                  size_t /*thread*/) -> Status {
       const int64_t y = task;
-      const T* JXL_RESTRICT row_in = image.Row(y);
+      const Span<const T> row_in(image.Row(y), xsize);
       for (size_t x = 0; x < xsize; ++x) {
-        out.Row(x)[ysize - y - 1] = row_in[x];
+        Span<T>(out.Row(x), ysize)[ysize - y - 1] = row_in[x];
       }
       return true;
     };
@@ -201,9 +222,9 @@ Status UndoOrientation(jxl::Orientation undo_orientation, const Plane<T>& image,
     const auto process_row = [&](const uint32_t task,
                                  size_t /*thread*/) -> Status {
       const int64_t y = task;
-      const T* JXL_RESTRICT row_in = image.Row(y);
+      const Span<const T> row_in(image.Row(y), xsize);
       for (size_t x = 0; x < xsize; ++x) {
-        out.Row(xsize - x - 1)[ysize - y - 1] = row_in[x];
+        Span<T>(out.Row(xsize - x - 1), ysize)[ysize - y - 1] = row_in[x];
       }
       return true;
     };
@@ -215,9 +236,9 @@ Status UndoOrientation(jxl::Orientation undo_orientation, const Plane<T>& image,
     const auto process_row = [&](const uint32_t task,
                                  size_t /*thread*/) -> Status {
       const int64_t y = task;
-      const T* JXL_RESTRICT row_in = image.Row(y);
+      const Span<const T> row_in(image.Row(y), xsize);
       for (size_t x = 0; x < xsize; ++x) {
-        out.Row(xsize - x - 1)[y] = row_in[x];
+        Span<T>(out.Row(xsize - x - 1), ysize)[y] = row_in[x];
       }
       return true;
     };
@@ -234,10 +255,34 @@ HWY_EXPORT(FloatToF16);
 
 namespace {
 
+// Highway's HWY_DYNAMIC_DISPATCH expands to a runtime-indexed subscript on the
+// exported function-pointer table, which triggers an -Wunsafe-buffer-usage
+// diagnostic at its call site. Accessing the same table through a
+// bounds-checked Span keeps the exact dispatch semantics (including the
+// first-call initialization through entry 0) without the diagnostic.
+template <typename FnPtr, size_t N>
+FnPtr SafeDispatchEntry(FnPtr (&table)[N], size_t index) {
+  return Span<FnPtr>(table, N)[index];
+}
+
+void DispatchFloatToU32(Span<const float> in, Span<uint32_t> out, size_t num,
+                        float mul) {
+  SafeDispatchEntry(FloatToU32HighwayDispatchTable,
+                    hwy::GetChosenTarget().GetIndex())(in, out, num, mul);
+}
+
+void DispatchFloatToF16(Span<const float> in, Span<hwy::float16_t> out,
+                        size_t num) {
+  SafeDispatchEntry(FloatToF16HighwayDispatchTable,
+                    hwy::GetChosenTarget().GetIndex())(in, out, num);
+}
+
 using StoreFuncType = void(uint32_t value, uint8_t* dest);
 template <StoreFuncType StoreFunc>
-void StoreUintRow(uint32_t* JXL_RESTRICT* rows_u32, size_t num_channels,
-                  size_t xsize, size_t bytes_per_sample, Span<uint8_t> out) {
+void StoreUintRow(
+    const std::array<Span<uint32_t>, kConvertMaxChannels>& rows_u32,
+    size_t num_channels, size_t xsize, size_t bytes_per_sample,
+    Span<uint8_t> out) {
   // The output row `out` is a bounds-carrying view of exactly the validated
   // scanline (`row_size` bytes). The highest byte written below is
   // `num_channels * xsize * bytes_per_sample - 1`; assert it fits so the
@@ -253,8 +298,9 @@ void StoreUintRow(uint32_t* JXL_RESTRICT* rows_u32, size_t num_channels,
 }
 
 template <void(StoreFunc)(float, uint8_t*)>
-void StoreFloatRow(const float* JXL_RESTRICT* rows_in, size_t num_channels,
-                   size_t xsize, Span<uint8_t> out) {
+void StoreFloatRow(
+    const std::array<Span<const float>, kConvertMaxChannels>& rows_in,
+    size_t num_channels, size_t xsize, Span<uint8_t> out) {
   JXL_DASSERT(num_channels * xsize * sizeof(float) <= out.size());
   for (size_t x = 0; x < xsize; ++x) {
     for (size_t c = 0; c < num_channels; c++) {
@@ -285,7 +331,8 @@ Status ConvertChannelsToExternal(const ImageF* in_channels[],
         "Must provide either an out_image or an out_callback, but not both.");
   }
   std::vector<const ImageF*> channels;
-  channels.assign(in_channels, in_channels + num_channels);
+  const Span<const ImageF* const> input_channels(in_channels, num_channels);
+  channels.assign(input_channels.begin(), input_channels.end());
 
   const size_t bytes_per_channel = DivCeil(bits_per_sample, jxl::kBitsPerByte);
   const size_t bytes_per_pixel = num_channels * bytes_per_channel;
@@ -309,7 +356,7 @@ Status ConvertChannelsToExternal(const ImageF* in_channels[],
   };
 
   // Channels used to store the transformed original channels if needed.
-  ImageF temp_channels[kConvertMaxChannels];
+  std::array<ImageF, kConvertMaxChannels> temp_channels;
   if (undo_orientation != Orientation::kIdentity) {
     for (size_t c = 0; c < num_channels; ++c) {
       if (channels[c]) {
@@ -366,22 +413,31 @@ Status ConvertChannelsToExternal(const ImageF* in_channels[],
       const auto process_row = [&](const uint32_t task,
                                    const size_t thread) -> Status {
         const int64_t y = task;
-        const float* JXL_RESTRICT row_in[kConvertMaxChannels];
+        std::array<Span<const float>, kConvertMaxChannels> row_in;
         for (size_t c = 0; c < num_channels; c++) {
-          row_in[c] = channels[c] ? channels[c]->Row(y) : ones.Row(0);
+          const ImageF* ch = channels[c];
+          row_in[c] = ch ? Span<const float>(ch->Row(y), ch->PixelsPerRow())
+                         : Span<const float>(ones.Row(0), ones.PixelsPerRow());
         }
-        hwy::float16_t* JXL_RESTRICT row_f16[kConvertMaxChannels];
+        std::array<Span<hwy::float16_t>, kConvertMaxChannels> row_f16;
         for (size_t c = 0; c < num_channels; c++) {
-          row_f16[c] = f16_cache.Row(c + thread * num_channels);
-          HWY_DYNAMIC_DISPATCH(FloatToF16)
-          (row_in[c], row_f16[c], xsize);
+          row_f16[c] = Span<hwy::float16_t>(
+              f16_cache.Row(c + thread * num_channels),
+              static_cast<size_t>(f16_cache.PixelsPerRow()));
         }
-        uint8_t* row_out =
-            out_callback.IsPresent()
-                ? row_out_callback[thread].data()
-                : &(reinterpret_cast<uint8_t*>(out_image))[stride * y];
-        // Bounds-carrying view of exactly the validated scanline.
-        Span<uint8_t> out_span(row_out, row_size);
+        for (size_t c = 0; c < num_channels; c++) {
+          DispatchFloatToF16(row_in[c], row_f16[c], xsize);
+        }
+        Span<uint8_t> out_span;
+        if (out_callback.IsPresent()) {
+          out_span = Span<uint8_t>(row_out_callback[thread].data(), row_size);
+        } else {
+          JXL_ASSIGN_OR_RETURN(
+              out_span,
+              Span<uint8_t>(reinterpret_cast<uint8_t*>(out_image), out_size)
+                  .subspan(stride * y, row_size));
+        }
+        uint8_t* row_out = out_span.data();
         // interleave the one scanline
         Span<hwy::float16_t> row_f16_out(
             reinterpret_cast<hwy::float16_t*>(row_out),
@@ -413,14 +469,21 @@ Status ConvertChannelsToExternal(const ImageF* in_channels[],
       const auto process_row = [&](const uint32_t task,
                                    const size_t thread) -> Status {
         const int64_t y = task;
-        uint8_t* row_out =
-            out_callback.IsPresent()
-                ? row_out_callback[thread].data()
-                : &(reinterpret_cast<uint8_t*>(out_image))[stride * y];
-        Span<uint8_t> out_span(row_out, row_size);
-        const float* JXL_RESTRICT row_in[kConvertMaxChannels];
+        Span<uint8_t> out_span;
+        if (out_callback.IsPresent()) {
+          out_span = Span<uint8_t>(row_out_callback[thread].data(), row_size);
+        } else {
+          JXL_ASSIGN_OR_RETURN(
+              out_span,
+              Span<uint8_t>(reinterpret_cast<uint8_t*>(out_image), out_size)
+                  .subspan(stride * y, row_size));
+        }
+        uint8_t* row_out = out_span.data();
+        std::array<Span<const float>, kConvertMaxChannels> row_in;
         for (size_t c = 0; c < num_channels; c++) {
-          row_in[c] = channels[c] ? channels[c]->Row(y) : ones.Row(0);
+          const ImageF* ch = channels[c];
+          row_in[c] = ch ? Span<const float>(ch->Row(y), ch->PixelsPerRow())
+                         : Span<const float>(ones.Row(0), ones.PixelsPerRow());
         }
         if (little_endian) {
           StoreFloatRow<StoreLEFloat>(row_in, num_channels, xsize, out_span);
@@ -452,23 +515,31 @@ Status ConvertChannelsToExternal(const ImageF* in_channels[],
     const auto process_row = [&](const uint32_t task,
                                  const size_t thread) -> Status {
       const int64_t y = task;
-      uint8_t* row_out =
-          out_callback.IsPresent()
-              ? row_out_callback[thread].data()
-              : &(reinterpret_cast<uint8_t*>(out_image))[stride * y];
-      Span<uint8_t> out_span(row_out, row_size);
-      const float* JXL_RESTRICT row_in[kConvertMaxChannels];
-      for (size_t c = 0; c < num_channels; c++) {
-        row_in[c] = channels[c] ? channels[c]->Row(y) : ones.Row(0);
+      Span<uint8_t> out_span;
+      if (out_callback.IsPresent()) {
+        out_span = Span<uint8_t>(row_out_callback[thread].data(), row_size);
+      } else {
+        JXL_ASSIGN_OR_RETURN(
+            out_span,
+            Span<uint8_t>(reinterpret_cast<uint8_t*>(out_image), out_size)
+                .subspan(stride * y, row_size));
       }
-      uint32_t* JXL_RESTRICT row_u32[kConvertMaxChannels];
+      uint8_t* row_out = out_span.data();
+      std::array<Span<const float>, kConvertMaxChannels> row_in;
       for (size_t c = 0; c < num_channels; c++) {
-        row_u32[c] = u32_cache.Row(c + thread * num_channels);
+        const ImageF* ch = channels[c];
+        row_in[c] = ch ? Span<const float>(ch->Row(y), ch->PixelsPerRow())
+                       : Span<const float>(ones.Row(0), ones.PixelsPerRow());
+      }
+      std::array<Span<uint32_t>, kConvertMaxChannels> row_u32;
+      for (size_t c = 0; c < num_channels; c++) {
+        row_u32[c] =
+            Span<uint32_t>(u32_cache.Row(c + thread * num_channels),
+                           static_cast<size_t>(u32_cache.PixelsPerRow()));
         // row_u32[] is a per-thread temporary row storage, this isn't
         // intended to be initialized on a previous run.
-        msan::PoisonMemory(row_u32[c], xsize * sizeof(row_u32[c][0]));
-        HWY_DYNAMIC_DISPATCH(FloatToU32)
-        (row_in[c], row_u32[c], xsize, mul, bits_per_sample);
+        msan::PoisonMemory(row_u32[c].data(), xsize * sizeof(uint32_t));
+        DispatchFloatToU32(row_in[c], row_u32[c], xsize, mul);
       }
       if (bits_per_sample <= 8) {
         StoreUintRow<Store8>(row_u32, num_channels, xsize, 1, out_span);
@@ -518,7 +589,7 @@ Status ConvertToExternal(const jxl::ImageBundle& ib, size_t bits_per_sample,
     color = &unpremul;
   }
 
-  const ImageF* channels[kConvertMaxChannels];
+  std::array<const ImageF*, kConvertMaxChannels> channels;
   size_t c = 0;
   for (; c < color_channels; c++) {
     channels[c] = &color->Plane(c);
@@ -529,8 +600,8 @@ Status ConvertToExternal(const jxl::ImageBundle& ib, size_t bits_per_sample,
   JXL_ENSURE(num_channels == c);
 
   return ConvertChannelsToExternal(
-      channels, num_channels, bits_per_sample, float_out, endianness, stride,
-      pool, out_image, out_size, out_callback, undo_orientation);
+      channels.data(), num_channels, bits_per_sample, float_out, endianness,
+      stride, pool, out_image, out_size, out_callback, undo_orientation);
 }
 
 }  // namespace jxl
