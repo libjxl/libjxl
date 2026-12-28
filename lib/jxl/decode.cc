@@ -15,10 +15,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <utility>
@@ -154,6 +156,9 @@ uint32_t JxlDecoderVersion(void) {
 }
 
 JxlSignature JxlSignatureCheck(const uint8_t* buf, size_t len) {
+  if (buf == nullptr) {
+    return len == 0 ? JXL_SIG_NOT_ENOUGH_BYTES : JXL_SIG_INVALID;
+  }
   size_t pos = 0;
   return ReadSignature(buf, len, &pos);
 }
@@ -857,7 +862,13 @@ void JxlDecoderSkipFrames(JxlDecoder* dec, size_t amount) {
   // middle of already skipping frames, the user cannot know how many frames
   // have already been skipped internally so far so an absolute value cannot
   // be defined.
-  dec->skip_frames += amount;
+  // Saturate instead of wrapping: a wrapped count would silently stop
+  // skipping (or skip a different set of frames than requested).
+  if (amount > std::numeric_limits<size_t>::max() - dec->skip_frames) {
+    dec->skip_frames = std::numeric_limits<size_t>::max();
+  } else {
+    dec->skip_frames += amount;
+  }
 
   dec->frame_required.clear();
   size_t next_frame = dec->external_frames + dec->skip_frames;
@@ -1564,6 +1575,9 @@ JxlDecoderStatus JxlDecoderSetInput(JxlDecoder* dec, const uint8_t* data,
   if (dec->input_closed) {
     return JXL_API_ERROR("input already closed");
   }
+  if (data == nullptr && size != 0) {
+    return JXL_API_ERROR("input data is null but size is nonzero");
+  }
 
   dec->next_in = data;
   dec->avail_in = size;
@@ -1582,6 +1596,9 @@ void JxlDecoderCloseInput(JxlDecoder* dec) { dec->input_closed = true; }
 JxlDecoderStatus JxlDecoderSetJPEGBuffer(JxlDecoder* dec, uint8_t* data,
                                          size_t size) {
 #if JPEGXL_ENABLE_TRANSCODE_JPEG
+  if (data == nullptr && size != 0) {
+    return JXL_API_ERROR("JPEG buffer is null but size is nonzero");
+  }
   // JPEG reconstruction buffer can only set and updated before or during the
   // first frame, the reconstruction box refers to the first frame and in
   // theory multi-frame images should not be used with a jbrd box.
@@ -2288,6 +2305,7 @@ JxlDecoderStatus JxlDecoderGetExtraChannelInfo(const JxlDecoder* dec,
       dec->metadata.m.extra_channel_info;
 
   if (index >= channels.size()) return JXL_DEC_ERROR;  // out of bounds
+  if (info == nullptr) return JXL_API_ERROR("info output is null");
   const jxl::ExtraChannelInfo& channel = channels[index];
 
   info->type = static_cast<JxlExtraChannelType>(channel.type);
@@ -2321,6 +2339,7 @@ JxlDecoderStatus JxlDecoderGetExtraChannelName(const JxlDecoder* dec,
 
   // Also need null-termination character
   if (channel.name.size() + 1 > size) return JXL_DEC_ERROR;
+  if (name == nullptr) return JXL_API_ERROR("name output is null");
 
   memcpy(name, channel.name.c_str(), channel.name.size() + 1);
 
@@ -2403,6 +2422,9 @@ JxlDecoderStatus JxlDecoderGetColorAsICCProfile(const JxlDecoder* dec,
       JxlDecoderGetICCProfileSize(dec, target, &wanted_size);
   if (status != JXL_DEC_SUCCESS) return status;
   if (size < wanted_size) return JXL_API_ERROR("ICC profile output too small");
+  if (icc_profile == nullptr && wanted_size != 0) {
+    return JXL_API_ERROR("ICC profile output is null");
+  }
 
   const jxl::ColorEncoding* jxl_color_encoding = nullptr;
   status = GetColorEncodingForTarget(dec, target, &jxl_color_encoding);
@@ -2420,6 +2442,9 @@ namespace {
 // all error checking required for size checking and format validity.
 JxlDecoderStatus PrepareSizeCheck(const JxlDecoder* dec,
                                   const JxlPixelFormat* format, size_t* bits) {
+  if (format == nullptr) {
+    return JXL_API_ERROR("pixel format is null");
+  }
   if (!dec->got_basic_info) {
     // Don't know image dimensions yet, cannot check for valid size.
     return JXL_DEC_NEED_MORE_INPUT;
@@ -2472,6 +2497,16 @@ JxlDecoderStatus JxlDecoderFlushImage(JxlDecoder* dec) {
 
 JXL_EXPORT JxlDecoderStatus JxlDecoderSetCms(JxlDecoder* dec,
                                              const JxlCmsInterface cms) {
+  // Every callback is called unconditionally on some path (for example
+  // set_fields_from_icc when an ICC profile is present), so an incomplete
+  // interface must be rejected here rather than called through later.
+  // Validate before mutating any state, so a rejected call does not leave
+  // the decoder believing a CMS was set.
+  if (cms.set_fields_from_icc == nullptr || cms.init == nullptr ||
+      cms.get_src_buf == nullptr || cms.get_dst_buf == nullptr ||
+      cms.run == nullptr || cms.destroy == nullptr) {
+    return JXL_API_ERROR("CMS interface is missing required callbacks");
+  }
   if (!dec->passes_state) {
     dec->passes_state =
         jxl::make_unique<jxl::PassesDecoderState>(&dec->memory_manager);
@@ -2485,6 +2520,9 @@ static JxlDecoderStatus GetMinSize(const JxlDecoder* dec,
                                    const JxlPixelFormat* format,
                                    size_t num_channels, size_t* min_size,
                                    bool preview) {
+  if (min_size == nullptr) {
+    return JXL_API_ERROR("size output is null");
+  }
   size_t bits;
   JxlDecoderStatus status = PrepareSizeCheck(dec, format, &bits);
   if (status != JXL_DEC_SUCCESS) return status;
@@ -2520,6 +2558,9 @@ static JxlDecoderStatus GetMinSize(const JxlDecoder* dec,
 
 JXL_EXPORT JxlDecoderStatus JxlDecoderPreviewOutBufferSize(
     const JxlDecoder* dec, const JxlPixelFormat* format, size_t* size) {
+  if (format == nullptr) {
+    return JXL_API_ERROR("pixel format is null");
+  }
   if (format->num_channels < 3 &&
       !dec->image_metadata.color_encoding.IsGray()) {
     return JXL_API_ERROR("Number of channels is too low for color output");
@@ -2533,6 +2574,12 @@ JXL_EXPORT JxlDecoderStatus JxlDecoderSetPreviewOutBuffer(
       !(dec->orig_events_wanted & JXL_DEC_PREVIEW_IMAGE) ||
       dec->got_preview_image || !dec->preview_frame) {
     return JXL_API_ERROR("No preview out buffer needed at this time");
+  }
+  if (format == nullptr) {
+    return JXL_API_ERROR("pixel format is null");
+  }
+  if (buffer == nullptr) {
+    return JXL_API_ERROR("preview output buffer is null");
   }
   if (format->num_channels < 3 &&
       !dec->image_metadata.color_encoding.IsGray()) {
@@ -2560,6 +2607,9 @@ JXL_EXPORT JxlDecoderStatus JxlDecoderSetPreviewOutBuffer(
 
 JXL_EXPORT JxlDecoderStatus JxlDecoderImageOutBufferSize(
     const JxlDecoder* dec, const JxlPixelFormat* format, size_t* size) {
+  if (format == nullptr) {
+    return JXL_API_ERROR("pixel format is null");
+  }
   if (format->num_channels < 3 &&
       !dec->image_metadata.color_encoding.IsGray()) {
     return JXL_API_ERROR("Number of channels is too low for color output");
@@ -2578,6 +2628,15 @@ JxlDecoderStatus JxlDecoderSetImageOutBuffer(JxlDecoder* dec,
   if (dec->image_out_buffer_set && !!dec->image_out_run_callback) {
     return JXL_API_ERROR(
         "Cannot change from image out callback to image out buffer");
+  }
+  if (format == nullptr) {
+    return JXL_API_ERROR("pixel format is null");
+  }
+  if (buffer == nullptr) {
+    // A null buffer used to be accepted here and then treated downstream
+    // as "no output" (and bypassed the wrong-buffer guard, which keys off
+    // a non-null buffer), silently discarding the decoded frame.
+    return JXL_API_ERROR("image output buffer is null");
   }
   if (format->num_channels < 3 &&
       !dec->image_metadata.color_encoding.IsGray()) {
@@ -2621,6 +2680,9 @@ JxlDecoderStatus JxlDecoderSetExtraChannelBuffer(JxlDecoder* dec,
                                                  const JxlPixelFormat* format,
                                                  void* buffer, size_t size,
                                                  uint32_t index) {
+  if (buffer == nullptr) {
+    return JXL_API_ERROR("extra channel output buffer is null");
+  }
   size_t min_size;
   // This also checks whether the format and index are valid and supported and
   // basic info is available.
@@ -2649,8 +2711,12 @@ JxlDecoderStatus JxlDecoderSetImageOutCallback(JxlDecoder* dec,
                                                const JxlPixelFormat* format,
                                                JxlImageOutCallback callback,
                                                void* opaque) {
-  dec->simple_image_out_callback.callback = callback;
-  dec->simple_image_out_callback.opaque = opaque;
+  // The multithreaded variant below rejects null callbacks, but this
+  // wrapper used to let a null callback through inside
+  // simple_image_out_callback, where the run wrapper called it.
+  if (callback == nullptr) {
+    return JXL_API_ERROR("image out callback is null");
+  }
   const auto init_callback =
       +[](void* init_opaque, size_t num_threads, size_t num_pixels_per_thread) {
         // No initialization to do, just reuse init_opaque as run_opaque.
@@ -2665,9 +2731,16 @@ JxlDecoderStatus JxlDecoderSetImageOutCallback(JxlDecoder* dec,
                                   pixels);
       };
   const auto destroy_callback = +[](void* run_opaque) {};
-  return JxlDecoderSetMultithreadedImageOutCallback(
+  JxlDecoderStatus status = JxlDecoderSetMultithreadedImageOutCallback(
       dec, format, init_callback, run_callback,
       /*destroy_callback=*/destroy_callback, &dec->simple_image_out_callback);
+  if (status == JXL_DEC_SUCCESS) {
+    // Only publish the new callback once it is known to be accepted, so a
+    // rejected call cannot replace a previously working callback.
+    dec->simple_image_out_callback.callback = callback;
+    dec->simple_image_out_callback.opaque = opaque;
+  }
+  return status;
 }
 
 JxlDecoderStatus JxlDecoderSetMultithreadedImageOutCallback(
@@ -2705,6 +2778,7 @@ JxlDecoderStatus JxlDecoderGetFrameHeader(const JxlDecoder* dec,
   if (!dec->frame_header || dec->frame_stage == FrameStage::kHeader) {
     return JXL_API_ERROR("no frame header available");
   }
+  if (header == nullptr) return JXL_API_ERROR("frame header output is null");
   const auto& metadata = dec->metadata.m;
   memset(header, 0, sizeof(*header));
   if (metadata.have_animation) {
@@ -2774,6 +2848,9 @@ JxlDecoderStatus JxlDecoderGetExtraChannelBlendInfo(const JxlDecoder* dec,
   if (index >= metadata.num_extra_channels) {
     return JXL_API_ERROR("Invalid extra channel index");
   }
+  if (blend_info == nullptr) {
+    return JXL_API_ERROR("blend info output is null");
+  }
   blend_info->blendmode = static_cast<JxlBlendMode>(
       dec->frame_header->extra_channel_blending_info[index].mode);
   blend_info->source =
@@ -2793,6 +2870,7 @@ JxlDecoderStatus JxlDecoderGetFrameName(const JxlDecoder* dec, char* name,
   if (size < dec->frame_header->name.size() + 1) {
     return JXL_API_ERROR("too small frame name output buffer");
   }
+  if (name == nullptr) return JXL_API_ERROR("frame name output is null");
   memcpy(name, dec->frame_header->name.c_str(),
          dec->frame_header->name.size() + 1);
 
@@ -2873,8 +2951,11 @@ JxlDecoderStatus JxlDecoderSetOutputColorProfile(
 
 JxlDecoderStatus JxlDecoderSetDesiredIntensityTarget(
     JxlDecoder* dec, float desired_intensity_target) {
-  if (desired_intensity_target < 0) {
-    return JXL_API_ERROR("negative intensity target requested");
+  // Also reject NaN (which passes a plain < 0 check and was then silently
+  // ignored by the > 0 checks at the use sites) and infinity.
+  if (!std::isfinite(desired_intensity_target) ||
+      desired_intensity_target < 0) {
+    return JXL_API_ERROR("invalid intensity target requested");
   }
   dec->desired_intensity_target = desired_intensity_target;
   return JXL_DEC_SUCCESS;
@@ -2887,6 +2968,11 @@ JxlDecoderStatus JxlDecoderSetBoxBuffer(JxlDecoder* dec, uint8_t* data,
   }
   if (!dec->box_event) {
     return JXL_API_ERROR("can only set box buffer after box event");
+  }
+  if (data == nullptr && size != 0) {
+    // Otherwise the box content decoder memcpy()s (or Brotli-decompresses)
+    // into the null buffer as soon as box data arrives.
+    return JXL_API_ERROR("box output buffer is null but size is nonzero");
   }
 
   dec->box_out_buffer_set = true;
@@ -2927,6 +3013,7 @@ JxlDecoderStatus JxlDecoderGetBoxType(JxlDecoder* dec, JxlBoxType type,
   if (!dec->box_event) {
     return JXL_API_ERROR("can only get box info after JXL_DEC_BOX event");
   }
+  if (type == nullptr) return JXL_API_ERROR("box type output is null");
   if (decompressed) {
     memcpy(type, dec->box_decoded_type, sizeof(dec->box_decoded_type));
   } else {
@@ -2994,6 +3081,7 @@ JxlDecoderStatus JxlDecoderSetImageOutBitDepth(JxlDecoder* dec,
   if (!dec->image_out_buffer_set) {
     return JXL_API_ERROR("No image out buffer was set.");
   }
+  if (bit_depth == nullptr) return JXL_API_ERROR("bit depth is null");
   JXL_API_RETURN_IF_ERROR(
       VerifyOutputBitDepth(*bit_depth, dec->metadata.m, dec->image_out_format));
   dec->image_out_bit_depth = *bit_depth;
