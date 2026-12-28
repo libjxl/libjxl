@@ -131,6 +131,12 @@ struct CompressArgs {
                            "to help (!).",
                            &verbose, &SetBooleanTrue);
 
+    cmdline->AddOptionValue('t', "num_threads", "THREADS",
+                            "Number of worker threads, default = -1.\n"
+                            "    -1 = use machine default. 0 = do not use "
+                            "multithreading.",
+                            &num_threads, &ParseSigned);
+
     cmdline->AddHelpText("\nAdvanced options:", 1);
 
     opt_alpha_distance_id = cmdline->AddOptionValue(
@@ -190,12 +196,6 @@ struct CompressArgs {
         "0 = decode JPEG input to pixels and reencode. "
         "1 = losslessly transcode JPEG data. Default = 1.",
         &lossless_jpeg, &ParseSigned, 1);
-
-    cmdline->AddOptionValue('\0', "num_threads", "THREADS",
-                            "Number of worker threads, default = -1.\n"
-                            "    -1 = use machine default. 0 = do not use "
-                            "multithreading.",
-                            &num_threads, &ParseSigned, 1);
 
     cmdline->AddOptionValue('\0', "photon_noise_iso", "ISO_FILM_SPEED",
                             "Add noise to the image emulating photographic "
