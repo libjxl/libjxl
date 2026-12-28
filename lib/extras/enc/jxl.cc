@@ -11,6 +11,7 @@
 #include <jxl/types.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -18,10 +19,95 @@
 #include <vector>
 
 #include "lib/extras/packed_image.h"
+#include "lib/jxl/base/byte_order.h"
 #include "lib/jxl/base/exif.h"
 
 namespace jxl {
 namespace extras {
+
+// JXL_ENC_ERR_JBRD does not identify the failing field. Only on that error,
+// inspect the markers of the already decoded JPEG, without decoding pixels.
+static void ReportJPEGReconstructionError(const std::vector<uint8_t>& jpeg) {
+  struct Table {
+    uint8_t id;
+    std::array<uint16_t, 64> values;
+  };
+  std::array<Table, 3> tables;
+  size_t count = 0;
+  bool referenced[4] = {};
+  size_t markers = 0;
+  size_t pos = 2;  // Skip SOI.
+  for (;;) {
+    // Skip scan data, restart markers, stuffed bytes and fill bytes.
+    // The reader can count gaps as extra markers. Use an upper bound
+    // to avoid diagnosing a table problem at the marker limit.
+    const size_t start = pos;
+    while (pos + 1 < jpeg.size() &&
+           (jpeg[pos] != 0xff || jpeg[pos + 1] == 0 || jpeg[pos + 1] == 0xff ||
+            (jpeg[pos + 1] >= 0xd0 && jpeg[pos + 1] <= 0xd7))) {
+      ++pos;
+    }
+    if (pos + 1 >= jpeg.size()) return;
+    markers += pos == start ? 1 : 2;
+    if (markers > 16384) return;
+    const uint8_t marker = jpeg[pos + 1];
+    pos += 2;
+    if (marker == 0xd9) break;
+    if (jpeg.size() - pos < 2) return;
+    const size_t len = LoadBE16(&jpeg[pos]);
+    if (len < 2 || len > jpeg.size() - pos) return;
+    const size_t end = pos + len;
+    pos += 2;
+    if (marker == 0xdb) {  // DQT can contain multiple definitions.
+      while (pos < end) {
+        if (count == tables.size()) return;  // Four tables are unsupported.
+        Table& table = tables[count++];
+        const uint8_t spec = jpeg[pos++];
+        table.id = spec & 15;
+        const size_t width = 1 + (spec >> 4);
+        if (table.id >= 4 || width > 2 || end - pos < 64 * width) return;
+        for (uint16_t& value : table.values) {
+          value = width == 1 ? jpeg[pos] : LoadBE16(&jpeg[pos]);
+          pos += width;
+        }
+      }
+    } else if (marker >= 0xc0 && marker <= 0xc2) {  // SOF
+      if (end - pos < 6 || end - pos != 6u + 3u * jpeg[pos + 5]) return;
+      for (pos += 6; pos < end; pos += 3) {
+        const uint8_t id = jpeg[pos + 2];
+        if (id >= 4) return;
+        referenced[id] = true;
+      }
+    }
+    pos = end;
+  }
+
+  // FixupIndexes selects the first definition of each referenced ID.
+  // JPEGData::VisitFields can restore unused tables only by copying the
+  // immediately preceding table.
+  bool seen[4] = {};
+  for (size_t i = 0; i < count; ++i) {
+    const unsigned id = tables[i].id;
+    const bool repeated = seen[id];
+    seen[id] = true;
+    if (referenced[id] && !repeated) continue;
+    if (i == 0) {
+      fprintf(stderr, "The first quantization table is unused (DQT id %u).\n",
+              id);
+      return;
+    }
+    if (tables[i].values != tables[i - 1].values) {
+      fprintf(stderr,
+              "The %s quantization table differs from the previous table "
+              "(DQT id %u).\n",
+              repeated ? "redefined" : "unused", id);
+      return;
+    }
+  }
+  if (jpeg.size() - pos > 4260096) {
+    fprintf(stderr, "Too much tail data after the JPEG EOI marker.\n");
+  }
+}
 
 JxlEncoderStatus SetOption(const JXLOption& opt,
                            JxlEncoderFrameSettings* settings) {
@@ -241,9 +327,9 @@ bool EncodeImageJXL(const JXLCompressParams& params, const PackedPixelFile& ppf,
                 "Error while decoding the JPEG image. It may be corrupt (e.g. "
                 "truncated) or of an unsupported type (e.g. CMYK).\n");
       } else if (error == JXL_ENC_ERR_JBRD) {
+        ReportJPEGReconstructionError(*jpeg_bytes);
         fprintf(stderr,
-                "JPEG bitstream reconstruction data could not be created. "
-                "Possibly there is too much tail data.\n"
+                "JPEG bitstream reconstruction data could not be created.\n"
                 "Try using --allow_jpeg_reconstruction 0, to losslessly "
                 "recompress the JPEG image data without bitstream "
                 "reconstruction data.\n");
