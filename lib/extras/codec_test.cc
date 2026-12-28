@@ -680,6 +680,33 @@ TEST(CodecTest, EncodeToPNG) {
                   decoded_ppf.info.bits_per_sample);
 }
 
+TEST(CodecTest, JpegICCProfileSizeLimit) {
+  auto encoder = Encoder::FromExtension(".jpg");
+  if (!encoder) GTEST_SKIP() << "JPEG support is disabled";
+
+  PackedPixelFile ppf;
+  CreateTestImage({Codec::kJPG, 1, 1, /*bits_per_sample=*/8, /*is_gray=*/false,
+                   /*add_alpha=*/false, /*big_endian=*/true,
+                   /*add_extra_channels=*/false},
+                  &ppf);
+  // Each of the 255 APP2 markers can hold 65533 bytes minus a 14-byte header.
+  constexpr size_t kMaxICCSize = 255 * (65533 - 14);
+  ppf.icc.reserve(kMaxICCSize + 1);
+  ppf.icc.resize(kMaxICCSize, 0x7f);
+  EncodedImage encoded;
+  ASSERT_TRUE(encoder->Encode(ppf, &encoded, nullptr));
+  ASSERT_EQ(encoded.bitstreams.size(), 1u);
+  PackedPixelFile decoded;
+  ASSERT_TRUE(
+      DecodeBytes(Bytes(encoded.bitstreams[0]), ColorHints(), &decoded));
+  EXPECT_EQ(ppf.icc, decoded.icc);
+
+#if (!JXL_CRASH_ON_ERROR)
+  ppf.icc.push_back(0);
+  EXPECT_FALSE(encoder->Encode(ppf, &encoded, nullptr));
+#endif
+}
+
 TEST(CodecTest, ExtensionFromPath) {
   // The extension is derived from the final path component only: dots in
   // directory names must not leak into the result, the returned extension

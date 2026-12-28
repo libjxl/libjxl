@@ -57,6 +57,8 @@ constexpr unsigned char kICCSignature[12] = {
     0x49, 0x43, 0x43, 0x5F, 0x50, 0x52, 0x4F, 0x46, 0x49, 0x4C, 0x45, 0x00};
 constexpr int kICCMarker = JPEG_APP0 + 2;
 constexpr size_t kMaxBytesInMarker = 65533;
+constexpr size_t kMaxIccBytesInMarker =
+    kMaxBytesInMarker - sizeof kICCSignature - 2;
 
 constexpr unsigned char kExifSignature[6] = {0x45, 0x78, 0x69,
                                              0x66, 0x00, 0x00};
@@ -203,8 +205,6 @@ Status SetJpegProgression(int progressive_id,
 
 void WriteICCProfile(jpeg_compress_struct* const cinfo,
                      const std::vector<uint8_t>& icc) {
-  constexpr size_t kMaxIccBytesInMarker =
-      kMaxBytesInMarker - sizeof kICCSignature - 2;
   const int num_markers =
       static_cast<int>(DivCeil(icc.size(), kMaxIccBytesInMarker));
   size_t begin = 0;
@@ -284,6 +284,10 @@ Status EncodeWithLibJpeg(const PackedImage& image, const JxlBasicInfo& info,
                          const std::vector<uint8_t>& icc,
                          std::vector<uint8_t> exif, const JpegParams& params,
                          std::vector<uint8_t>* bytes) {
+  // The ICC marker count and sequence number are each one byte.
+  if (icc.size() > 255 * kMaxIccBytesInMarker) {
+    return JXL_FAILURE("ICC profile too large for JPEG");
+  }
   if (BITS_IN_JSAMPLE != 8 || sizeof(JSAMPLE) != 1) {
     return JXL_FAILURE("Only 8 bit JSAMPLE is supported.");
   }
