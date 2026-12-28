@@ -516,6 +516,8 @@ Status DecodeImageEXR(Span<const uint8_t> bytes, const ColorHints& color_hints,
     ppf->color_encoding.primaries_blue_xy[1] = chromaticities.blue.y;
     ppf->color_encoding.white_point_xy[0] = chromaticities.white.x;
     ppf->color_encoding.white_point_xy[1] = chromaticities.white.y;
+  } else if (!color_hints.HasColorHint()) {
+    ppf->color_encoding.rendering_intent = JXL_RENDERING_INTENT_RELATIVE;
   }
 
   // EXR uses binary16 or binary32 floating point format.

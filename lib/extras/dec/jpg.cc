@@ -272,7 +272,11 @@ Status DecodeImageJPG(const Span<const uint8_t> bytes,
       ppf->color_encoding.white_point = JXL_WHITE_POINT_D65;
       ppf->color_encoding.primaries = JXL_PRIMARIES_SRGB;
       ppf->color_encoding.transfer_function = JXL_TRANSFER_FUNCTION_SRGB;
-      ppf->color_encoding.rendering_intent = JXL_RENDERING_INTENT_PERCEPTUAL;
+      // JPEG ignores external color hints. Keep the previous fallback for
+      // callers that supplied one, without interpreting the hint here.
+      ppf->color_encoding.rendering_intent =
+          color_hints.HasColorHint() ? JXL_RENDERING_INTENT_PERCEPTUAL
+                                     : JXL_RENDERING_INTENT_RELATIVE;
     }
     ReadExif(&cinfo, &ppf->metadata.exif);
     if (!ApplyColorHints(color_hints, /*color_already_set=*/true,

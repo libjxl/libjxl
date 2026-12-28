@@ -34,6 +34,14 @@ class ColorHints {
     kv_.emplace_back(key, value);
   }
 
+  // Exif, XMP and JUMBF alone do not specify a color encoding.
+  bool HasColorHint() const {
+    for (const auto& kv : kv_) {
+      if (kv.key == "color_space" || kv.key == "icc") return true;
+    }
+    return false;
+  }
+
   // Calls `func(key, value)` for each key/value in the order they were added,
   // returning false immediately if `func` returns false.
   template <class Func>
