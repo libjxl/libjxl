@@ -171,6 +171,26 @@ void ReadExif(jpeg_decompress_struct* const cinfo,
   }
 }
 
+void ReadXMP(jpeg_decompress_struct* const cinfo, std::vector<uint8_t>* xmp) {
+  // Standard XMP shares APP1 with Exif. The signature includes the final NUL.
+  constexpr uint8_t kXMPSignature[] = "http://ns.adobe.com/xap/1.0/";
+  const Bytes signature(kXMPSignature);
+  for (jpeg_saved_marker_ptr marker = cinfo->marker_list; marker != nullptr;
+       marker = marker->next) {
+    msan::UnpoisonMemory(marker, sizeof(*marker));
+    if (marker->marker != kExifMarker || marker->data == nullptr ||
+        marker->data_length <= signature.size()) {
+      continue;
+    }
+    msan::UnpoisonMemory(marker->data, marker->data_length);
+    Bytes data(marker->data, marker->data_length);
+    if (!std::equal(signature.begin(), signature.end(), data.begin())) continue;
+    if (!data.remove_prefix(signature.size())) return;
+    xmp->assign(data.begin(), data.end());
+    return;
+  }
+}
+
 void MyErrorExit(j_common_ptr cinfo) {
   jmp_buf* env = static_cast<jmp_buf*>(cinfo->client_data);
   (*cinfo->err->output_message)(cinfo);
@@ -275,6 +295,7 @@ Status DecodeImageJPG(const Span<const uint8_t> bytes,
       ppf->color_encoding.rendering_intent = JXL_RENDERING_INTENT_PERCEPTUAL;
     }
     ReadExif(&cinfo, &ppf->metadata.exif);
+    ReadXMP(&cinfo, &ppf->metadata.xmp);
     if (!ApplyColorHints(color_hints, /*color_already_set=*/true,
                          /*is_gray=*/false, ppf)) {
       return failure("ApplyColorHints failed");

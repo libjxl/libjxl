@@ -642,6 +642,19 @@ TEST(CodecTest, FormatNegotiationGrayscaleNoMatch) {
 }
 #endif
 
+TEST(CodecTest, DecodeJpegWithExifAndXmp) {
+  if (!CanDecode(Codec::kJPG)) GTEST_SKIP() << "Missing JPEG support";
+
+  const std::vector<uint8_t> jpeg =
+      jxl::test::ReadTestData("jxl/jpeg_reconstruction/1x1_exif_xmp.jpg");
+  PackedPixelFile ppf;
+  ASSERT_TRUE(DecodeBytes(Bytes(jpeg), ColorHints(), &ppf));
+  EXPECT_EQ(260u, ppf.metadata.exif.size());
+  // The second APP1 segment contains a 29-byte identifier followed by XMP.
+  JXL_TEST_ASSIGN_OR_DIE(Bytes xmp, Bytes(jpeg).subspan(323, 3447));
+  EXPECT_EQ(xmp.Copy(), ppf.metadata.xmp);
+}
+
 TEST(CodecTest, EncodeToPNG) {
   ThreadPool* const pool = nullptr;
 
