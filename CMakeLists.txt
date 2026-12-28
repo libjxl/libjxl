@@ -287,11 +287,33 @@ if(JPEGXL_STATIC)
   # ourselves; for real use case we don't care about stdlib, as it is "granted",
   # so just linking all other libraries is fine.
   if (NOT MSVC AND NOT APPLE)
-    string(APPEND CMAKE_EXE_LINKER_FLAGS " -static")
+    # A plain -static overrides PIE, so the executables would be loaded at a
+    # fixed address. Use -static-pie where the toolchain supports it.
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_LINK_PIE_SUPPORTED)
+      include(CheckCXXSourceCompiles)
+      set(CMAKE_REQUIRED_FLAGS "-fPIE")
+      set(CMAKE_REQUIRED_LINK_OPTIONS "-static-pie")
+      check_cxx_source_compiles("int main() { return 0; }" JXL_HAVE_STATIC_PIE)
+      unset(CMAKE_REQUIRED_FLAGS)
+      unset(CMAKE_REQUIRED_LINK_OPTIONS)
+    endif()
+    if (JXL_HAVE_STATIC_PIE)
+      string(APPEND CMAKE_EXE_LINKER_FLAGS " -static-pie")
+      # CMake appends -pie to PIE executables, which GCC lets override
+      # -static-pie, producing dynamically linked binaries.
+      set(CMAKE_C_LINK_OPTIONS_PIE "-static-pie")
+      set(CMAKE_CXX_LINK_OPTIONS_PIE "-static-pie")
+    else()
+      string(APPEND CMAKE_EXE_LINKER_FLAGS " -static")
+    endif()
   endif()
   if ((NOT WIN32 AND NOT APPLE) OR CYGWIN OR MINGW)
     set(CMAKE_FIND_LIBRARY_SUFFIXES .a)
-    string(APPEND CMAKE_EXE_LINKER_FLAGS " -static-libgcc -static-libstdc++")
+    # Not needed with -static-pie, where clang would switch back to dynamic
+    # linking after libstdc++.
+    if (NOT JXL_HAVE_STATIC_PIE)
+      string(APPEND CMAKE_EXE_LINKER_FLAGS " -static-libgcc -static-libstdc++")
+    endif()
   endif()
 endif()  # JPEGXL_STATIC
 
