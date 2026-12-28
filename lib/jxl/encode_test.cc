@@ -2739,3 +2739,102 @@ TEST(EncodeTest, LossyVarDCTExtremeFloat32Test) {
                        lossless_pos, /*lossless=*/true, /*patches=*/1,
                        /*effort=*/7));
 }
+
+TEST(EncodeTest, ModularIntegerExtremeFloat32Test) {
+  constexpr size_t kSize = 8;
+  const float kInf = std::numeric_limits<float>::infinity();
+  const float kNan = std::numeric_limits<float>::quiet_NaN();
+  const float kMax = std::numeric_limits<float>::max();
+
+  auto try_modular_encode = [&](uint32_t bits_per_sample, bool lossless,
+                                const std::vector<float>& pixels,
+                                bool as_extra_channel) -> JxlEncoderStatus {
+    JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+    JxlBasicInfo info;
+    JxlEncoderInitBasicInfo(&info);
+    info.xsize = kSize;
+    info.ysize = kSize;
+    info.bits_per_sample = bits_per_sample;
+    info.exponent_bits_per_sample = 0;
+    info.num_color_channels = 3;
+    info.uses_original_profile = TO_JXL_BOOL(lossless);
+    if (as_extra_channel) {
+      info.num_extra_channels = 1;
+      info.alpha_bits = bits_per_sample;
+      info.alpha_exponent_bits = 0;
+    }
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetBasicInfo(enc.get(), &info));
+
+    JxlColorEncoding ce = {};
+    JxlColorEncodingSetToLinearSRGB(&ce, /*is_gray=*/JXL_FALSE);
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetColorEncoding(enc.get(), &ce));
+
+    JxlEncoderFrameSettings* fs =
+        JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderFrameSettingsSetOption(
+                                   fs, JXL_ENC_FRAME_SETTING_MODULAR, 1));
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderSetFrameLossless(fs, TO_JXL_BOOL(lossless)));
+    if (!lossless) {
+      EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetFrameDistance(fs, 1.0f));
+    }
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderFrameSettingsSetOption(
+                                   fs, JXL_ENC_FRAME_SETTING_EFFORT, 3));
+
+    const uint32_t num_channels = as_extra_channel ? 4 : 3;
+    JxlPixelFormat fmt = {num_channels, JXL_TYPE_FLOAT, JXL_NATIVE_ENDIAN, 0};
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderAddImageFrame(fs, &fmt, pixels.data(),
+                                      pixels.size() * sizeof(float)));
+    JxlEncoderCloseInput(enc.get());
+    std::vector<uint8_t> out(4096);
+    for (;;) {
+      uint8_t* next_out = out.data();
+      size_t avail_out = out.size();
+      JxlEncoderStatus st =
+          JxlEncoderProcessOutput(enc.get(), &next_out, &avail_out);
+      if (st != JXL_ENC_NEED_MORE_OUTPUT) return st;
+    }
+  };
+
+  for (float bad : {kNan, kInf, -kInf, 1e12f, -1e12f, kMax, -kMax}) {
+    std::vector<float> rgb(kSize * kSize * 3, 0.5f);
+    rgb[0] = bad;
+    // bits <= 22 path in float_to_int
+    EXPECT_EQ(JXL_ENC_ERROR, try_modular_encode(8, /*lossless=*/true, rgb,
+                                                /*as_extra_channel=*/false));
+    // bits > 22 path in float_to_int
+    EXPECT_EQ(JXL_ENC_ERROR, try_modular_encode(24, /*lossless=*/true, rgb,
+                                                /*as_extra_channel=*/false));
+    // Lossy modular XYB path (float_to_int + B-Y channel).
+    // Note: ToXYB clamps negative values via Max(0, ...) before cbrt, so -Inf
+    // and finite inputs may succeed cleanly after clamping, whereas NaN and
+    // +Inf propagate as non-finite and must return JXL_ENC_ERROR.
+    const JxlEncoderStatus lossy_st =
+        try_modular_encode(8, /*lossless=*/false, rgb,
+                           /*as_extra_channel=*/false);
+    if ((bad != bad) || (bad == kInf)) {
+      EXPECT_EQ(JXL_ENC_ERROR, lossy_st);
+    } else {
+      EXPECT_TRUE(lossy_st == JXL_ENC_ERROR || lossy_st == JXL_ENC_SUCCESS);
+    }
+    // Extra channel path in float_to_int
+    std::vector<float> rgba(kSize * kSize * 4, 0.5f);
+    rgba[3] = bad;
+    EXPECT_EQ(JXL_ENC_ERROR, try_modular_encode(8, /*lossless=*/true, rgba,
+                                                /*as_extra_channel=*/true));
+  }
+
+  // Valid finite inputs across <= 22 and > 22 bit integer modular paths.
+  std::vector<float> valid_rgb(kSize * kSize * 3, 0.5f);
+  valid_rgb[0] = 0.0f;
+  valid_rgb[1] = 1.0f;
+  EXPECT_EQ(JXL_ENC_SUCCESS, try_modular_encode(8, /*lossless=*/true, valid_rgb,
+                                                /*as_extra_channel=*/false));
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            try_modular_encode(16, /*lossless=*/true, valid_rgb,
+                               /*as_extra_channel=*/false));
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            try_modular_encode(24, /*lossless=*/true, valid_rgb,
+                               /*as_extra_channel=*/false));
+}

@@ -154,6 +154,18 @@ void QuantizeChannel(Channel& ch, const int q) {
 // convert binary32 float that corresponds to custom [bits]-bit float (with
 // [exp_bits] exponent bits) to a [bits]-bit integer representation that should
 // fit in pixel_type
+JXL_INLINE Status CheckedFloatToPixel(double val, pixel_type* out) {
+  constexpr double kMinExclusive =
+      static_cast<double>(std::numeric_limits<pixel_type>::min()) - 1.0;
+  constexpr double kMaxExclusive =
+      static_cast<double>(std::numeric_limits<pixel_type>::max()) + 1.0;
+  if (!(val > kMinExclusive && val < kMaxExclusive)) {
+    return JXL_FAILURE("Sample value %g is out of integer range", val);
+  }
+  *out = static_cast<pixel_type>(val);
+  return true;
+}
+
 Status float_to_int(const float* const row_in, pixel_type* const row_out,
                     size_t xsize, unsigned int bits, unsigned int exp_bits,
                     bool fp, double dfactor) {
@@ -161,12 +173,14 @@ Status float_to_int(const float* const row_in, pixel_type* const row_out,
   if (!fp) {
     if (bits > 22) {
       for (size_t x = 0; x < xsize; ++x) {
-        row_out[x] = row_in[x] * dfactor + (row_in[x] < 0 ? -0.5 : 0.5);
+        double val = row_in[x] * dfactor + (row_in[x] < 0 ? -0.5 : 0.5);
+        JXL_RETURN_IF_ERROR(CheckedFloatToPixel(val, &row_out[x]));
       }
     } else {
       float factor = dfactor;
       for (size_t x = 0; x < xsize; ++x) {
-        row_out[x] = row_in[x] * factor + (row_in[x] < 0 ? -0.5f : 0.5f);
+        float val = row_in[x] * factor + (row_in[x] < 0 ? -0.5f : 0.5f);
+        JXL_RETURN_IF_ERROR(CheckedFloatToPixel(val, &row_out[x]));
       }
     }
     return true;
@@ -820,8 +834,16 @@ Status ModularFrameEncoder::ComputeEncodingData(
           pixel_type* const JXL_RESTRICT row_Y = gi.channel[0].Row(y);
           for (size_t x = 0; x < xsize; ++x) {
             // TODO(eustas): check if std::roundf is appropriate
-            row_out[x] = row_in[x] * factor + 0.5f;
-            row_out[x] -= row_Y[x];
+            pixel_type b_val;
+            JXL_RETURN_IF_ERROR(
+                CheckedFloatToPixel(row_in[x] * factor + 0.5f, &b_val));
+            int64_t diff =
+                static_cast<int64_t>(b_val) - static_cast<int64_t>(row_Y[x]);
+            if (diff < std::numeric_limits<pixel_type>::min() ||
+                diff > std::numeric_limits<pixel_type>::max()) {
+              return JXL_FAILURE("XYB modular B-Y sample out of integer range");
+            }
+            row_out[x] = static_cast<pixel_type>(diff);
           }
         }
       } else {
