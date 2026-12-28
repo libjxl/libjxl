@@ -112,9 +112,12 @@ bool SpeedStats::Print(size_t worker_threads) {
     reps_str = ", " + std::to_string(reps) + " reps";
   }
 
-  fprintf(stderr, "%d x %d%s%s%s, %d threads.\n", static_cast<int>(xsize_),
+  // With no workers, the calling thread runs the tasks.
+  const size_t num_threads = std::max<size_t>(worker_threads, 1);
+  fprintf(stderr, "%d x %d%s%s%s, %d thread%s.\n", static_cast<int>(xsize_),
           static_cast<int>(ysize_), mps_stats.c_str(), mbs_stats.c_str(),
-          reps_str.c_str(), static_cast<int>(worker_threads));
+          reps_str.c_str(), static_cast<int>(num_threads),
+          num_threads == 1 ? "" : "s");
   return true;
 }
 
