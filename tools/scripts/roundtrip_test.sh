@@ -21,6 +21,18 @@ cleanup() {
 }
 trap 'retcode=$?; { set +x; } 2>/dev/null; cleanup' INT TERM EXIT
 
+thread_count_test() {
+  local infn="${JPEGXL_TEST_DATA_PATH}/jxl/flower/flower_small.rgb.depth8.ppm"
+  local jxlfn="${tmpdir}/threads.jxl"
+  local expected=", $2."
+  local stats
+
+  stats=$("${encoder}" "${infn}" "${jxlfn}" -e 1 --num_threads "$1" 2>&1)
+  grep -F "${expected}" <<< "${stats}"
+  stats=$("${decoder}" "${jxlfn}" "${tmpdir}/out.ppm" --num_threads "$1" 2>&1)
+  grep -F "${expected}" <<< "${stats}"
+}
+
 roundtrip_lossless_pnm_test() {
   local infn="${JPEGXL_TEST_DATA_PATH}/$1"
   local jxlfn="$(mktemp -p "$tmpdir")"
@@ -113,6 +125,10 @@ main() {
   local encoder="${build_dir}/tools/cjxl"
   local decoder="${build_dir}/tools/djxl"
   local comparator="${build_dir}/tools/ssimulacra_main"
+
+  thread_count_test 0 "1 thread"
+  thread_count_test 1 "1 thread"
+  thread_count_test 2 "2 threads"
 
   roundtrip_test "jxl/flower/flower_small.rgb.png" "-e 1" 0.02
   roundtrip_test "jxl/flower/flower_small.rgb.png" "-e 1 -d 0.0" 0.0
