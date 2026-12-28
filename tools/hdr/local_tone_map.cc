@@ -367,9 +367,9 @@ int main(int argc, const char** argv) {
   JPEGXL_TOOLS_CHECK(jpegxl::tools::WriteFile(output_filename, encoded));
 
   if (parser.GetOption(output_hdr_filename_option)->matched()) {
-    std::vector<uint8_t> encoded;
-    JPEGXL_TOOLS_CHECK(jpegxl::tools::ReadFile(input_filename, &encoded));
-    JPEGXL_TOOLS_CHECK(jxl::SetFromBytes(jxl::Bytes(encoded), color_hints,
+    std::vector<uint8_t> hdr_input;
+    JPEGXL_TOOLS_CHECK(jpegxl::tools::ReadFile(input_filename, &hdr_input));
+    JPEGXL_TOOLS_CHECK(jxl::SetFromBytes(jxl::Bytes(hdr_input), color_hints,
                                          image.get(), pool.get()));
     jxl::ColorEncoding p3pq;
     JXL_RETURN_IF_ERROR(p3pq.SetWhitePointType(jxl::WhitePoint::kD65));
