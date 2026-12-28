@@ -78,12 +78,12 @@ struct DecompressArgs {
                            "to help (!).",
                            &verbose, &SetBooleanTrue);
 
-    cmdline->AddHelpText("\nAdvanced options:", 1);
-
-    cmdline->AddOptionValue('\0', "num_threads", "N",
+    cmdline->AddOptionValue('t', "num_threads", "N",
                             "Number of worker threads (-1 == use machine "
                             "default, 0 == do not use multithreading).",
-                            &num_threads, &ParseSigned, 1);
+                            &num_threads, &ParseSigned);
+
+    cmdline->AddHelpText("\nAdvanced options:", 1);
 
     opt_bits_per_sample_id = cmdline->AddOptionValue(
         '\0', "bits_per_sample", "N",
