@@ -31,6 +31,42 @@ roundtrip_lossless_pnm_test() {
   diff "${infn}" "${outfn}"
 }
 
+jpeg_dqt_error_test() {
+  local infn="${JPEGXL_TEST_DATA_PATH}/jxl/flower/flower.png.im_q85_gray.jpg"
+  python3 - "${encoder}" "${infn}" "${tmpdir}" <<'PY'
+from pathlib import Path
+import subprocess
+import sys
+
+encoder, source, tmpdir = sys.argv[1:]
+jpeg = Path(source).read_bytes()
+start = jpeg.index(b'\xff\xdb\x00\x43\x00')  # 8-bit table 0
+end = start + 69
+table = jpeg[start:end]
+unused = table[:4] + b'\x01' + table[5:]
+changed = bytes([table[5] + 1]) + table[6:]
+
+def check(tables, reason):
+    path = Path(tmpdir) / 'dqt.jpg'
+    path.write_bytes(jpeg[:start] + tables + jpeg[end:])
+    result = subprocess.run([encoder, str(path), str(path.with_suffix('.jxl')),
+                             '--lossless_jpeg=1'], stderr=subprocess.PIPE)
+    if (result.returncode != 1 or b'tail data' in result.stderr.lower() or
+            b'JPEG bitstream reconstruction data' not in result.stderr or
+            (reason is None and b'DQT id' in result.stderr) or
+            (reason is not None and reason not in result.stderr)):
+        sys.exit(f'Expected {reason!r}, got {result.stderr!r}')
+
+check(unused + table, b'first quantization table')
+check(table + unused[:5] + changed, b'unused quantization table')
+check(table[:5] + changed + table, b'redefined quantization table')
+# Four tables hit the table count limit before the unused table check.
+check(unused + table * 3, None)
+# Inter-marker bytes also count towards the marker limit.
+check(b'\x01\xff\xfe\x00\x02' * 8200 + unused + table, None)
+PY
+}
+
 roundtrip_test() {
   local infn="${JPEGXL_TEST_DATA_PATH}/$1"
   local encargs="$2"
@@ -125,6 +161,7 @@ main() {
   roundtrip_test "jxl/flower/flower_small.rgb.depth8.ppm" \
 		 "-e 1 -d 0.0 --streaming_input --streaming_output" 0.0
   roundtrip_test "jxl/flower/flower_cropped.jpg" "-e 1" 0.0
+  jpeg_dqt_error_test
 
   roundtrip_test "jxl/flower/flower.png" "-e 6" 0.02
 
