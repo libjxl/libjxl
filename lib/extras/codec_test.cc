@@ -118,6 +118,61 @@ Span<const uint8_t> MakeSpan(const char* str) {
   return Bytes(reinterpret_cast<const uint8_t*>(str), strlen(str));
 }
 
+TEST(CodecTest, UntaggedImagesUseRelativeIntent) {
+  for (const char* path :
+       {"jxl/flower/flower_small.rgb.depth8.ppm",
+        "jxl/flower/flower_small.g.depth8.pgm",
+        "jxl/flower/flower_small.rgba.depth8.pam", "jxl/traffic_light.gif",
+        "jxl/flower/flower_cropped.jpg",
+        "jxl/flower/flower.png.im_q85_gray.jpg"}) {
+    if (!CanDecode(CodecFromPath(path))) continue;
+    const auto bytes = test::ReadTestData(path);
+    PackedPixelFile ppf;
+    ASSERT_TRUE(DecodeBytes(Bytes(bytes), ColorHints(), &ppf)) << path;
+    EXPECT_TRUE(ppf.icc.empty()) << path;
+    EXPECT_EQ(ppf.color_encoding.rendering_intent,
+              JXL_RENDERING_INTENT_RELATIVE)
+        << path;
+  }
+}
+
+TEST(CodecTest, ExplicitRenderingIntent) {
+  ColorHints hints;
+  hints.Add("color_space", "RGB_D65_SRG_Per_SRG");
+  PackedPixelFile ppf;
+  ASSERT_TRUE(DecodeBytes(MakeSpan("P6\n1 1\n255\nrgb"), hints, &ppf));
+  EXPECT_EQ(ppf.color_encoding.rendering_intent,
+            JXL_RENDERING_INTENT_PERCEPTUAL);
+
+  // The PNG sRGB chunk takes precedence over a conflicting hint.
+  auto encoder = Encoder::FromExtension(".png");
+  if (!encoder || !CanDecode(Codec::kPNG)) return;
+  EncodedImage encoded;
+  ASSERT_TRUE(encoder->Encode(ppf, &encoded, nullptr));
+  ASSERT_EQ(encoded.bitstreams.size(), 1u);
+  ColorHints relative;
+  relative.Add("color_space", "RGB_D65_SRG_Rel_SRG");
+  PackedPixelFile decoded;
+  ASSERT_TRUE(DecodeBytes(Bytes(encoded.bitstreams[0]), relative, &decoded));
+  EXPECT_EQ(decoded.color_encoding.rendering_intent,
+            JXL_RENDERING_INTENT_PERCEPTUAL);
+}
+
+TEST(CodecTest, JpegRenderingIntentWithHints) {
+  if (!CanDecode(Codec::kJPG)) return;
+  const auto bytes = test::ReadTestData("jxl/flower/flower_cropped.jpg");
+  PackedPixelFile ppf;
+  ColorHints hints;
+  hints.Add("exif", "");
+  ASSERT_TRUE(DecodeBytes(Bytes(bytes), hints, &ppf));
+  EXPECT_EQ(ppf.color_encoding.rendering_intent, JXL_RENDERING_INTENT_RELATIVE);
+
+  hints.Add("color_space", "RGB_D65_SRG_Per_SRG");
+  ASSERT_TRUE(DecodeBytes(Bytes(bytes), hints, &ppf));
+  EXPECT_EQ(ppf.color_encoding.rendering_intent,
+            JXL_RENDERING_INTENT_PERCEPTUAL);
+}
+
 std::string ExtensionFromCodec(Codec codec, const bool is_gray,
                                const bool has_alpha,
                                const size_t bits_per_sample) {
