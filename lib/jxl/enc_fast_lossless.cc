@@ -970,33 +970,35 @@ size_t JxlFastLosslessWriteOutput(JxlFastLosslessFrameState* frame,
                  : frame->group_data[(cur - 1) / nbc][(cur - 1) % nbc];
     size_t full_byte_count =
         std::min(output_size - 9, writer.bytes_written - bw_pos);
-    if (frame->bits_in_buffer == 0) {
-      memcpy(output, writer.data.get() + bw_pos, full_byte_count);
-    } else {
-      size_t i = 0;
-      if (append_bytes_with_bit_offset) {
-        i += append_bytes_with_bit_offset(
-            writer.data.get() + bw_pos, full_byte_count, frame->bits_in_buffer,
-            output, frame->bit_buffer);
-      }
+    if (full_byte_count > 0) {
+      if (frame->bits_in_buffer == 0) {
+        memcpy(output, writer.data.get() + bw_pos, full_byte_count);
+      } else {
+        size_t i = 0;
+        if (append_bytes_with_bit_offset) {
+          i += append_bytes_with_bit_offset(
+              writer.data.get() + bw_pos, full_byte_count,
+              frame->bits_in_buffer, output, frame->bit_buffer);
+        }
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-      // Copy 8 bytes at a time until we reach the border.
-      for (; i + 8 < full_byte_count; i += 8) {
-        uint64_t chunk;
-        memcpy(&chunk, writer.data.get() + bw_pos + i, 8);
-        uint64_t out = frame->bit_buffer | (chunk << frame->bits_in_buffer);
-        memcpy(output + i, &out, 8);
-        frame->bit_buffer = chunk >> (64 - frame->bits_in_buffer);
-      }
+        // Copy 8 bytes at a time until we reach the border.
+        for (; i + 8 < full_byte_count; i += 8) {
+          uint64_t chunk;
+          memcpy(&chunk, writer.data.get() + bw_pos + i, 8);
+          uint64_t out = frame->bit_buffer | (chunk << frame->bits_in_buffer);
+          memcpy(output + i, &out, 8);
+          frame->bit_buffer = chunk >> (64 - frame->bits_in_buffer);
+        }
 #endif
-      for (; i < full_byte_count; i++) {
-        AddBits(8, writer.data.get()[bw_pos + i], output + i,
-                frame->bits_in_buffer, frame->bit_buffer);
+        for (; i < full_byte_count; i++) {
+          AddBits(8, writer.data.get()[bw_pos + i], output + i,
+                  frame->bits_in_buffer, frame->bit_buffer);
+        }
       }
+      output += full_byte_count;
+      output_size -= full_byte_count;
+      bw_pos += full_byte_count;
     }
-    output += full_byte_count;
-    output_size -= full_byte_count;
-    bw_pos += full_byte_count;
     if (bw_pos == writer.bytes_written) {
       auto write = [&](size_t num, uint64_t bits) {
         size_t n = AddBits(num, bits, output, frame->bits_in_buffer,
