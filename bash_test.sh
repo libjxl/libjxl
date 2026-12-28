@@ -71,28 +71,32 @@ test_include_collision() {
 
 test_copyright() {
   local ret=0
-  local f
-  for f in $(
-      git ls-files | grep -E \
-      '(Dockerfile.*|\.c|\.cc|\.cpp|\.gni|\.h|\.java|\.sh|\.m|\.py|\.ui|\.yml)$'); do
-    if [ ! -e "$f" ]; then
+  local entry f
+  local pattern='(Dockerfile.*|\.(c|cc|cpp|gni|h|java|sh|m|py|ui|yml))$'
+  while IFS= read -r -d '' entry; do
+    # With core.symlinks=false, Git checks out symlinks as plain text.
+    if [[ $entry == "120000 "* ]]; then
+      continue
+    fi
+    f=${entry#*$'\t'}
+    if [[ ! $f =~ $pattern || ! -e "$f" ]]; then
       continue
     fi
     if [[ "${f#third_party/}" == "$f" ]]; then
       # $f is not in third_party/
-      if ! head -n 10 "$f" |
+      if ! head -n 10 < "$f" |
           grep -F 'Copyright (c) the JPEG XL Project Authors.' >/dev/null ; then
         echo "$f: Missing Copyright blob near the top of the file." >&2
         ret=1
       fi
-      if ! head -n 10 "$f" |
+      if ! head -n 10 < "$f" |
           grep -F 'Use of this source code is governed by a BSD-style' \
             >/dev/null ; then
         echo "$f: Missing License blob near the top of the file." >&2
         ret=1
       fi
     fi
-  done
+  done < <(git ls-files -s -z)
   return ${ret}
 }
 
