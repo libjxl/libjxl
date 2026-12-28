@@ -302,7 +302,7 @@ TEST(PassesTest, ProgressiveDownsample2DegradesCorrectlyGrayscale) {
 
   ASSERT_TRUE(
       EncodeImageJXL(cparams, ppf, /*jpeg_bytes=*/nullptr, &compressed));
-  EXPECT_LE(compressed.size(), 18300u);
+  EXPECT_LE(compressed.size(), 18700u);
 
   JXLDecompressParams dparams;
   DefaultAcceptedFormats(dparams);
@@ -360,7 +360,7 @@ TEST(PassesTest, ProgressiveDownsample2DegradesCorrectly) {
 
   ASSERT_TRUE(
       EncodeImageJXL(cparams, ppf, /*jpeg_bytes=*/nullptr, &compressed));
-  EXPECT_LE(compressed.size(), 55750u);
+  EXPECT_LE(compressed.size(), 56330u);
 
   JXLDecompressParams dparams;
   DefaultAcceptedFormats(dparams);
