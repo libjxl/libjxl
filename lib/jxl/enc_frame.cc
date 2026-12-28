@@ -122,9 +122,6 @@ Status ParamsPostInit(CompressParams* p) {
   if (p->progressive_mode == Override::kOn ||
       p->qprogressive_mode == Override::kOn) {
     p->responsive = 1;
-    if (p->IsLossless()) {
-      p->qprogressive_mode = Override::kOn;
-    }
   }
   return true;
 }
