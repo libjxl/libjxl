@@ -307,13 +307,14 @@ jobs:
           -O vcpkg.zip
     - name: Bootstrap vcpkg
       if: github.event_name == 'release' || steps.cache-vcpkg.outputs.cache-hit != 'true'
-      shell: 'bash'
+      shell: 'powershell'
       run: |
-        set -x
-        unzip -q vcpkg.zip
-        rm -rf ${VCPKG_ROOT}
-        mv vcpkg-${VCPKG_VERSION} ${VCPKG_ROOT}
-        ${VCPKG_ROOT}/bootstrap-vcpkg.sh
+        Expand-Archive -Path vcpkg.zip -DestinationPath .
+        if (Test-Path vcpkg) {
+          Remove-Item -Recurse -Force vcpkg
+        }
+        Move-Item "vcpkg-${{ env.VCPKG_VERSION }}" vcpkg
+        bash vcpkg/bootstrap-vcpkg.sh
 
     - name: Install libraries with vcpkg
       shell: 'bash'
