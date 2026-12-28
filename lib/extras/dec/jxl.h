@@ -67,6 +67,10 @@ struct JXLDecompressParams {
 
   // Controls the effective bit depth of the output pixels.
   JxlBitDepth output_bitdepth = {JXL_BIT_DEPTH_FROM_PIXEL_FORMAT, 0, 0};
+
+  // Preserving significant bits for output can require reading layer headers
+  // again. Callers that discard the result can skip this metadata.
+  bool preserve_significant_bits = true;
 };
 
 bool DecodeImageJXL(const uint8_t* bytes, size_t bytes_size,

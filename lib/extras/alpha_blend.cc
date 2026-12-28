@@ -61,6 +61,7 @@ Status AlphaBlend(PackedPixelFile* ppf, const float background[3]) {
     return true;
   }
   ppf->info.alpha_bits = 0;
+  ppf->significant_bits = 0;
   JXL_RETURN_IF_ERROR(AlphaBlend(ppf->preview_frame.get(), background));
   for (auto& frame : ppf->frames) {
     JXL_RETURN_IF_ERROR(AlphaBlend(&frame, background));
