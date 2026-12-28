@@ -37,6 +37,8 @@
 #include "lib/jxl/color_encoding_internal.h"
 #include "lib/jxl/common.h"
 #include "lib/jxl/dec_bit_reader.h"
+#include "lib/jxl/enc_ans.h"
+#include "lib/jxl/enc_ans_params.h"
 #include "lib/jxl/enc_aux_out.h"
 #include "lib/jxl/enc_bit_writer.h"
 #include "lib/jxl/enc_fields.h"
@@ -50,8 +52,11 @@
 #include "lib/jxl/image_metadata.h"
 #include "lib/jxl/image_ops.h"
 #include "lib/jxl/image_test_utils.h"
+#include "lib/jxl/modular/encoding/dec_ma.h"
 #include "lib/jxl/modular/encoding/enc_encoding.h"
+#include "lib/jxl/modular/encoding/enc_ma.h"
 #include "lib/jxl/modular/encoding/encoding.h"
+#include "lib/jxl/modular/encoding/ma_common.h"
 #include "lib/jxl/modular/modular_image.h"
 #include "lib/jxl/modular/options.h"
 #include "lib/jxl/modular/transform/squeeze_params.h"
@@ -772,6 +777,82 @@ TEST(ModularTest, RoundtripLosslessFloat32MixedSign) {
        {SpeedTier::kLightning, SpeedTier::kThunder, SpeedTier::kFalcon,
         SpeedTier::kSquirrel, SpeedTier::kKitten, SpeedTier::kTortoise}) {
     check_roundtrip(8, 8, /*is_gray=*/false, rgb_8x8, tier);
+  }
+}
+
+void CheckTreeDecoding(const Tree& tree, bool expected_success) {
+  JxlMemoryManager* memory_manager = test::MemoryManager();
+  std::vector<std::vector<Token>> tokens(1);
+  Tree decoder_tree;
+  ASSERT_TRUE(TokenizeTree(tree, &tokens[0], &decoder_tree));
+
+  BitWriter writer(memory_manager);
+  EntropyEncodingData code;
+  Check(BuildAndEncodeHistograms(memory_manager, HistogramParams(),
+                                 kNumTreeContexts, tokens, &code, &writer,
+                                 LayerType::ModularTree, nullptr)
+            .ok());
+  ASSERT_TRUE(WriteTokens(tokens[0], code, 0, &writer, LayerType::ModularTree,
+                          nullptr));
+  writer.ZeroPadToByte();
+
+  BitReader reader(writer.GetSpan());
+  Tree decoded;
+  const bool success =
+      DecodeTree(memory_manager, &reader, &decoded, tree.size());
+  EXPECT_TRUE(reader.Close());
+  EXPECT_EQ(decoded.size(), tree.size());
+  EXPECT_EQ(success, expected_success);
+}
+
+Tree MakeTreeChain(int depth, bool right, bool repeat_last_split = false) {
+  Tree tree(2 * depth + 1);
+  int node = 0;
+  for (int i = 0; i < depth; ++i) {
+    const int left = 2 * i + 1;
+    const int threshold = repeat_last_split && i == depth - 1 ? i - 1 : i;
+    tree[node] =
+        PropertyDecisionNode::Split(0, right ? -threshold : threshold, left);
+    node = right ? left + 1 : left;
+  }
+  return tree;
+}
+
+TEST(ModularTest, TreeDepthLimit) {
+  for (int depth : {2046, 2047, 2048, 2049}) {
+    if (JXL_CRASH_ON_ERROR && depth > 2048) continue;
+    for (bool right : {false, true}) {
+      SCOPED_TRACE(testing::Message()
+                   << "depth=" << depth << " right=" << right);
+      CheckTreeDecoding(MakeTreeChain(depth, right), depth <= 2048);
+    }
+  }
+}
+
+TEST(ModularTest, TreeDepthNotNodeCount) {
+  for (bool right : {false, true}) {
+    SCOPED_TRACE(right);
+    Tree tree = MakeTreeChain(2048, right);
+    // Match a depth-2049 chain's node count while keeping depth 2048.
+    tree[right ? 1 : 2] =
+        PropertyDecisionNode::Split(0, right ? 1 : -1, tree.size());
+    tree.resize(tree.size() + 2);
+    CheckTreeDecoding(tree, true);
+  }
+}
+
+TEST(ModularTest, InvalidTreeSplit) {
+  if (JXL_CRASH_ON_ERROR) {
+    GTEST_SKIP() << "Skipping due to JXL_CRASH_ON_ERROR";
+  }
+  // Neither child can split the same property at the parent's threshold.
+  for (int depth : {2, 2048}) {
+    for (bool right : {false, true}) {
+      SCOPED_TRACE(testing::Message()
+                   << "depth=" << depth << " right=" << right);
+      CheckTreeDecoding(MakeTreeChain(depth, right, /*repeat_last_split=*/true),
+                        false);
+    }
   }
 }
 

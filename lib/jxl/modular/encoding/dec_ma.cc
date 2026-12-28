@@ -61,7 +61,8 @@ Status ValidateTree(const Tree& tree) {
                    NextAction::CHECK_AND_GO_LEFT});
 
   while (!stack.empty()) {
-    if (stack.size() >= kHeightLimit) return JXL_FAILURE("Tree too tall");
+    const size_t depth = stack.size() - 1;  // The root has depth zero.
+    if (depth > kHeightLimit) return JXL_FAILURE("Tree too tall");
     WorkItem& item = stack.back();
     const auto& node = tree[item.node_index];
     switch (item.action) {
