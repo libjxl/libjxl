@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <vector>
 
 #include "lib/extras/packed_image.h"
@@ -148,7 +149,8 @@ bool ReadCompressedOutput(JxlEncoder* enc, std::vector<uint8_t>* compressed) {
 
 bool EncodeImageJXL(const JXLCompressParams& params, const PackedPixelFile& ppf,
                     const std::vector<uint8_t>* jpeg_bytes,
-                    std::vector<uint8_t>* compressed) {
+                    std::vector<uint8_t>* compressed,
+                    const std::function<bool()>& before_output) {
   auto encoder = JxlEncoderMake(params.memory_manager);
   JxlEncoder* enc = encoder.get();
 
@@ -395,6 +397,9 @@ bool EncodeImageJXL(const JXLCompressParams& params, const PackedPixelFile& ppf,
                       num_alpha_channels, num_interleaved_alpha, option_idx)) {
         return false;
       }
+      if (fi == 0 && before_output && !before_output()) {
+        return false;
+      }
       const bool last_frame = fi + 1 == ppf.chunked_frames.size();
       if (JXL_ENC_SUCCESS !=
           JxlEncoderAddChunkedFrame(settings, TO_JXL_BOOL(last_frame),
@@ -403,6 +408,10 @@ bool EncodeImageJXL(const JXLCompressParams& params, const PackedPixelFile& ppf,
         return false;
       }
     }
+  }
+  if ((has_jpeg_bytes || ppf.chunked_frames.empty()) && before_output &&
+      !before_output()) {
+    return false;
   }
   JxlEncoderCloseInput(enc);
   if (params.HasOutputProcessor()) {
