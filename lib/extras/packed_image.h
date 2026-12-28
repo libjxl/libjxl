@@ -227,6 +227,10 @@ class PackedPixelFile {
 
   JxlBitDepth input_bitdepth = {JXL_BIT_DEPTH_FROM_PIXEL_FORMAT, 0, 0};
 
+  // Significant bits shared by the color and interleaved alpha samples, or
+  // zero if unknown. This does not affect the range of the stored pixels.
+  uint32_t significant_bits = 0;
+
   std::unique_ptr<PackedFrame> preview_frame;
   std::vector<PackedFrame> frames;
   mutable std::vector<ChunkedPackedFrame> chunked_frames;

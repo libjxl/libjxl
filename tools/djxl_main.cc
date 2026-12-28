@@ -393,7 +393,8 @@ bool DecompressJxlToPackedPixelFile(
     const jpegxl::tools::DecompressArgs& args,
     const std::vector<uint8_t>& compressed,
     const std::vector<JxlPixelFormat>& accepted_formats, bool accepts_cmyk,
-    void* runner, jxl::extras::PackedPixelFile* ppf, size_t* decoded_bytes,
+    bool preserve_significant_bits, void* runner,
+    jxl::extras::PackedPixelFile* ppf, size_t* decoded_bytes,
     jpegxl::tools::SpeedStats* stats) {
   jxl::extras::JXLDecompressParams dparams;
   dparams.max_downsampling = args.downsampling;
@@ -402,6 +403,7 @@ bool DecompressJxlToPackedPixelFile(
   dparams.color_space = args.color_space;
   dparams.render_spotcolors = args.render_spotcolors;
   dparams.coalescing = args.coalescing;
+  dparams.preserve_significant_bits = preserve_significant_bits;
   dparams.runner = JxlThreadParallelRunner;
   dparams.runner_opaque = runner;
   dparams.allow_partial_input = args.allow_partial_files;
@@ -604,9 +606,12 @@ int main(int argc, const char* argv[]) {
     jxl::extras::PackedPixelFile ppf;
     size_t decoded_bytes = 0;
     for (size_t i = 0; i < num_reps; ++i) {
-      if (!DecompressJxlToPackedPixelFile(args, compressed, accepted_formats,
-                                          accepts_cmyk, runner.get(), &ppf,
-                                          &decoded_bytes, &stats)) {
+      // Only the last decoded image is passed to the encoder.
+      const bool preserve_significant_bits = encoder && i + 1 == num_reps;
+      if (!DecompressJxlToPackedPixelFile(
+              args, compressed, accepted_formats, accepts_cmyk,
+              preserve_significant_bits, runner.get(), &ppf, &decoded_bytes,
+              &stats)) {
         fprintf(stderr, "DecompressJxlToPackedPixelFile failed\n");
         return EXIT_FAILURE;
       }

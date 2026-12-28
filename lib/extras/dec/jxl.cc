@@ -134,6 +134,36 @@ void UpdateBitDepth(JxlBitDepth bit_depth, JxlDataType data_type, T* info) {
   }
 }
 
+// Coalesced frame headers always report REPLACE. Check the original headers
+// without decoding pixels again, including zero-duration layers and alpha.
+bool OnlyReplaceFrames(JxlDecoder* dec, const uint8_t* bytes, size_t size,
+                       uint32_t num_extra_channels) {
+  JxlDecoderReset(dec);
+  if (JxlDecoderSetCoalescing(dec, JXL_FALSE) != JXL_DEC_SUCCESS ||
+      JxlDecoderSubscribeEvents(dec, JXL_DEC_FRAME) != JXL_DEC_SUCCESS ||
+      JxlDecoderSetInput(dec, bytes, size) != JXL_DEC_SUCCESS) {
+    return false;
+  }
+  JxlDecoderCloseInput(dec);
+  while (JxlDecoderProcessInput(dec) == JXL_DEC_FRAME) {
+    JxlFrameHeader header;
+    if (JxlDecoderGetFrameHeader(dec, &header) != JXL_DEC_SUCCESS ||
+        header.layer_info.blend_info.blendmode != JXL_BLEND_REPLACE) {
+      return false;
+    }
+    for (uint32_t i = 0; i < num_extra_channels; ++i) {
+      JxlBlendInfo blend;
+      if (JxlDecoderGetExtraChannelBlendInfo(dec, i, &blend) !=
+              JXL_DEC_SUCCESS ||
+          blend.blendmode != JXL_BLEND_REPLACE) {
+        return false;
+      }
+    }
+    if (header.is_last) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 bool DecodeImageJXL(const uint8_t* bytes, size_t bytes_size,
@@ -147,6 +177,7 @@ bool DecodeImageJXL(const uint8_t* bytes, size_t bytes_size,
   auto decoder = JxlDecoderMake(dparams.memory_manager);
   JxlDecoder* dec = decoder.get();
   ppf->frames.clear();
+  ppf->significant_bits = 0;
 
   if (dparams.runner_opaque != nullptr &&
       JXL_DEC_SUCCESS != JxlDecoderSetParallelRunner(dec, dparams.runner,
@@ -369,6 +400,7 @@ bool DecodeImageJXL(const uint8_t* bytes, size_t bytes_size,
         }
       }
       bool alpha_found = false;
+      bool render_spotcolors = false;
       for (uint32_t i = 0; i < ppf->info.num_extra_channels; ++i) {
         JxlExtraChannelInfo eci;
         if (JXL_DEC_SUCCESS != JxlDecoderGetExtraChannelInfo(dec, i, &eci)) {
@@ -380,6 +412,9 @@ bool DecodeImageJXL(const uint8_t* bytes, size_t bytes_size,
           // interleaved image.
           alpha_found = true;
           continue;
+        }
+        if (eci.type == JXL_CHANNEL_SPOT_COLOR && dparams.render_spotcolors) {
+          render_spotcolors = true;
         }
         if (eci.type == JXL_CHANNEL_BLACK && !set_colorspace &&
             !dparams.color_space_for_cmyk.empty()) {
@@ -400,6 +435,21 @@ bool DecodeImageJXL(const uint8_t* bytes, size_t bytes_size,
         }
         name.resize(eci.name_length);
         ppf->extra_channels_info.push_back({eci, i, name});
+      }
+      if (!dparams.preserve_significant_bits) continue;
+      // Save the precision once, before UpdateBitDepth replaces it with the
+      // pixel format depth. A custom output range quantizes all channels.
+      const JxlBasicInfo& info = ppf->info;
+      const bool matching_alpha =
+          !have_alpha ||
+          (info.alpha_bits == info.bits_per_sample &&
+           info.alpha_exponent_bits == 0 && !dparams.unpremultiply_alpha);
+      if (dparams.output_bitdepth.type == JXL_BIT_DEPTH_CUSTOM) {
+        ppf->significant_bits = dparams.output_bitdepth.bits_per_sample;
+      } else if (FROM_JXL_BOOL(info.uses_original_profile) && !set_colorspace &&
+                 dparams.display_nits == 0 && !render_spotcolors &&
+                 info.exponent_bits_per_sample == 0 && matching_alpha) {
+        ppf->significant_bits = info.bits_per_sample;
       }
     } else if (status == JXL_DEC_COLOR_ENCODING) {
       if (set_colorspace) {
@@ -676,6 +726,15 @@ bool DecodeImageJXL(const uint8_t* bytes, size_t bytes_size,
   }
   if (decoded_bytes) {
     *decoded_bytes = bytes_size - JxlDecoderReleaseInput(dec);
+  }
+  // Even a still image can contain blended zero-duration layers. Only check
+  // headers when the pixel format has expanded the original precision.
+  if (dparams.coalescing && ppf->significant_bits != 0 &&
+      ppf->significant_bits < ppf->info.bits_per_sample &&
+      ppf->info.exponent_bits_per_sample == 0 &&
+      !OnlyReplaceFrames(dec, bytes, bytes_size,
+                         ppf->info.num_extra_channels)) {
+    ppf->significant_bits = 0;
   }
   return true;
 }

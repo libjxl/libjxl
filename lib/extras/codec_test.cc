@@ -24,7 +24,9 @@
 #include "lib/extras/common.h"
 #include "lib/extras/dec/color_hints.h"
 #include "lib/extras/dec/decode.h"
+#include "lib/extras/dec/jxl.h"
 #include "lib/extras/enc/encode.h"
+#include "lib/extras/enc/jxl.h"
 #include "lib/extras/packed_image.h"
 #include "lib/jxl/base/byte_order.h"
 #include "lib/jxl/base/compiler_specific.h"
@@ -782,6 +784,86 @@ TEST(CodecTest, DecodeTruncatedPNGLeavesMissingRowsZero) {
   for (size_t i = in.pixels_size; i < out.pixels_size; ++i) {
     ASSERT_EQ(out_pixels[i], 0) << "byte " << i;
   }
+}
+
+TEST(CodecTest, JxlToPNGSignificantBits) {
+  auto png = Encoder::FromExtension(".png");
+  if (!png || !CanDecode(Codec::kPNG)) GTEST_SKIP();
+
+  JXLCompressParams cparams;
+  cparams.distance = 0;
+  JXLDecompressParams dparams;
+  dparams.accepted_formats = png->AcceptedFormats();
+  for (uint32_t bits : {5, 8, 10, 12, 16}) {
+    for (bool gray : {false, true}) {
+      for (bool alpha : {false, true}) {
+        const TestImageParams params = {Codec::kPNG, 8,     8,    bits,
+                                        gray,        alpha, true, false};
+        SCOPED_TRACE(params.DebugString());
+        PackedPixelFile input;
+        CreateTestImage(params, &input);
+        input.input_bitdepth.type = JXL_BIT_DEPTH_FROM_CODESTREAM;
+        PackedPixelFile pixels;
+        test::Roundtrip(input, cparams, dparams, nullptr, &pixels);
+        // The decoder still scales samples to the full PNG storage range.
+        EXPECT_EQ(pixels.info.bits_per_sample, bits <= 8 ? 8u : 16u);
+        EncodedImage encoded;
+        ASSERT_TRUE(png->Encode(pixels, &encoded, nullptr));
+        ASSERT_EQ(encoded.bitstreams.size(), 1u);
+        PackedPixelFile decoded;
+        ASSERT_TRUE(
+            DecodeBytes(Bytes(encoded.bitstreams[0]), ColorHints(), &decoded));
+        EXPECT_EQ(decoded.info.bits_per_sample, bits);
+        EXPECT_EQ(decoded.info.alpha_bits, alpha ? bits : 0u);
+        ASSERT_EQ(decoded.frames.size(), 1u);
+        VerifySameImage(pixels.frames[0].color, pixels.info.bits_per_sample,
+                        decoded.frames[0].color, pixels.info.bits_per_sample);
+      }
+    }
+  }
+}
+
+void TestLayeredPNGSignificantBits(bool animation) {
+  auto png = Encoder::FromExtension(".png");
+  if (!png || !CanDecode(Codec::kPNG)) GTEST_SKIP();
+
+  PackedPixelFile input;
+  CreateTestImage({Codec::kPNG, 8, 8, 5, false, true, true, false}, &input);
+  input.input_bitdepth.type = JXL_BIT_DEPTH_FROM_CODESTREAM;
+  input.info.have_animation = TO_JXL_BOOL(animation);
+  input.frames[0].frame_info.duration = animation ? 1 : 0;
+  JXL_TEST_ASSIGN_OR_DIE(PackedFrame second, input.frames[0].Copy());
+  input.frames[0].frame_info.layer_info.save_as_reference = 1;
+  second.frame_info.layer_info.blend_info.source = 1;
+  input.frames.push_back(std::move(second));
+
+  JXLCompressParams cparams;
+  cparams.distance = 0;
+  JXLDecompressParams dparams;
+  dparams.accepted_formats = png->AcceptedFormats();
+  for (auto mode : {JXL_BLEND_REPLACE, JXL_BLEND_BLEND}) {
+    input.frames[1].frame_info.layer_info.blend_info.blendmode = mode;
+    PackedPixelFile pixels;
+    test::Roundtrip(input, cparams, dparams, nullptr, &pixels);
+    EncodedImage encoded;
+    ASSERT_TRUE(png->Encode(pixels, &encoded, nullptr));
+    ASSERT_EQ(encoded.bitstreams.size(), 1u);
+    PackedPixelFile decoded;
+    ASSERT_TRUE(
+        DecodeBytes(Bytes(encoded.bitstreams[0]), ColorHints(), &decoded));
+    ASSERT_EQ(decoded.frames.size(), animation ? 2u : 1u);
+    // Blending can increase precision even in a single displayed frame.
+    EXPECT_EQ(decoded.info.bits_per_sample,
+              mode == JXL_BLEND_REPLACE ? 5u : 8u);
+  }
+}
+
+TEST(CodecTest, JxlToPNGAnimationSignificantBits) {
+  TestLayeredPNGSignificantBits(/*animation=*/true);
+}
+
+TEST(CodecTest, JxlToPNGStillLayersSignificantBits) {
+  TestLayeredPNGSignificantBits(/*animation=*/false);
 }
 
 // Frame names are arbitrary bytes from the codestream. The NumPy metadata

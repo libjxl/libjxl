@@ -427,6 +427,12 @@ Status APNGEncoder::EncodePackedPixelFileToAPNG(
                  PNG_FILTER_TYPE_BASE);
     if (count == 0 || !ppf.info.have_animation) {
       if (!encode_extra_channels) {
+        if (ppf.significant_bits > 0 && ppf.significant_bits < bit_depth &&
+            format.data_type != JXL_TYPE_FLOAT) {
+          const png_byte bits = static_cast<png_byte>(ppf.significant_bits);
+          png_color_8 sig = {bits, bits, bits, bits, bits};
+          png_set_sBIT(png_ptr, info_ptr, &sig);
+        }
         if (!MaybeAddSRGB(ppf.color_encoding, png_ptr, info_ptr)) {
           if (ppf.primary_color_representation !=
               PackedPixelFile::kIccIsPrimary) {
