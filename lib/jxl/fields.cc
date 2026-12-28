@@ -196,6 +196,21 @@ class ReadVisitor : public VisitorBase {
 
   bool IsReading() const override { return true; }
 
+  // pos_after_ext_size_ and total_extension_bits_ describe one bundle, and
+  // nested bundles have their own `extensions` field (LoopFilter is nested
+  // inside FrameHeader), so save and restore the enclosing bundle's state
+  // around the nested visit instead of sharing it.
+  Status VisitNested(Fields* fields) override {
+    const uint64_t total_extension_bits = total_extension_bits_;
+    const size_t pos_after_ext_size = pos_after_ext_size_;
+    total_extension_bits_ = 0;
+    pos_after_ext_size_ = 0;
+    const Status ok = VisitorBase::VisitNested(fields);
+    total_extension_bits_ = total_extension_bits;
+    pos_after_ext_size_ = pos_after_ext_size;
+    return ok;
+  }
+
   // This never fails because visitors are expected to keep reading until
   // EndExtensions, see comment there.
   Status BeginExtensions(uint64_t* JXL_RESTRICT extensions) override {
