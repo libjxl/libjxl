@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace jxl {
@@ -99,9 +100,12 @@ struct JXLCompressParams {
   }
 };
 
+// Called before flushing queued frames or adding the first chunked frame.
+// Returning false cancels this encoding.
 bool EncodeImageJXL(const JXLCompressParams& params, const PackedPixelFile& ppf,
                     const std::vector<uint8_t>* jpeg_bytes,
-                    std::vector<uint8_t>* compressed);
+                    std::vector<uint8_t>* compressed,
+                    const std::function<bool()>& before_output = {});
 
 }  // namespace extras
 }  // namespace jxl

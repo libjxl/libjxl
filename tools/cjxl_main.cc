@@ -1002,7 +1002,7 @@ struct JxlOutputProcessor {
   }
 
   void ReleaseBuffer(size_t written_bytes) {
-    if (*outfile &&
+    if (outfile && *outfile &&
         fwrite(output.data(), 1, written_bytes, *outfile) != written_bytes) {
       JXL_WARNING("Failed to write %" PRIuS " bytes to output", written_bytes);
     }
@@ -1010,7 +1010,7 @@ struct JxlOutputProcessor {
   }
 
   void Seek(uint64_t position) {  // NOLINT
-    if (*outfile && fseek(*outfile, position, SEEK_SET) != 0) {
+    if (outfile && *outfile && fseek(*outfile, position, SEEK_SET) != 0) {
       JXL_WARNING("Failed to seek output.");
     }
   }
@@ -1204,11 +1204,30 @@ int main(int argc, char** argv) {
   jpegxl::tools::JxlOutputProcessor output_processor;
   bool have_file_out = (args.file_out != nullptr);
   if (args.streaming_output) {
-    if (have_file_out && !args.disable_output &&
-        !output_processor.SetOutputPath(args.file_out)) {
-      return EXIT_FAILURE;
-    }
     params.output_processor = output_processor.GetOutputProcessor();
+  }
+  // Let the encoder validate settings before diagnosing this combination
+  // or opening the streaming destination for writing.
+  const bool missing_tree =
+      jpeg_bytes == nullptr && args.modular == jxl::Override::kOn &&
+      params.distance > 0 && args.modular_ma_tree_learning_percent == 0;
+  const bool stream_to_file =
+      args.streaming_output && have_file_out && !args.disable_output;
+  bool reported_error = false;
+  std::function<bool()> before_output;
+  if (args.num_reps != 0 && (missing_tree || stream_to_file)) {
+    before_output = [&]() {
+      if (missing_tree) {
+        std::cerr
+            << "Lossy modular encoding requires MA tree learning. "
+               "Remove -I 0 (--iterations=0) or use a positive percentage.\n";
+      } else if (output_processor.outfile ||
+                 output_processor.SetOutputPath(args.file_out)) {
+        return true;
+      }
+      reported_error = true;
+      return false;
+    };
   }
   std::vector<uint8_t> compressed;
   for (size_t num_rep = 0; num_rep < args.num_reps; ++num_rep) {
@@ -1218,8 +1237,9 @@ int main(int argc, char** argv) {
     }
     const double t0 = jxl::Now();
     if (!EncodeImageJXL(params, ppf, jpeg_bytes,
-                        args.streaming_output ? nullptr : &compressed)) {
-      fprintf(stderr, "EncodeImageJXL() failed.\n");
+                        args.streaming_output ? nullptr : &compressed,
+                        before_output)) {
+      if (!reported_error) fprintf(stderr, "EncodeImageJXL() failed.\n");
       return EXIT_FAILURE;
     }
     const double t1 = jxl::Now();
@@ -1230,7 +1250,8 @@ int main(int argc, char** argv) {
                                ? output_processor.finalized_position
                                : compressed.size();
 
-  if (!args.streaming_output && have_file_out && !args.disable_output) {
+  if (args.num_reps != 0 && !args.streaming_output && have_file_out &&
+      !args.disable_output) {
     if (!jpegxl::tools::WriteFile(args.file_out, compressed)) {
       std::cerr << "Could not write jxl file.\n";
       return EXIT_FAILURE;

@@ -101,6 +101,24 @@ roundtrip_test() {
   fi
 }
 
+check_modular_error() {
+  local input="$1" output="$2" expected="$3" status=0
+  shift 3
+  "${encoder}" "${input}" "${output}" "$@" 2>"${tmpdir}/error" || status=$?
+  test "${status}" -eq 1
+  grep -F -- "${expected}" "${tmpdir}/error"
+  if [[ "${expected}" == "${ma}" ]]; then
+    grep -F -- "--iterations=0" "${tmpdir}/error"
+    if grep -F -e "JxlEncoderProcessOutput failed." \
+        -e "JxlEncoderAddChunkedFrame() failed." \
+        -e "EncodeImageJXL() failed." "${tmpdir}/error"; then
+      return 1
+    fi
+  elif grep -F "MA tree learning" "${tmpdir}/error"; then
+    return 1
+  fi
+}
+
 main() {
   local tmpdir=$(mktemp -d)
   CLEANUP_FILES+=("${tmpdir}")
@@ -136,6 +154,44 @@ main() {
       roundtrip_lossless_pnm_test "jxl/flower/flower_small.ga.depth$i.pam"
       roundtrip_lossless_pnm_test "jxl/flower/flower_small.rgba.depth$i.pam"
   done
+
+  local png="${JPEGXL_TEST_DATA_PATH}/jxl/flower/flower_small.rgba.png"
+  local out="${tmpdir}/output.jxl"
+  local ma="Lossy modular encoding requires MA tree learning"
+  check_modular_error "${png}" "${out}" "${ma}" -m 1 -I 0
+  test ! -e "${out}"
+  "${encoder}" "${png}" "${out}" -m 1 -I 0 --num_reps=0 --quiet
+  test ! -e "${out}"
+  printf 'keep' >"${out}"
+  local flags=(--streaming_output --modular=1 --iterations=0)
+  check_modular_error "${png}" "${out}" "${ma}" "${flags[@]}" -q 90
+  check_modular_error "${png}" "${out}" "Setting frame distance failed" \
+    "${flags[@]}" -d 26 --codestream_level=6 -a 26
+  check_modular_error "${png}" "${out}" "Setting --codestream_level failed" \
+    "${flags[@]}" --codestream_level=6 -a 26
+  check_modular_error "${png}" "${out}" "Setting alpha distance failed" "${flags[@]}" -a 26
+  check_modular_error "${png}" "${out}" "premultiply must be" "${flags[@]}" --premultiply=2
+  "${encoder}" --help >"${tmpdir}/help" 2>&1
+  if grep -Eq 'the input can be .*, GIF(,|$)' "${tmpdir}/help"; then
+    # Frame indexing delays validation of the output mode until a later frame.
+    local gif="${JPEGXL_TEST_DATA_PATH}/jxl/traffic_light.gif"
+    local distance
+    for distance in 1 0; do
+      check_modular_error "${gif}" "${out}" "Setting option id 40 failed." \
+        "${flags[@]}" -d "${distance}" --frame_indexing=11 --output_mode=3
+    done
+  fi
+  "${encoder}" "${png}" "${out}" "${flags[@]}" --num_reps=0 --quiet
+  printf 'keep' | cmp - "${out}"
+  "${encoder}" "${png}" --disable_output -I 0
+  "${encoder}" "${png}" --disable_output -m 1 -I 1
+  "${encoder}" "${png}" "${out}" "${flags[@]}" -d 0
+  "${encoder}" "${png}" "${tmpdir}/repeat.jxl" "${flags[@]}" -d 0 --num_reps=2
+  test -s "${out}"
+  cmp "${out}" "${tmpdir}/repeat.jxl"
+  "${encoder}" "${png}" --disable_output -m 1 -I 0 -q 100
+  "${encoder}" "${JPEGXL_TEST_DATA_PATH}/jxl/flower/flower_cropped.jpg" \
+    --disable_output -m 1 -I 0
 }
 
 main "$@"
