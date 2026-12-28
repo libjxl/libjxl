@@ -2739,3 +2739,92 @@ TEST(EncodeTest, LossyVarDCTExtremeFloat32Test) {
                        lossless_pos, /*lossless=*/true, /*patches=*/1,
                        /*effort=*/7));
 }
+
+TEST(EncodeTest, FastLosslessEmptyBitWriterNullMemcpyTest) {
+  struct Case {
+    size_t w;
+    size_t h;
+    uint32_t channels;
+    bool solid;
+  };
+  const Case cases[] = {
+      {257, 1, 3, true}, {257, 1, 3, false}, {257, 16, 4, true},
+      {1, 1, 3, true},   {4, 4, 3, true},    {8, 8, 4, true},
+      {16, 16, 3, true},
+  };
+  for (const auto& c : cases) {
+    JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+    JxlBasicInfo info;
+    JxlEncoderInitBasicInfo(&info);
+    info.xsize = c.w;
+    info.ysize = c.h;
+    info.bits_per_sample = 8;
+    info.num_color_channels = 3;
+    info.uses_original_profile = JXL_TRUE;
+    if (c.channels == 4) {
+      info.num_extra_channels = 1;
+      info.alpha_bits = 8;
+    }
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetBasicInfo(enc.get(), &info));
+
+    JxlColorEncoding ce = {};
+    JxlColorEncodingSetToSRGB(&ce, /*is_gray=*/JXL_FALSE);
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetColorEncoding(enc.get(), &ce));
+
+    JxlEncoderFrameSettings* fs =
+        JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetFrameLossless(fs, JXL_TRUE));
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderFrameSettingsSetOption(
+                                   fs, JXL_ENC_FRAME_SETTING_EFFORT, 1));
+
+    std::vector<uint8_t> pixels(c.w * c.h * c.channels, 42);
+    if (!c.solid) {
+      for (size_t i = 0; i < pixels.size(); ++i) {
+        pixels[i] = static_cast<uint8_t>((i * 73 + 19) & 0xff);
+      }
+    }
+    JxlPixelFormat fmt = {c.channels, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderAddImageFrame(fs, &fmt, pixels.data(), pixels.size()));
+    JxlEncoderCloseInput(enc.get());
+
+    std::vector<uint8_t> compressed;
+    std::vector<uint8_t> buf(64);
+    for (;;) {
+      uint8_t* next_out = buf.data();
+      size_t avail_out = buf.size();
+      JxlEncoderStatus st =
+          JxlEncoderProcessOutput(enc.get(), &next_out, &avail_out);
+      compressed.insert(compressed.end(), buf.data(), next_out);
+      if (st == JXL_ENC_SUCCESS) break;
+      ASSERT_EQ(JXL_ENC_NEED_MORE_OUTPUT, st);
+    }
+    ASSERT_FALSE(compressed.empty());
+
+    // Verify lossless roundtrip.
+    JxlDecoderPtr dec = JxlDecoderMake(nullptr);
+    EXPECT_EQ(JXL_DEC_SUCCESS,
+              JxlDecoderSubscribeEvents(dec.get(), JXL_DEC_FULL_IMAGE));
+    EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetInput(dec.get(), compressed.data(),
+                                                  compressed.size()));
+    JxlDecoderCloseInput(dec.get());
+    std::vector<uint8_t> decoded(pixels.size());
+    bool got_image = false;
+    for (;;) {
+      JxlDecoderStatus status = JxlDecoderProcessInput(dec.get());
+      if (status == JXL_DEC_NEED_IMAGE_OUT_BUFFER) {
+        EXPECT_EQ(JXL_DEC_SUCCESS,
+                  JxlDecoderSetImageOutBuffer(dec.get(), &fmt, decoded.data(),
+                                              decoded.size()));
+      } else if (status == JXL_DEC_FULL_IMAGE) {
+        got_image = true;
+      } else if (status == JXL_DEC_SUCCESS) {
+        break;
+      } else {
+        FAIL() << "Unexpected decoder status: " << status;
+      }
+    }
+    EXPECT_TRUE(got_image);
+    EXPECT_EQ(pixels, decoded);
+  }
+}
