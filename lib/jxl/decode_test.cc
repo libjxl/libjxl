@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <ostream>
 #include <set>
@@ -968,6 +969,98 @@ TEST(DecodeTest, BasicInfoSizeHintTest) {
   EXPECT_EQ(orientation, info.orientation);
   EXPECT_EQ(bits_per_sample, info.bits_per_sample);
 
+  JxlDecoderDestroy(dec);
+}
+
+// Invalid arguments at the decoder API boundary must be rejected with
+// JXL_DEC_ERROR instead of being dereferenced, called through, or silently
+// discarding output, and a rejected call must leave the decoder usable.
+TEST(DecodeTest, InvalidArgumentsTest) {
+  EXPECT_EQ(JXL_SIG_INVALID, JxlSignatureCheck(nullptr, 1));
+  EXPECT_EQ(JXL_SIG_NOT_ENOUGH_BYTES, JxlSignatureCheck(nullptr, 0));
+
+  JxlDecoder* dec = JxlDecoderCreate(nullptr);
+  ASSERT_NE(nullptr, dec);
+
+  EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderSetInput(dec, nullptr, 1));
+  EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderSetJPEGBuffer(dec, nullptr, 1));
+  EXPECT_EQ(JXL_DEC_ERROR,
+            JxlDecoderSetImageOutCallback(
+                dec, nullptr, /*callback=*/nullptr, /*opaque=*/nullptr));
+
+  JxlCmsInterface empty_cms = {};
+  EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderSetCms(dec, empty_cms));
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetCms(dec, *JxlGetDefaultCms()));
+
+  EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderSetDesiredIntensityTarget(dec, -1.0f));
+  EXPECT_EQ(JXL_DEC_ERROR,
+            JxlDecoderSetDesiredIntensityTarget(
+                dec, std::numeric_limits<float>::quiet_NaN()));
+  EXPECT_EQ(JXL_DEC_ERROR,
+            JxlDecoderSetDesiredIntensityTarget(
+                dec, std::numeric_limits<float>::infinity()));
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetDesiredIntensityTarget(dec, 0.0f));
+  JxlDecoderDestroy(dec);
+
+  // With basic info available (and one extra channel), the output-buffer
+  // and getter entry points validate their pointer arguments too.
+  std::vector<uint8_t> data = GetTestHeader(
+      /*xsize=*/50, /*ysize=*/50, /*bits_per_sample=*/16, /*orientation=*/1,
+      /*alpha_bits=*/8, /*xyb_encoded=*/false, /*have_container=*/true,
+      /*metadata_default=*/false, /*insert_extra_box=*/false, {});
+  dec = JxlDecoderCreate(nullptr);
+  ASSERT_NE(nullptr, dec);
+  EXPECT_EQ(JXL_DEC_SUCCESS,
+            JxlDecoderSubscribeEvents(dec, JXL_DEC_BASIC_INFO |
+                                               JXL_DEC_FULL_IMAGE));
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetInput(dec, data.data(), data.size()));
+  EXPECT_EQ(JXL_DEC_BASIC_INFO, JxlDecoderProcessInput(dec));
+
+  JxlPixelFormat format = {4, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
+  size_t buffer_size = 0;
+  EXPECT_EQ(JXL_DEC_ERROR,
+            JxlDecoderImageOutBufferSize(dec, nullptr, &buffer_size));
+  EXPECT_EQ(JXL_DEC_ERROR,
+            JxlDecoderImageOutBufferSize(dec, &format, nullptr));
+  EXPECT_EQ(JXL_DEC_ERROR,
+            JxlDecoderPreviewOutBufferSize(dec, nullptr, &buffer_size));
+  EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderExtraChannelBufferSize(
+                               dec, nullptr, &buffer_size, 0));
+  EXPECT_EQ(JXL_DEC_ERROR,
+            JxlDecoderExtraChannelBufferSize(dec, &format, nullptr, 0));
+  EXPECT_EQ(JXL_DEC_SUCCESS,
+            JxlDecoderImageOutBufferSize(dec, &format, &buffer_size));
+
+  std::vector<uint8_t> pixels(buffer_size);
+  EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderSetImageOutBuffer(
+                               dec, nullptr, pixels.data(), pixels.size()));
+  EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderSetImageOutBuffer(
+                               dec, &format, nullptr, pixels.size()));
+  EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderSetExtraChannelBuffer(
+                               dec, &format, nullptr, pixels.size(), 0));
+  EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderGetExtraChannelInfo(dec, 0, nullptr));
+  EXPECT_EQ(JXL_DEC_ERROR,
+            JxlDecoderGetExtraChannelName(dec, 0, nullptr, 100));
+
+  // The decoder is still usable after the rejected calls above.
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetImageOutBuffer(
+                                 dec, &format, pixels.data(), pixels.size()));
+  EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderSetImageOutBitDepth(dec, nullptr));
+  JxlDecoderDestroy(dec);
+
+  // A null box buffer with a nonzero size must not reach the box content
+  // decoder, which would copy box data into it.
+  dec = JxlDecoderCreate(nullptr);
+  ASSERT_NE(nullptr, dec);
+  EXPECT_EQ(JXL_DEC_SUCCESS,
+            JxlDecoderSubscribeEvents(dec, JXL_DEC_BOX));
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetInput(dec, data.data(), data.size()));
+  EXPECT_EQ(JXL_DEC_BOX, JxlDecoderProcessInput(dec));
+  EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderSetBoxBuffer(dec, nullptr, 16));
+  EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderGetBoxType(dec, nullptr, JXL_FALSE));
+  uint8_t box_buffer[16];
+  EXPECT_EQ(JXL_DEC_SUCCESS,
+            JxlDecoderSetBoxBuffer(dec, box_buffer, sizeof(box_buffer)));
   JxlDecoderDestroy(dec);
 }
 
