@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "lib/jxl/base/bits.h"
+#include "lib/jxl/base/common.h"
 #include "lib/jxl/base/compiler_specific.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/field_encodings.h"
@@ -99,8 +100,32 @@ struct State {
     error.resize((xsize + 2) * 2);
   }
 
+  // Precompute ErrorWeight for all four-bit header weights and small errors.
+  // Truncate the reciprocal before multiplication to preserve rounding.
+  static constexpr uint32_t SmallErrorWeight(uint32_t x, uint32_t w,
+                                             uint32_t shift = 0) {
+    return (x + 1) >> (6 + shift)
+               ? SmallErrorWeight(x, w, shift + 1)
+               : 4 + ((w * ((1u << 24) / ((x >> shift) + 1))) >> shift);
+  }
+
+  using WeightRow = std::array<uint32_t, 256>;
+  template <size_t... X>
+  static constexpr WeightRow MakeWeightRow(uint32_t w, index_sequence<X...>) {
+    return {{SmallErrorWeight(X, w)...}};
+  }
+
+  template <size_t... W>
+  static constexpr std::array<WeightRow, 16> MakeWeights(index_sequence<W...>) {
+    return {{MakeWeightRow(W, make_index_sequence<256>())...}};
+  }
+
   // Approximates 4+(maxweight<<24)/(x+1), avoiding division
   JXL_INLINE uint32_t ErrorWeight(uint64_t x, uint32_t maxweight) const {
+    static constexpr auto table = MakeWeights(make_index_sequence<16>());
+    if (JXL_LIKELY(x < 256 && maxweight < 16)) {
+      return table[maxweight][x];
+    }
     int shift = static_cast<int>(FloorLog2Nonzero(x + 1)) - 5;
     if (shift < 0) shift = 0;
     return 4 + ((maxweight * divlookup[x >> shift]) >> shift);
