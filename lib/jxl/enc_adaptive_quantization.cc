@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -73,6 +74,7 @@ using hwy::HWY_NAMESPACE::AbsDiff;
 using hwy::HWY_NAMESPACE::Add;
 using hwy::HWY_NAMESPACE::And;
 using hwy::HWY_NAMESPACE::Gt;
+using hwy::HWY_NAMESPACE::IfThenElse;
 using hwy::HWY_NAMESPACE::IfThenElseZero;
 using hwy::HWY_NAMESPACE::Max;
 using hwy::HWY_NAMESPACE::Min;
@@ -133,15 +135,27 @@ V RatioOfDerivativesOfCubicRootToSimpleGamma(const D d, V v) {
   // butteraugli's log-gamma space.
   float kEpsilon = 1e-2;
   v = ZeroIfNegative(v);
-  const auto kNumMul = Set(d, kSGRetMul * 3 * kSGmul);
+  const float kNumMulScalar = kSGRetMul * 3 * kSGmul;
+  const float kDenMulScalar = kInvLog2e * kSGmul;
+  const auto kNumMul = Set(d, kNumMulScalar);
   const auto kVOffset = Set(d, kSGVOffset * kInvLog2e + kEpsilon);
-  const auto kDenMul = Set(d, kInvLog2e * kSGmul);
+  const auto kDenMul = Set(d, kDenMulScalar);
 
-  const auto v2 = Mul(v, v);
+  // For v > 1e5, v^3 can overflow float32 while the ratio simplifies
+  // asymptotically to (kDenMul / kNumMul) * v (or its reciprocal when
+  // inverted) to well within float32 precision.
+  const auto kLargeThreshold = Set(d, 1e5f);
+  const auto is_large = Gt(v, kLargeThreshold);
+  const auto v_safe = IfThenElse(is_large, kLargeThreshold, v);
+  const auto v2 = Mul(v_safe, v_safe);
 
   const auto num = MulAdd(kNumMul, v2, Set(d, kEpsilon));
-  const auto den = MulAdd(Mul(kDenMul, v), v2, kVOffset);
-  return invert ? Div(num, den) : Div(den, num);
+  const auto den = MulAdd(Mul(kDenMul, v_safe), v2, kVOffset);
+  const auto small_ratio = invert ? Div(num, den) : Div(den, num);
+  const auto large_ratio = invert
+                               ? Div(Set(d, kNumMulScalar / kDenMulScalar), v)
+                               : Mul(Set(d, kDenMulScalar / kNumMulScalar), v);
+  return IfThenElse(is_large, large_ratio, small_ratio);
 }
 
 template <bool invert = false>
@@ -518,7 +532,8 @@ struct AdaptiveQuantizationImpl {
         diff = std::log1p(diff);
         static const float kMul = 1.0;
         static const float kOffset = 0.01;
-        mask1x1_out[x] = kMul / (diff + kOffset);
+        const float val = kMul / (diff + kOffset);
+        mask1x1_out[x] = (val > 0.0f) ? val : std::numeric_limits<float>::min();
       };
       for (size_t x = x_start_1x1; x < x_end_1x1; ++x) {
         scalar_pixel1x1(x);

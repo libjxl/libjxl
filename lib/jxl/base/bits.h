@@ -11,7 +11,7 @@
 #include "lib/jxl/base/compiler_specific.h"
 #include "lib/jxl/base/status.h"
 
-#if JXL_COMPILER_MSVC
+#if JXL_COMPILER_MSVC && !JXL_COMPILER_CLANG
 #include <intrin.h>
 #endif
 
@@ -34,7 +34,7 @@ constexpr bool IsSigned() {
 static JXL_INLINE JXL_MAYBE_UNUSED size_t
 Num0BitsAboveMS1Bit_Nonzero(SizeTag<4> /* tag */, const uint32_t x) {
   JXL_DASSERT(x != 0);
-#if JXL_COMPILER_MSVC
+#if JXL_COMPILER_MSVC && !JXL_COMPILER_CLANG
   unsigned long index;
   _BitScanReverse(&index, x);
   return 31 - index;
@@ -45,7 +45,7 @@ Num0BitsAboveMS1Bit_Nonzero(SizeTag<4> /* tag */, const uint32_t x) {
 static JXL_INLINE JXL_MAYBE_UNUSED size_t
 Num0BitsAboveMS1Bit_Nonzero(SizeTag<8> /* tag */, const uint64_t x) {
   JXL_DASSERT(x != 0);
-#if JXL_COMPILER_MSVC
+#if JXL_COMPILER_MSVC && !JXL_COMPILER_CLANG
 #if JXL_ARCH_X64
   unsigned long index;
   _BitScanReverse64(&index, x);
@@ -78,7 +78,7 @@ Num0BitsAboveMS1Bit_Nonzero(const T x) {
 static JXL_INLINE JXL_MAYBE_UNUSED size_t
 Num0BitsBelowLS1Bit_Nonzero(SizeTag<4> /* tag */, const uint32_t x) {
   JXL_DASSERT(x != 0);
-#if JXL_COMPILER_MSVC
+#if JXL_COMPILER_MSVC && !JXL_COMPILER_CLANG
   unsigned long index;
   _BitScanForward(&index, x);
   return index;
@@ -89,7 +89,7 @@ Num0BitsBelowLS1Bit_Nonzero(SizeTag<4> /* tag */, const uint32_t x) {
 static JXL_INLINE JXL_MAYBE_UNUSED size_t
 Num0BitsBelowLS1Bit_Nonzero(SizeTag<8> /* tag */, const uint64_t x) {
   JXL_DASSERT(x != 0);
-#if JXL_COMPILER_MSVC
+#if JXL_COMPILER_MSVC && !JXL_COMPILER_CLANG
 #if JXL_ARCH_X64
   unsigned long index;
   _BitScanForward64(&index, x);

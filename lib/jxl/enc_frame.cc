@@ -175,15 +175,36 @@ uint32_t GetBitDepth(JxlBitDepth bit_depth, const T& metadata,
   }
 }
 
+bool IsFloatDataType(JxlDataType data_type) {
+  return data_type == JXL_TYPE_FLOAT || data_type == JXL_TYPE_FLOAT16;
+}
+
+bool IsFiniteImage(const Image3F& image) {
+  for (size_t c = 0; c < 3; ++c) {
+    for (size_t y = 0; y < image.ysize(); ++y) {
+      const float* row = image.ConstPlaneRow(c, y);
+      for (size_t x = 0; x < image.xsize(); ++x) {
+        if (!std::isfinite(row[x])) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 Status CopyColorChannels(JxlChunkedFrameInputSource input, Rect rect,
                          const FrameInfo& frame_info,
                          const ImageMetadata& metadata, ThreadPool* pool,
                          Image3F* color, ImageF* alpha,
-                         bool* has_interleaved_alpha) {
+                         bool* has_interleaved_alpha, bool* has_float_input) {
   JxlPixelFormat format = {4, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
   input.get_color_channels_pixel_format(input.opaque, &format);
   format.align = 0;  // align must be ignored.
   *has_interleaved_alpha = format.num_channels == 2 || format.num_channels == 4;
+  if (IsFloatDataType(format.data_type)) {
+    *has_float_input = true;
+  }
   size_t bits_per_sample =
       GetBitDepth(frame_info.image_bit_depth, metadata, format);
   size_t row_offset;
@@ -228,7 +249,8 @@ Status CopyExtraChannels(JxlChunkedFrameInputSource input, Rect rect,
                          const FrameInfo& frame_info,
                          const ImageMetadata& metadata,
                          bool has_interleaved_alpha, ThreadPool* pool,
-                         std::vector<ImageF>* extra_channels) {
+                         std::vector<ImageF>* extra_channels,
+                         bool* has_float_black) {
   for (size_t ec = 0; ec < metadata.num_extra_channels; ec++) {
     if (has_interleaved_alpha &&
         metadata.extra_channel_info[ec].type == ExtraChannel::kAlpha) {
@@ -239,6 +261,10 @@ Status CopyExtraChannels(JxlChunkedFrameInputSource input, Rect rect,
     }
     JxlPixelFormat ec_format = {1, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
     input.get_extra_channel_pixel_format(input.opaque, ec, &ec_format);
+    if (metadata.extra_channel_info[ec].type == ExtraChannel::kBlack &&
+        IsFloatDataType(ec_format.data_type)) {
+      *has_float_black = true;
+    }
     ec_format.num_channels = 1;
     size_t row_offset;
     auto buffer =
@@ -1591,15 +1617,16 @@ Status ComputeEncodingData(
   ImageF* alpha = alpha_eci ? &extra_channels[alpha_idx] : nullptr;
   ImageF* black = black_eci ? &extra_channels[black_idx] : nullptr;
   bool has_interleaved_alpha = false;
+  bool has_float_input = false;
   JxlChunkedFrameInputSource input = frame_data.GetInputSource();
   if (!jpeg_data) {
-    JXL_RETURN_IF_ERROR(CopyColorChannels(input, patch_rect, frame_info,
-                                          metadata->m, pool, &color, alpha,
-                                          &has_interleaved_alpha));
+    JXL_RETURN_IF_ERROR(CopyColorChannels(
+        input, patch_rect, frame_info, metadata->m, pool, &color, alpha,
+        &has_interleaved_alpha, &has_float_input));
   }
-  JXL_RETURN_IF_ERROR(CopyExtraChannels(input, patch_rect, frame_info,
-                                        metadata->m, has_interleaved_alpha,
-                                        pool, &extra_channels));
+  JXL_RETURN_IF_ERROR(CopyExtraChannels(
+      input, patch_rect, frame_info, metadata->m, has_interleaved_alpha, pool,
+      &extra_channels, &has_float_input));
 
   enc_state.cparams = cparams;
 
@@ -1676,6 +1703,16 @@ Status ComputeEncodingData(
       JXL_RETURN_IF_ERROR(ComputeJPEGTranscodingData(
           *jpeg_data, frame_header, pool, &enc_modular, &enc_state));
     } else {
+      // VarDCT operates in floating-point frequency space and cannot represent
+      // non-finite sample values (e.g. NaN/Inf inputs or nonlinear transfer
+      // functions overflowing float32 on extreme float values). Only scan when
+      // a floating-point input buffer could introduce non-finite values, to
+      // avoid overhead on integer input paths.
+      if (has_float_input && (!IsFiniteImage(color) ||
+                              (linear != nullptr && !IsFiniteImage(*linear)))) {
+        return JXL_FAILURE(
+            "Non-finite sample values are not supported in VarDCT mode");
+      }
       JXL_RETURN_IF_ERROR(ComputeVarDCTEncodingData(
           frame_header, linear, &color, group_rect, cms, pool, &enc_modular,
           &enc_state, aux_out));

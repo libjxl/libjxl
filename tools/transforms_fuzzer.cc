@@ -50,7 +50,8 @@ void FillChannel(Channel& ch, Rng& rng) {
   for (size_t y = 0; y < h; ++y) {
     pixel_type* row = p->Row(y);
     for (size_t x = 0; x < w; ++x) {
-      row[x] = rng.UniformU(0, 0x80000000);
+      row[x] = static_cast<pixel_type>(
+          static_cast<uint32_t>(rng.UniformU(0, uint64_t{1} << 32)));
     }
   }
 }

@@ -169,6 +169,34 @@ jobs:
         sudo ARCH=${{ matrix.arch }} \
           ./tools/scripts/install_deps.sh ${{ matrix.arch != 'i686' && '--cross' || ''}} extras_runtime runtime
 
+    - name: Setup armhf emulation if needed
+      if: (matrix.arch == 'armhf') && (matrix.shard_number < env.LAST_SHARD) && (env.WILL_RUN_TESTS == 'true')
+      shell: bash
+      run: |
+        chmod +x ./build/third_party/highway/hwy_list_targets
+        if ./build/third_party/highway/hwy_list_targets >/dev/null 2>&1; then
+          echo "Host supports native AArch32 execution."
+          exit 0
+        fi
+        # Some ubuntu-24.04-arm runners lack native AArch32 EL0 execution, and
+        # Ubuntu's arm64 qemu-user-binfmt package omits qemu-arm.conf because
+        # QEMU assumes arm64 hosts can run arm32 natively.
+        echo "Host lacks native AArch32 execution; registering qemu-arm via binfmt_misc."
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y qemu-user
+        sudo modprobe binfmt_misc || true
+        if ! mountpoint -q /proc/sys/fs/binfmt_misc; then
+          sudo mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+        fi
+        if [[ "$(cat /proc/sys/fs/binfmt_misc/status)" != "enabled" ]]; then
+          echo 1 | sudo tee /proc/sys/fs/binfmt_misc/status >/dev/null
+        fi
+        if [[ ! -e /proc/sys/fs/binfmt_misc/qemu-arm ]]; then
+          printf '%s\n' \
+            ':qemu-arm:M::\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/bin/qemu-arm:' \
+            | sudo tee /proc/sys/fs/binfmt_misc/register >/dev/null
+        fi
+        ./build/third_party/highway/hwy_list_targets
+
     - name: Test ranging
       run: |
         mkdir -p ./build/Testing/Temporary
@@ -201,6 +229,8 @@ jobs:
 
     - name: Test
       if: (matrix.shard_number < env.LAST_SHARD) && (env.WILL_RUN_TESTS == 'true')
+      env:
+        TARGET_ARCH: ${{ matrix.arch }}
       run: |
         EMULATOR=
         if [[ -n '${{ matrix.arch == 'i686' && 'true' || '' }}' ]]; then
@@ -208,6 +238,10 @@ jobs:
         fi
 
         chmod +x `cat executable.lst`
+        if [[ "${TARGET_ARCH}" == "armhf" && -e /proc/sys/fs/binfmt_misc/qemu-arm ]]; then
+          # Do not constrain qemu-arm's own host stack with ulimit -s 128.
+          export TEST_STACK_LIMIT=none
+        fi
         BUILD_DIR=build \
         ${EMULATOR} ./ci.sh test \
           -I ${{ matrix.shard_number }},,${LAST_SHARD} \

@@ -79,7 +79,7 @@ struct HybridUintConfig {
       *bits = 0;
     } else {
       uint32_t n = FloorLog2Nonzero(value);
-      uint32_t m = value - (1 << n);
+      uint32_t m = value - (1u << n);
       *token = split_token +
                ((n - split_exponent) << (msb_in_token + lsb_in_token)) +
                ((m >> (n - msb_in_token)) << lsb_in_token) +

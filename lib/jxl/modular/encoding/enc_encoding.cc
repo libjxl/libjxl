@@ -286,7 +286,6 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
     const ptrdiff_t onerow = channel.plane.PixelsPerRow();
     weighted::State wp_state(wp_header, channel.w, channel.h);
     Properties properties(1);
-    bool unhealthy = false;
     for (size_t y = 0; y < channel.h; y++) {
       const pixel_type *JXL_RESTRICT r = channel.Row(y);
       for (size_t x = 0; x < channel.w; x++) {
@@ -297,21 +296,17 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
         pixel_type_w topright =
             (x + 1 < channel.w && y ? *(r + x + 1 - onerow) : top);
         pixel_type_w toptop = (y > 1 ? *(r + x - onerow - onerow) : top);
-        int32_t guess = wp_state.Predict</*compute_properties=*/true>(
+        pixel_type_w guess = wp_state.Predict</*compute_properties=*/true>(
             x, y, channel.w, top, left, topright, topleft, toptop, &properties,
             offset);
         uint32_t pos =
             kPropRangeFast +
             jxl::Clamp1(properties[0], -kPropRangeFast, kPropRangeFast - 1);
         uint32_t ctx_id = tree_lut->context_lookup[pos];
-        int32_t residual;
-        unhealthy |= SubOverflow(r[x], guess, residual);
-        *tokenp++ = Token(ctx_id, PackSigned(residual));
+        pixel_type_w residual = static_cast<pixel_type_w>(r[x]) - guess;
+        *tokenp++ = Token(ctx_id, PackSigned(static_cast<int32_t>(residual)));
         wp_state.UpdateErrors(r[x], x, y, channel.w);
       }
-    }
-    if (unhealthy) {
-      return JXL_FAILURE("Residual overflow");
     }
   } else if (tree.size() == 1 && tree[0].predictor == Predictor::Gradient &&
              tree[0].multiplier == 1 && tree[0].predictor_offset == 0 &&
@@ -321,21 +316,17 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
                 &predictor_img.Plane(c));
     }
     const ptrdiff_t onerow = channel.plane.PixelsPerRow();
-    bool unhealthy = false;
     for (size_t y = 0; y < channel.h; y++) {
       const pixel_type *JXL_RESTRICT r = channel.Row(y);
       for (size_t x = 0; x < channel.w; x++) {
         pixel_type_w left = (x ? r[x - 1] : y ? *(r + x - onerow) : 0);
         pixel_type_w top = (y ? *(r + x - onerow) : left);
         pixel_type_w topleft = (x && y ? *(r + x - 1 - onerow) : left);
-        int32_t guess = ClampedGradient(top, left, topleft);
-        int32_t residual;
-        unhealthy |= SubOverflow(r[x], guess, residual);
-        *tokenp++ = Token(tree[0].childID, PackSigned(residual));
+        pixel_type_w guess = ClampedGradient(top, left, topleft);
+        pixel_type_w residual = static_cast<pixel_type_w>(r[x]) - guess;
+        *tokenp++ =
+            Token(tree[0].childID, PackSigned(static_cast<int32_t>(residual)));
       }
-    }
-    if (unhealthy) {
-      return JXL_FAILURE("Residual overflow");
     }
   } else if (is_gradient_only && !skip_encoder_fast_path) {
     for (size_t c = 0; c < 3; c++) {
@@ -343,27 +334,21 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
                 &predictor_img.Plane(c));
     }
     const ptrdiff_t onerow = channel.plane.PixelsPerRow();
-    bool unhealthy = false;
     for (size_t y = 0; y < channel.h; y++) {
       const pixel_type *JXL_RESTRICT r = channel.Row(y);
       for (size_t x = 0; x < channel.w; x++) {
         pixel_type_w left = (x ? r[x - 1] : y ? *(r + x - onerow) : 0);
         pixel_type_w top = (y ? *(r + x - onerow) : left);
         pixel_type_w topleft = (x && y ? *(r + x - 1 - onerow) : left);
-        int32_t guess = ClampedGradient(top, left, topleft);
-        uint32_t pos =
-            kPropRangeFast +
-            std::min<pixel_type_w>(
-                std::max<pixel_type_w>(-kPropRangeFast, top + left - topleft),
-                kPropRangeFast - 1);
+        pixel_type_w guess = ClampedGradient(top, left, topleft);
+        PropertyVal prop = static_cast<PropertyVal>(
+            static_cast<uint32_t>(top + left - topleft));
+        uint32_t pos = kPropRangeFast +
+                       jxl::Clamp1(prop, -kPropRangeFast, kPropRangeFast - 1);
         uint32_t ctx_id = tree_lut->context_lookup[pos];
-        int32_t residual;
-        unhealthy |= SubOverflow(r[x], guess, residual);
-        *tokenp++ = Token(ctx_id, PackSigned(residual));
+        pixel_type_w residual = static_cast<pixel_type_w>(r[x]) - guess;
+        *tokenp++ = Token(ctx_id, PackSigned(static_cast<int32_t>(residual)));
       }
-    }
-    if (unhealthy) {
-      return JXL_FAILURE("Residual overflow");
     }
   } else if (tree.size() == 1 && tree[0].predictor == Predictor::Zero &&
              tree[0].multiplier == 1 && tree[0].predictor_offset == 0 &&

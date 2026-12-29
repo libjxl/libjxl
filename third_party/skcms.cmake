@@ -40,7 +40,9 @@ function(target_link_skcms TARGET_NAME)
 
   set(_use_avx2 FALSE)
   set(_use_avx512 FALSE)
-  if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  if ((CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64" OR
+       (CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64" AND CMAKE_SIZEOF_VOID_P EQUAL 8))
+      AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     if (CXX_MAVX2_SUPPORTED AND CXX_MF16C_SUPPORTED)
       set(_use_avx2 TRUE)
     endif()
@@ -49,10 +51,16 @@ function(target_link_skcms TARGET_NAME)
     endif()
   endif()
 
+  if (MSVC)
+    set(_march_flag "/clang:-march=x86-64")
+  else()
+    set(_march_flag "-march=x86-64")
+  endif()
+
   if (_use_avx2)
     list(APPEND _sources "${_sources_dir}/src/skcms_TransformHsw.cc")
     set_source_files_properties("${_sources_dir}/src/skcms_TransformHsw.cc"
-      PROPERTIES COMPILE_OPTIONS "${_common_copts};-march=x86-64;-mavx2;-mf16c"
+      PROPERTIES COMPILE_OPTIONS "${_common_copts};${_march_flag};-mavx2;-mf16c"
       TARGET_DIRECTORY ${TARGET_NAME}
     )
   else()
@@ -62,7 +70,7 @@ function(target_link_skcms TARGET_NAME)
   if (_use_avx512)
     list(APPEND _sources "${_sources_dir}/src/skcms_TransformSkx.cc")
     set_source_files_properties("${_sources_dir}/src/skcms_TransformSkx.cc"
-      PROPERTIES COMPILE_OPTIONS "${_common_copts};-march=x86-64;-mavx512f;-mavx512dq;-mavx512cd;-mavx512bw;-mavx512vl"
+      PROPERTIES COMPILE_OPTIONS "${_common_copts};${_march_flag};-mavx512f;-mavx512dq;-mavx512cd;-mavx512bw;-mavx512vl"
       TARGET_DIRECTORY ${TARGET_NAME}
     )
   else()

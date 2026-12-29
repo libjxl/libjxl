@@ -21,6 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - branch: 'test_highway'
@@ -67,5 +68,17 @@ jobs:
         env:
           # NB: token expires on 15 August every year.
           TOKEN: ${{ secrets.PUSH_NEW_HWY_TOKEN }}
+          BRANCH: ${{ matrix.branch }}
+        shell: bash
         run: |
-          git push https://oauth2:${TOKEN%$'\n'}@github.com/libjxl/libjxl.git HEAD:refs/heads/${{ matrix.branch }} --force
+          for attempt in 1 2 3; do
+            if git push "https://oauth2:${TOKEN%$'\n'}@github.com/libjxl/libjxl.git" "HEAD:refs/heads/${BRANCH}" --force; then
+              exit 0
+            fi
+            if [ "${attempt}" -eq 3 ]; then
+              exit 1
+            fi
+            delay=$((RANDOM % 51 + 5))
+            echo "git push failed (attempt ${attempt}/3), retrying in ${delay}s..."
+            sleep "${delay}"
+          done

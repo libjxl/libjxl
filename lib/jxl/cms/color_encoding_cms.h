@@ -140,6 +140,26 @@ struct Customxy {
   }
 };
 
+static inline Status ColorSpaceFromExternal(const JxlColorSpace external,
+                                            ColorSpace* out) {
+  switch (external) {
+    case JXL_COLOR_SPACE_RGB:
+      *out = ColorSpace::kRGB;
+      return true;
+    case JXL_COLOR_SPACE_GRAY:
+      *out = ColorSpace::kGray;
+      return true;
+    case JXL_COLOR_SPACE_XYB:
+      *out = ColorSpace::kXYB;
+      return true;
+    case JXL_COLOR_SPACE_UNKNOWN:
+      *out = ColorSpace::kUnknown;
+      return true;
+  }
+  return JXL_FAILURE("Invalid ColorSpace enum value %d",
+                     static_cast<int>(external));
+}
+
 static inline Status WhitePointFromExternal(const JxlWhitePoint external,
                                             WhitePoint* out) {
   switch (external) {
@@ -249,7 +269,7 @@ struct CustomTransferFunction {
     return gamma * (1.0 / kGammaMul);  // (0, 1)
   }
   Status SetGamma(double new_gamma) {
-    if (new_gamma < (1.0 / kMaxGamma) || new_gamma > 1.0) {
+    if (!(new_gamma >= (1.0 / kMaxGamma) && new_gamma <= 1.0)) {
       return JXL_FAILURE("Invalid gamma %f", new_gamma);
     }
 
@@ -588,7 +608,8 @@ struct ColorEncoding {
   // NB: does not create ICC.
   Status FromExternal(const JxlColorEncoding& external) {
     // TODO(eustas): update non-serializable on call-site
-    color_space = static_cast<ColorSpace>(external.color_space);
+    JXL_RETURN_IF_ERROR(
+        ColorSpaceFromExternal(external.color_space, &color_space));
 
     JXL_RETURN_IF_ERROR(
         WhitePointFromExternal(external.white_point, &white_point));

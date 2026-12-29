@@ -297,7 +297,7 @@ struct Passes : public Fields {
   std::string DebugString() const;
 
   uint32_t num_passes;      // <= kMaxNumPasses
-  uint32_t num_downsample;  // <= num_passes
+  uint32_t num_downsample;  // < num_passes
 
   // Array of num_downsample pairs. downsample=1/last_pass=num_passes-1 and
   // downsample=8/last_pass=0 need not be specified; they are implicit.

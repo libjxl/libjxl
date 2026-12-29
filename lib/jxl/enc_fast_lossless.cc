@@ -53,7 +53,7 @@
 #define FJXL_ENABLE_NEON 1
 #endif  // !defined(FJXL_ENABLE_NEON)
 
-#elif FJXL_ARCH_IS_X86_64 && !defined(_MSC_VER)  // ARCH
+#elif FJXL_ARCH_IS_X86_64 && (!defined(_MSC_VER) || defined(__clang__))  // ARCH
 #include <immintrin.h>
 
 // manually add _mm512_cvtsi512_si32 definition if missing
