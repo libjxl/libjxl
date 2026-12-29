@@ -10,6 +10,7 @@
 
 #include <jxl/cms_interface.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -41,10 +42,10 @@ struct QuantizedPatch {
       fpixels[i].resize(kMaxPatchSize * kMaxPatchSize);
     }
   }
-  std::vector<int8_t> pixels[3] = {};
+  std::array<std::vector<int8_t>, 3> pixels = {};
   // Not compared. Used only to retrieve original pixels to construct the
   // reference image.
-  std::vector<float> fpixels[3] = {};
+  std::array<std::vector<float>, 3> fpixels = {};
   bool operator==(const QuantizedPatch& other) const {
     if (xsize != other.xsize) return false;
     if (ysize != other.ysize) return false;
