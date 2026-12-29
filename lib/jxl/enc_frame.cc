@@ -122,9 +122,6 @@ Status ParamsPostInit(CompressParams* p) {
   if (p->progressive_mode == Override::kOn ||
       p->qprogressive_mode == Override::kOn) {
     p->responsive = 1;
-    if (p->IsLossless()) {
-      p->qprogressive_mode = Override::kOn;
-    }
   }
   return true;
 }
@@ -296,6 +293,8 @@ void SetProgressiveMode(const CompressParams& cparams,
        /*suitable_for_downsampling_of_at_least=*/0},
   };
   constexpr PassDefinition progressive_passes_dc_quant_ac_full_ac[] = {
+      {/*num_coefficients=*/4, /*shift=*/2,
+       /*suitable_for_downsampling_of_at_least=*/4},
       {/*num_coefficients=*/8, /*shift=*/1,
        /*suitable_for_downsampling_of_at_least=*/2},
       {/*num_coefficients=*/8, /*shift=*/0,

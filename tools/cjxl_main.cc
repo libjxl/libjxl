@@ -818,7 +818,7 @@ void ProcessFlags(const jxl::extras::Codec codec,
   if (args->progressive) {
     // progressive_ac and qprogressive_ac should be made into
     // a single parameter like progressive_dc to allow overriding.
-    args->progressive_ac = true;
+    args->qprogressive_ac = true;
     if (args->progressive_dc == -1) {
       args->progressive_dc = 1;
     }

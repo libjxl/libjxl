@@ -35,6 +35,7 @@ void ProgressiveSplitter::SplitACCoefficients(
   size_t ncoeffs_all_done_from_earlier_passes = 1;
 
   int previous_pass_shift = 0;
+  size_t previous_pass_num_coefficients = 1;
   for (size_t num_pass = 0; num_pass < mode_.num_passes; num_pass++) {  // pass
     // Zero out output block.
     memset(output[num_pass], 0, size * sizeof(T));
@@ -53,8 +54,13 @@ void ProgressiveSplitter::SplitACCoefficients(
           continue;
         }
         T v = block[pos];
-        // Previous pass discarded some bits: do not encode them again.
-        if (previous_pass_shift != 0) {
+        // Only remove previously transmitted bits if this coefficient
+        // was actually included in the previous pass.
+          bool was_in_previous_pass =
+          x < xsize * previous_pass_num_coefficients &&
+          y < ysize * previous_pass_num_coefficients;
+
+        if (previous_pass_shift != 0 && was_in_previous_pass) {
           T previous_v = shift_right_round0(v, previous_pass_shift) *
                          (1 << previous_pass_shift);
           v -= previous_v;
@@ -69,6 +75,7 @@ void ProgressiveSplitter::SplitACCoefficients(
       ncoeffs_all_done_from_earlier_passes = frame_ncoeffs;
     }
     previous_pass_shift = mode_.passes[num_pass].shift;
+    previous_pass_num_coefficients = frame_ncoeffs;
   }  // num_pass
 }
 
