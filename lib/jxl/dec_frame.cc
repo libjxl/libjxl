@@ -87,7 +87,8 @@ Status DecodeFrame(PassesDecoderState* dec_state, ThreadPool* JXL_RESTRICT pool,
   FrameDecoder frame_decoder(dec_state, metadata, pool,
                              use_slow_rendering_pipeline);
 
-  BitReader reader(Bytes(next_in, avail_in));
+  Bytes in(next_in, avail_in);
+  BitReader reader(in);
   JXL_RETURN_IF_ERROR(frame_decoder.InitFrame(&reader, decoded,
                                               /*is_preview=*/false));
   JXL_RETURN_IF_ERROR(frame_decoder.InitFrameOutput());
@@ -110,7 +111,8 @@ Status DecodeFrame(PassesDecoderState* dec_state, ThreadPool* JXL_RESTRICT pool,
     size_t index = 0;
     for (auto toc_entry : frame_decoder.Toc()) {
       JXL_RETURN_IF_ERROR(pos + toc_entry.size <= avail_in);
-      auto br = make_unique<BitReader>(Bytes(next_in + pos, toc_entry.size));
+      JXL_ASSIGN_OR_RETURN(Bytes section, in.subspan(pos, toc_entry.size));
+      auto br = make_unique<BitReader>(section);
       section_info.emplace_back(
           FrameDecoder::SectionInfo{br.get(), toc_entry.id, index++});
       section_closers.emplace_back(
@@ -462,7 +464,7 @@ Status FrameDecoder::ProcessACGlobal(BitReader* br) {
     size_t qt_set = 0;
     JXL_ENSURE(num_components <= 3);
     JXL_ENSURE(qe[0].qraw.qtable->size() == 3 * 8 * 8);
-    int* qtable = qe[0].qraw.qtable->data();
+    Span<const int> qtable(*qe[0].qraw.qtable);
     for (size_t c = 0; c < num_components; c++) {
       // TODO(eustas): why 1-st quant table for gray?
       size_t quant_c = is_gray ? 1 : c;
@@ -570,10 +572,12 @@ Status FrameDecoder::ProcessACGroup(size_t ac_group_id, PassesReaders& br,
 
 void FrameDecoder::MarkSections(const SectionInfo* sections, size_t num,
                                 const SectionStatus* section_status) {
+  Span<const SectionInfo> info(sections, num);
+  Span<const SectionStatus> status(section_status, num);
   num_sections_done_ += num;
   for (size_t i = 0; i < num; i++) {
-    if (section_status[i] != SectionStatus::kDone) {
-      processed_section_[sections[i].id] = JXL_FALSE;
+    if (status[i] != SectionStatus::kDone) {
+      processed_section_[info[i].id] = JXL_FALSE;
       num_sections_done_--;
     }
   }
@@ -582,7 +586,9 @@ void FrameDecoder::MarkSections(const SectionInfo* sections, size_t num,
 Status FrameDecoder::ProcessSections(const SectionInfo* sections, size_t num,
                                      SectionStatus* section_status) {
   if (num == 0) return true;  // Nothing to process
-  std::fill(section_status, section_status + num, SectionStatus::kSkipped);
+  Span<const SectionInfo> info(sections, num);
+  Span<SectionStatus> status(section_status, num);
+  std::fill(status.begin(), status.end(), SectionStatus::kSkipped);
   size_t dc_global_sec = num;
   size_t ac_global_sec = num;
   std::vector<size_t> dc_group_sec(frame_dim_.num_dc_groups, num);
@@ -596,31 +602,31 @@ Status FrameDecoder::ProcessSections(const SectionInfo* sections, size_t num,
       frame_dim_.num_groups == 1 && frame_header_.passes.num_passes == 1;
   if (single_section) {
     JXL_ENSURE(num == 1);
-    JXL_ENSURE(sections[0].id == 0);
+    JXL_ENSURE(info[0].id == 0);
     if (processed_section_[0] == JXL_FALSE) {
       processed_section_[0] = JXL_TRUE;
       ac_group_sec[0].resize(1);
       dc_global_sec = ac_global_sec = dc_group_sec[0] = ac_group_sec[0][0] = 0;
       desired_num_ac_passes[0] = 1;
     } else {
-      section_status[0] = SectionStatus::kDuplicate;
+      status[0] = SectionStatus::kDuplicate;
     }
   } else {
     size_t ac_global_index = frame_dim_.num_dc_groups + 1;
     for (size_t i = 0; i < num; i++) {
-      JXL_ENSURE(sections[i].id < processed_section_.size());
-      if (processed_section_[sections[i].id]) {
-        section_status[i] = SectionStatus::kDuplicate;
+      JXL_ENSURE(info[i].id < processed_section_.size());
+      if (processed_section_[info[i].id]) {
+        status[i] = SectionStatus::kDuplicate;
         continue;
       }
-      if (sections[i].id == 0) {
+      if (info[i].id == 0) {
         dc_global_sec = i;
-      } else if (sections[i].id < ac_global_index) {
-        dc_group_sec[sections[i].id - 1] = i;
-      } else if (sections[i].id == ac_global_index) {
+      } else if (info[i].id < ac_global_index) {
+        dc_group_sec[info[i].id - 1] = i;
+      } else if (info[i].id == ac_global_index) {
         ac_global_sec = i;
       } else {
-        size_t ac_idx = sections[i].id - ac_global_index - 1;
+        size_t ac_idx = info[i].id - ac_global_index - 1;
         size_t acg = ac_idx % frame_dim_.num_groups;
         size_t acp = ac_idx / frame_dim_.num_groups;
         if (acp >= frame_header_.passes.num_passes) {
@@ -628,7 +634,7 @@ Status FrameDecoder::ProcessSections(const SectionInfo* sections, size_t num,
         }
         ac_group_sec[acg][acp] = i;
       }
-      processed_section_[sections[i].id] = JXL_TRUE;
+      processed_section_[info[i].id] = JXL_TRUE;
     }
     // Count number of new passes per group.
     for (size_t g = 0; g < ac_group_sec.size(); g++) {
@@ -644,22 +650,21 @@ Status FrameDecoder::ProcessSections(const SectionInfo* sections, size_t num,
     }
   }
   if (dc_global_sec != num) {
-    Status dc_global_status = ProcessDCGlobal(sections[dc_global_sec].br);
+    Status dc_global_status = ProcessDCGlobal(info[dc_global_sec].br);
     if (dc_global_status.IsFatalError()) return dc_global_status;
     if (dc_global_status) {
-      section_status[dc_global_sec] = SectionStatus::kDone;
+      status[dc_global_sec] = SectionStatus::kDone;
     } else {
-      section_status[dc_global_sec] = SectionStatus::kPartial;
+      status[dc_global_sec] = SectionStatus::kPartial;
     }
   }
 
   if (decoded_dc_global_) {
-    const auto process_section = [this, &dc_group_sec, &num, &sections,
-                                  &section_status](size_t i,
-                                                   size_t thread) -> Status {
+    const auto process_section = [this, &dc_group_sec, &num, &info, &status](
+                                     size_t i, size_t thread) -> Status {
       if (dc_group_sec[i] != num) {
-        JXL_RETURN_IF_ERROR(ProcessDCGroup(i, sections[dc_group_sec[i]].br));
-        section_status[dc_group_sec[i]] = SectionStatus::kDone;
+        JXL_RETURN_IF_ERROR(ProcessDCGroup(i, info[dc_group_sec[i]].br));
+        status[dc_group_sec[i]] = SectionStatus::kDone;
       }
       return true;
     };
@@ -686,8 +691,8 @@ Status FrameDecoder::ProcessSections(const SectionInfo* sections, size_t num,
   }
 
   if (finalized_dc_ && ac_global_sec != num && !decoded_ac_global_) {
-    JXL_RETURN_IF_ERROR(ProcessACGlobal(sections[ac_global_sec].br));
-    section_status[ac_global_sec] = SectionStatus::kDone;
+    JXL_RETURN_IF_ERROR(ProcessACGlobal(info[ac_global_sec].br));
+    status[ac_global_sec] = SectionStatus::kDone;
   }
 
   if (progressive_detail_ >= JxlProgressiveDetail::kLastPasses) {
@@ -714,8 +719,8 @@ Status FrameDecoder::ProcessSections(const SectionInfo* sections, size_t num,
       return true;
     };
     const auto process_group = [this, &ac_group_sec, &desired_num_ac_passes,
-                                &num, &sections, &section_status](
-                                   size_t g, size_t thread) -> Status {
+                                &num, &info,
+                                &status](size_t g, size_t thread) -> Status {
       if (desired_num_ac_passes[g] == 0) {
         // no new AC pass, nothing to do
         return true;
@@ -724,13 +729,13 @@ Status FrameDecoder::ProcessSections(const SectionInfo* sections, size_t num,
       PassesReaders readers = {};
       for (size_t i = 0; i < desired_num_ac_passes[g]; i++) {
         JXL_ENSURE(ac_group_sec[g][first_pass + i] != num);
-        readers[i] = sections[ac_group_sec[g][first_pass + i]].br;
+        readers[i] = info[ac_group_sec[g][first_pass + i]].br;
       }
       JXL_RETURN_IF_ERROR(ProcessACGroup(
           g, readers, desired_num_ac_passes[g], GetStorageLocation(thread, g),
           /*force_draw=*/false, /*dc_only=*/false));
       for (size_t i = 0; i < desired_num_ac_passes[g]; i++) {
-        section_status[ac_group_sec[g][first_pass + i]] = SectionStatus::kDone;
+        status[ac_group_sec[g][first_pass + i]] = SectionStatus::kDone;
       }
       return true;
     };
