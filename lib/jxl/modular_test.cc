@@ -8,6 +8,7 @@
 #include <jxl/memory_manager.h>
 #include <jxl/types.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -27,6 +28,7 @@
 #include "lib/extras/enc/jxl.h"
 #include "lib/extras/metrics.h"
 #include "lib/extras/packed_image.h"
+#include "lib/jxl/base/bits.h"
 #include "lib/jxl/base/common.h"
 #include "lib/jxl/base/compiler_specific.h"
 #include "lib/jxl/base/random.h"
@@ -50,6 +52,7 @@
 #include "lib/jxl/image_metadata.h"
 #include "lib/jxl/image_ops.h"
 #include "lib/jxl/image_test_utils.h"
+#include "lib/jxl/modular/encoding/context_predict.h"
 #include "lib/jxl/modular/encoding/enc_encoding.h"
 #include "lib/jxl/modular/encoding/encoding.h"
 #include "lib/jxl/modular/modular_image.h"
@@ -156,6 +159,21 @@ TEST(ModularTest, LargeDcGss2) {
   TestLarge(2051 * 1024, 64, 2);
 }
 */
+
+TEST(ModularTest, ErrorWeightMatchesFormula) {
+  weighted::Header header;
+  weighted::State state(header, 1, 1);
+  // Exercise all four-bit weights and both sides of the lookup cutoff.
+  for (uint32_t x = 0; x <= 512; ++x) {
+    const int shift =
+        std::max(0, static_cast<int>(FloorLog2Nonzero(x + 1)) - 5);
+    const uint32_t reciprocal = (1u << 24) / ((x >> shift) + 1);
+    for (uint32_t w = 0; w < 16; ++w) {
+      EXPECT_EQ(4 + ((w * reciprocal) >> shift), state.ErrorWeight(x, w))
+          << "x=" << x << " w=" << w;
+    }
+  }
+}
 
 TEST(ModularTest, RoundtripLosslessCustomWpPermuteRCT) {
   const std::vector<uint8_t> orig =
