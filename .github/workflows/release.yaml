@@ -310,7 +310,7 @@ jobs:
       shell: 'bash'
       run: |
         set -x
-        7z x -y vcpkg.zip
+        7z x -y -bso0 -bsp0 vcpkg.zip
         rm -rf ${VCPKG_ROOT}
         mv vcpkg-${VCPKG_VERSION} ${VCPKG_ROOT}
         ${VCPKG_ROOT}/bootstrap-vcpkg.sh
