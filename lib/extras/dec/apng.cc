@@ -564,7 +564,7 @@ struct Context {
    * TODO(eustas): add details
    */
   bool InitPngDecoder(const std::vector<Bytes>& chunksInfo,
-                      const RectT<uint64_t>& viewport) {
+                      const RectT<uint64_t>& viewport, bool primary = true) {
     ResetPngDecoder();
 
     png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr,
@@ -577,12 +577,6 @@ struct Context {
     if (setjmp(png_jmpbuf(png_ptr))) {
       return false;
     }
-
-    /* hIST chunk tail is not processed properly; skip this chunk completely;
-       see https://github.com/glennrp/libpng/pull/413 */
-    constexpr std::array<uint8_t, 5> kIgnoredChunks = {'h', 'I', 'S', 'T', 0};
-    png_set_keep_unknown_chunks(png_ptr, 1, kIgnoredChunks.data(),
-                                static_cast<int>(kIgnoredChunks.size() / 5));
 
     png_set_crc_action(png_ptr, PNG_CRC_QUIET_USE, PNG_CRC_QUIET_USE);
     png_set_progressive_read_fn(png_ptr, static_cast<void*>(&frameRaw),
@@ -602,6 +596,22 @@ struct Context {
       png_process_data(png_ptr, info_ptr, const_cast<uint8_t*>(chunk.data()),
                        chunk.size());
     }
+
+    /* hIST chunk tail is not processed properly; skip this chunk completely;
+       see https://github.com/glennrp/libpng/pull/413 */
+    constexpr size_t kNumIgnoredChunks = 3 * 4 + 1;
+    static const std::string kIgnoredChunks(
+        "hIST\0IHDR\0PLTE\0tRNS\0"
+        "acTL\0cHRM\0gAMA\0iCCP\0"
+        "sRGB\0cICP\0pHYs\0sBIT\0"
+        "bKGD\0",
+        kNumIgnoredChunks * 5);
+    // Ignore hIST always, ignore (non-shared) color-related headers on
+    // secondary (animation) frames.
+    size_t num_ignored_chunks = primary ? 1 : kNumIgnoredChunks;
+    png_set_keep_unknown_chunks(
+        png_ptr, 1, reinterpret_cast<const uint8_t*>(kIgnoredChunks.data()),
+        static_cast<int>(num_ignored_chunks));
 
     return true;
   }
@@ -983,7 +993,8 @@ Status DecodeImageAPNG(const Span<const uint8_t> bytes,
           }
         } else {
           JXL_RETURN_IF_ERROR(finalize_frame());
-          if (!ctx.InitPngDecoder(passthrough_chunks, next_frame.viewport)) {
+          if (!ctx.InitPngDecoder(passthrough_chunks, next_frame.viewport,
+                                  /*primary*/ false)) {
             return JXL_FAILURE("Failed to initialize PNG decoder");
           }
         }
