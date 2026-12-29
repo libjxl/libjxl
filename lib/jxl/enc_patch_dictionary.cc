@@ -240,10 +240,9 @@ StatusOr<std::vector<PatchInfo>> FindTextLikePatches(
   PatchColorspaceInfo pci(is_xyb);
   float kSimilarThreshold = 0.8f;
 
-  auto is_similar_impl = [&pci](
-                             const XY& p1, const XY& p2,
-                             const std::array<Span<const float>, 3>& rows,
-                             size_t stride, float threshold) {
+  auto is_similar_impl = [&pci](const XY& p1, const XY& p2,
+                                const std::array<Span<const float>, 3>& rows,
+                                size_t stride, float threshold) {
     size_t offset1 = p1.second * stride + p1.first;
     Color v1{rows[0][offset1], rows[1][offset1], rows[2][offset1]};
     size_t offset2 = p2.second * stride + p2.first;
