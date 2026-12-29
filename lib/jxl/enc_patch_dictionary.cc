@@ -10,6 +10,7 @@
 #include <jxl/types.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -131,10 +132,10 @@ Status PatchDictionaryEncoder::SubtractFrom(const PatchDictionary& pdic,
                                             Image3F* opsin) {
   // TODO(veluca): this can likely be optimized knowing it runs on full images.
   for (size_t y = 0; y < opsin->ysize(); y++) {
-    float* JXL_RESTRICT rows[3] = {
-        opsin->PlaneRow(0, y),
-        opsin->PlaneRow(1, y),
-        opsin->PlaneRow(2, y),
+    std::array<Span<float>, 3> rows = {
+        Span<float>(opsin->PlaneRow(0, y), opsin->xsize()),
+        Span<float>(opsin->PlaneRow(1, y), opsin->xsize()),
+        Span<float>(opsin->PlaneRow(2, y), opsin->xsize()),
     };
     size_t blending_stride = pdic.blendings_stride_;
     for (size_t pos_idx : pdic.GetPatchesForRow(y)) {
@@ -150,17 +151,15 @@ Status PatchDictionaryEncoder::SubtractFrom(const PatchDictionary& pdic,
       JXL_ENSURE(y < by + ref_pos.ysize);
       size_t iy = y - by;
       size_t ref = ref_pos.ref;
-      const float* JXL_RESTRICT ref_rows[3] = {
-          pdic.reference_frames_->at(ref).frame->color()->ConstPlaneRow(
-              0, ref_pos.y0 + iy) +
-              ref_pos.x0,
-          pdic.reference_frames_->at(ref).frame->color()->ConstPlaneRow(
-              1, ref_pos.y0 + iy) +
-              ref_pos.x0,
-          pdic.reference_frames_->at(ref).frame->color()->ConstPlaneRow(
-              2, ref_pos.y0 + iy) +
-              ref_pos.x0,
-      };
+      const Image3F* ref_frame = pdic.reference_frames_->at(ref).frame->color();
+      std::array<Span<const float>, 3> ref_rows;
+      for (size_t c = 0; c < 3; c++) {
+        JXL_ASSIGN_OR_RETURN(
+            ref_rows[c],
+            Span<const float>(ref_frame->ConstPlaneRow(c, ref_pos.y0 + iy),
+                              ref_frame->xsize())
+                .subspan(ref_pos.x0));
+      }
       for (size_t ix = 0; ix < xsize; ix++) {
         for (size_t c = 0; c < 3; c++) {
           if (mode == PatchBlendMode::kAdd) {
@@ -183,8 +182,8 @@ Status PatchDictionaryEncoder::SubtractFrom(const PatchDictionary& pdic,
 namespace {
 
 struct PatchColorspaceInfo {
-  float kChannelDequant[3];
-  float kChannelWeights[3];
+  std::array<float, 3> kChannelDequant;
+  std::array<float, 3> kChannelWeights;
 
   explicit PatchColorspaceInfo(bool is_xyb) {
     if (is_xyb) {
@@ -242,7 +241,7 @@ StatusOr<std::vector<PatchInfo>> FindTextLikePatches(
   float kSimilarThreshold = 0.8f;
 
   auto is_similar_impl = [&pci](const XY& p1, const XY& p2,
-                                const float* JXL_RESTRICT rows[3],
+                                const std::array<Span<const float>, 3>& rows,
                                 size_t stride, float threshold) {
     size_t offset1 = p1.second * stride + p1.first;
     Color v1{rows[0][offset1], rows[1][offset1], rows[2][offset1]};
@@ -253,9 +252,14 @@ StatusOr<std::vector<PatchInfo>> FindTextLikePatches(
 
   std::atomic<uint32_t> screenshot_area_seeds{0};
   const size_t opsin_stride = opsin.PixelsPerRow();
-  const float* JXL_RESTRICT opsin_rows[3] = {opsin.ConstPlaneRow(0, 0),
-                                             opsin.ConstPlaneRow(1, 0),
-                                             opsin.ConstPlaneRow(2, 0)};
+  const std::array<Span<const float>, 3> opsin_rows = {
+      Span<const float>(opsin.ConstPlaneRow(0, 0),
+                        opsin_stride * opsin.ysize()),
+      Span<const float>(opsin.ConstPlaneRow(1, 0),
+                        opsin_stride * opsin.ysize()),
+      Span<const float>(opsin.ConstPlaneRow(2, 0),
+                        opsin_stride * opsin.ysize()),
+  };
   const auto pick = [&opsin_rows, opsin_stride](const XY& p) -> Color {
     size_t offset = p.second * opsin_stride + p.first;
     return {opsin_rows[0][offset], opsin_rows[1][offset],
@@ -322,7 +326,9 @@ StatusOr<std::vector<PatchInfo>> FindTextLikePatches(
       }
       // Too few equal pixels nearby.
       if (num_same < 8) continue;
-      is_screenshot_like.Row(py)[px] = 1;
+      Span<uint8_t> like_row(is_screenshot_like.Row(py),
+                             is_screenshot_like.xsize());
+      like_row[px] = 1;
       found++;
     }
     screenshot_area_seeds.fetch_add(found);
@@ -357,14 +363,18 @@ StatusOr<std::vector<PatchInfo>> FindTextLikePatches(
       Image3F::Create(memory_manager, frame_dim.xsize, frame_dim.ysize));
   ZeroFillImage(&background);
   constexpr size_t kDistanceLimit = 50;
-  float* JXL_RESTRICT background_rows[3] = {
-      background.PlaneRow(0, 0),
-      background.PlaneRow(1, 0),
-      background.PlaneRow(2, 0),
-  };
   const size_t background_stride = background.PixelsPerRow();
-  uint8_t* JXL_RESTRICT is_background_row = is_background.Row(0);
+  std::array<Span<float>, 3> background_rows = {
+      Span<float>(background.PlaneRow(0, 0),
+                  background_stride * background.ysize()),
+      Span<float>(background.PlaneRow(1, 0),
+                  background_stride * background.ysize()),
+      Span<float>(background.PlaneRow(2, 0),
+                  background_stride * background.ysize()),
+  };
   const size_t is_background_stride = is_background.PixelsPerRow();
+  const Span<uint8_t> is_background_row(
+      is_background.Row(0), is_background_stride * is_background.ysize());
   const auto is_bg = [&](const XY& p) -> uint8_t& {
     return is_background_row[p.second * is_background_stride + p.first];
   };
@@ -374,7 +384,8 @@ StatusOr<std::vector<PatchInfo>> FindTextLikePatches(
   // TODO(eustas): coalesce neighbours, leave only border.
   if (can_have_seeds) {
     for (size_t py = 1; py < ph - 1; py++) {
-      uint8_t* JXL_RESTRICT screenshot_row = is_screenshot_like.Row(py);
+      Span<uint8_t> screenshot_row(is_screenshot_like.Row(py),
+                                   is_screenshot_like.xsize());
       for (size_t px = 1; px < pw - 1; px++) {
         if (!screenshot_row[px]) continue;
         for (size_t y = py * kPatchSide; y < (py + 1) * kPatchSide; ++y) {
@@ -442,8 +453,10 @@ StatusOr<std::vector<PatchInfo>> FindTextLikePatches(
   constexpr float kVerySimilarThreshold = 0.03f;
   constexpr float kHasSimilarThreshold = 0.03f;
 
-  const float* JXL_RESTRICT const_background_rows[3] = {
-      background_rows[0], background_rows[1], background_rows[2]};
+  const std::array<Span<const float>, 3> const_background_rows = {
+      Span<const float>(background_rows[0]),
+      Span<const float>(background_rows[1]),
+      Span<const float>(background_rows[2])};
   auto is_similar_b = [&](std::pair<int, int> p1, std::pair<int, int> p2) {
     return is_similar_impl(p1, p2, const_background_rows, background_stride,
                            kVerySimilarThreshold);
@@ -458,8 +471,9 @@ StatusOr<std::vector<PatchInfo>> FindTextLikePatches(
       ImageB visited,
       ImageB::Create(memory_manager, frame_dim.xsize, frame_dim.ysize));
   ZeroFillImage(&visited);
-  uint8_t* JXL_RESTRICT visited_row = visited.Row(0);
   const size_t visited_stride = visited.PixelsPerRow();
+  const Span<uint8_t> visited_row(visited.Row(0),
+                                  visited_stride * visited.ysize());
   std::vector<std::pair<uint32_t, uint32_t>> cc;
   std::vector<std::pair<uint32_t, uint32_t>> stack;
   for (size_t y = 0; y < frame_dim.ysize; y++) {
@@ -566,7 +580,8 @@ StatusOr<std::vector<PatchInfo>> FindTextLikePatches(
       if (paint_ccs) {
         float cc_color = rng.UniformF(0.5, 1.0);
         for (std::pair<uint32_t, uint32_t> p : cc) {
-          ccs.Row(p.second)[p.first] = cc_color;
+          Span<float> ccs_row(ccs.Row(p.second), ccs.xsize());
+          ccs_row[p.first] = cc_color;
         }
       }
     }
@@ -677,8 +692,9 @@ Status FindBestPatchDictionary(const Image3F& opsin,
     JXL_ASSIGN_OR_RETURN(ImageB occupied,
                          ImageB::Create(memory_manager, ref_xsize, ref_ysize));
     ZeroFillImage(&occupied);
-    uint8_t* JXL_RESTRICT occupied_rows = occupied.Row(0);
-    size_t occupied_stride = occupied.PixelsPerRow();
+    const size_t occupied_stride = occupied.PixelsPerRow();
+    const Span<uint8_t> occupied_rows(occupied.Row(0),
+                                      occupied_stride * occupied.ysize());
 
     bool success = true;
     // For every patch...
@@ -746,12 +762,15 @@ Status FindBestPatchDictionary(const Image3F& opsin,
   std::vector<PatchPosition> positions;
   std::vector<PatchReferencePosition> pref_positions;
   std::vector<PatchBlending> blendings;
-  float* JXL_RESTRICT ref_rows[3] = {
-      reference_frame.PlaneRow(0, 0),
-      reference_frame.PlaneRow(1, 0),
-      reference_frame.PlaneRow(2, 0),
+  const size_t ref_stride = reference_frame.PixelsPerRow();
+  std::array<Span<float>, 3> ref_rows = {
+      Span<float>(reference_frame.PlaneRow(0, 0),
+                  ref_stride * reference_frame.ysize()),
+      Span<float>(reference_frame.PlaneRow(1, 0),
+                  ref_stride * reference_frame.ysize()),
+      Span<float>(reference_frame.PlaneRow(2, 0),
+                  ref_stride * reference_frame.ysize()),
   };
-  size_t ref_stride = reference_frame.PixelsPerRow();
   size_t num_ec = state->shared.metadata->m.num_extra_channels;
 
   for (size_t i = 0; i < info.size(); i++) {
@@ -874,22 +893,20 @@ Status RoundtripPatchFrame(Image3F* reference_frame,
     auto dec_state = jxl::make_unique<PassesDecoderState>(memory_manager);
     JXL_RETURN_IF_ERROR(dec_state->output_encoding_info.SetFromMetadata(
         *state->shared.metadata));
-    const uint8_t* frame_start = encoded.data();
-    size_t encoded_size = encoded.size();
+    Bytes frame_bytes = encoded;
     JXL_RETURN_IF_ERROR(DecodeFrame(
-        dec_state.get(), pool, frame_start, encoded_size,
+        dec_state.get(), pool, frame_bytes.data(), frame_bytes.size(),
         /*frame_header=*/nullptr, &decoded, *state->shared.metadata));
-    frame_start += decoded.decoded_bytes();
-    encoded_size -= decoded.decoded_bytes();
+    JXL_RETURN_IF_ERROR(frame_bytes.remove_prefix(decoded.decoded_bytes()));
     size_t ref_xsize =
         dec_state->shared_storage.reference_frames[idx].frame->color()->xsize();
     // if the frame itself uses patches, we need to decode another frame
     if (!ref_xsize) {
       JXL_RETURN_IF_ERROR(DecodeFrame(
-          dec_state.get(), pool, frame_start, encoded_size,
+          dec_state.get(), pool, frame_bytes.data(), frame_bytes.size(),
           /*frame_header=*/nullptr, &decoded, *state->shared.metadata));
     }
-    JXL_ENSURE(encoded_size == 0);
+    JXL_ENSURE(frame_bytes.size() == 0);
     state->shared.reference_frames[idx] =
         std::move(dec_state->shared_storage.reference_frames[idx]);
   } else {
