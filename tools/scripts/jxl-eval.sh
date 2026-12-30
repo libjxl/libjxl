@@ -31,6 +31,10 @@ build_mozjpeg() {
   )
 }
 
+gcs_rsync() {
+  gcloud storage rsync --no-ignore-symlinks "$1" "$2"
+}
+
 download_corpus() {
   local corpus="$1"
   local localdir="${HOME}/corpora/${corpus}"
@@ -38,7 +42,7 @@ download_corpus() {
   if [[ ! -d "${localdir}" ]]; then
     mkdir -p "${localdir}"
   fi
-  gsutil -m rsync "${remotedir}" "${localdir}"
+  gcs_rsync "${remotedir}" "${localdir}"
 }
 
 create_report() {
@@ -71,7 +75,7 @@ create_report() {
      ${use_decompressed} \
      --originals_url="${originals}" \
      $@
-   gsutil -m rsync "${output_dir}" "${GSROOT}/${bucket}"
+   gcs_rsync "${output_dir}" "${GSROOT}/${bucket}"
    echo "You can view evaluation results at:"
    echo "${url}"
   )
@@ -79,7 +83,7 @@ create_report() {
 
 cmd_upload_corpus() {
   local corpus="$1"
-  gsutil -m rsync "${HOME}/corpora/${corpus}" "${GSROOT}/corpora/${corpus}"
+  gcs_rsync "${HOME}/corpora/${corpus}" "${GSROOT}/corpora/${corpus}"
 }
 
 cmd_report() {
