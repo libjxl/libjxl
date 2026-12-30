@@ -453,5 +453,63 @@ TEST(FieldsTest, TestOldDecoderNewData) {
   // (Can't check new fields because old decoder doesn't know about them)
 }
 
+// Nests a bundle that has extensions inside a bundle that has its own, like
+// LoopFilter inside FrameHeader.
+struct NestingBundle : public Fields {
+  NestingBundle() { Bundle::Init(this); }
+  JXL_FIELDS_NAME(NestingBundle)
+
+  Status VisitFields(Visitor* JXL_RESTRICT visitor) override {
+    JXL_QUIET_RETURN_IF_ERROR(visitor->VisitNested(&nested));
+
+    JXL_QUIET_RETURN_IF_ERROR(visitor->BeginExtensions(&extensions));
+    return visitor->EndExtensions();
+  }
+
+  OldBundle nested;
+  uint64_t extensions;
+};
+
+// Skipping the nested bundle's extensions must leave the enclosing bundle's
+// own extension field readable.
+TEST(FieldsTest, TestNestedBundleExtensions) {
+  JxlMemoryManager* memory_manager = jxl::test::MemoryManager();
+  NewBundle new_bundle;
+  new_bundle.old_large = 123;
+  new_bundle.extensions = 3;
+  new_bundle.new_f = 999.0f;
+  new_bundle.new_large = 456;
+
+  // Write the nested bundle as a newer encoder would, then the enclosing
+  // bundle's own `extensions` field (zero) and a sentinel.
+  constexpr size_t kMaxOutBytes = 999;
+  BitWriter writer{memory_manager};
+  size_t extension_bits = 12345;
+  size_t total_bits = 12345;
+  ASSERT_TRUE(Bundle::CanEncode(new_bundle, &extension_bits, &total_bits));
+  EXPECT_NE(0u, extension_bits);
+  AuxOut aux_out;
+  ASSERT_TRUE(Bundle::Write(new_bundle, &writer, LayerType::Header, &aux_out));
+  ASSERT_TRUE(writer.WithMaxBits(
+      kMaxOutBytes * kBitsPerByte - aux_out.layer(LayerType::Header).total_bits,
+      LayerType::Header, nullptr, [&] {
+        EXPECT_TRUE(U64Coder::Write(0, &writer));
+        writer.Write(20, 0xA55A);  // sentinel
+        writer.ZeroPadToByte();
+        return true;
+      }));
+
+  BitReader reader(writer.GetSpan());
+  NestingBundle nesting_bundle;
+  ASSERT_TRUE(Bundle::Read(&reader, &nesting_bundle));
+  EXPECT_EQ(reader.ReadBits(20), 0xA55Au);
+  EXPECT_TRUE(reader.Close());
+
+  EXPECT_EQ(0u, nesting_bundle.extensions);
+  EXPECT_EQ(new_bundle.old_small, nesting_bundle.nested.old_small);
+  EXPECT_EQ(new_bundle.old_f, nesting_bundle.nested.old_f);
+  EXPECT_EQ(new_bundle.old_large, nesting_bundle.nested.old_large);
+}
+
 }  // namespace
 }  // namespace jxl
