@@ -62,7 +62,7 @@ Status ComputeSigma(const LoopFilter& lf, const Rect& block_rect,
             block_rect.x0());
     const Span<const uint8_t> sharpness_row(
         block_rect.ConstRow(state->shared->epf_sharpness, by),
-        state.shared->epf_sharpness.PixelsPerRow() *
+        state->shared->epf_sharpness.PixelsPerRow() *
                 state->shared->epf_sharpness.ysize() -
             (block_rect.y0() + by) *
                 state->shared->epf_sharpness.PixelsPerRow() -
