@@ -9,6 +9,7 @@
 #include <jxl/memory_manager.h>
 #include <jxl/types.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -42,8 +43,8 @@ StatusOr<Image3F> ConvertToFloat(const Image3<From>& from) {
       Image3F to, Image3F::Create(memory_manager, from.xsize(), from.ysize()));
   for (size_t c = 0; c < 3; ++c) {
     for (size_t y = 0; y < from.ysize(); ++y) {
-      const From* const JXL_RESTRICT row_from = from.ConstPlaneRow(c, y);
-      float* const JXL_RESTRICT row_to = to.PlaneRow(c, y);
+      const Span<const From> row_from(from.ConstPlaneRow(c, y), from.xsize());
+      Span<float> row_to(to.PlaneRow(c, y), to.xsize());
       for (size_t x = 0; x < from.xsize(); ++x) {
         row_to[x] = row_from[x] * factor;
       }
@@ -60,12 +61,12 @@ Status DumpImageT(const CompressParams& cparams, const char* label,
   JxlColorEncoding color = color_encoding.ToExternal();
   size_t num_pixels = 3 * image.xsize() * image.ysize();
   std::vector<uint16_t> pixels(num_pixels);
-  const ImageF* channels[3];
+  std::array<const ImageF*, 3> channels;
   for (int c = 0; c < 3; ++c) {
     channels[c] = &float_image.Plane(c);
   }
   JXL_RETURN_IF_ERROR(ConvertChannelsToExternal(
-      channels, 3, 16, false, JXL_BIG_ENDIAN, 6 * image.xsize(), nullptr,
+      channels.data(), 3, 16, false, JXL_BIG_ENDIAN, 6 * image.xsize(), nullptr,
       pixels.data(), 2 * num_pixels, PixelCallback(), Orientation::kIdentity));
   (*cparams.debug_image)(cparams.debug_image_opaque, label, image.xsize(),
                          image.ysize(), &color, pixels.data());
@@ -86,8 +87,8 @@ Status DumpPlaneNormalizedT(const CompressParams& cparams, const char* label,
   for (size_t c = 0; c < 3; ++c) {
     float mul = min == max ? 0 : (255.0f / (max - min));
     for (size_t y = 0; y < image.ysize(); ++y) {
-      const T* JXL_RESTRICT row_in = image.ConstRow(y);
-      uint8_t* JXL_RESTRICT row_out = normalized.PlaneRow(c, y);
+      const Span<const T> row_in(image.ConstRow(y), image.xsize());
+      Span<uint8_t> row_out(normalized.PlaneRow(c, y), normalized.xsize());
       for (size_t x = 0; x < image.xsize(); ++x) {
         row_out[x] = static_cast<uint8_t>((row_in[x] - min) * mul);
       }
