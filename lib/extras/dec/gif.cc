@@ -80,6 +80,84 @@ Status ensure_have_alpha(PackedFrame* frame) {
               frame->color.xsize * frame->color.ysize, 255u);
   return true;
 }
+
+// Checks the logical screen and image descriptor dimensions against
+// `constraints` by walking the GIF block structure, without decoding any
+// image data. DGifSlurp() allocates and LZW-decodes a full raster for
+// every frame, so the checks after it run too late to bound memory use:
+// a frame may be far larger than the logical screen, and there may be
+// arbitrarily many frames. Anything this walk cannot parse is left for
+// DGifOpen()/DGifSlurp() to reject exactly as before, and the checks
+// after DGifSlurp() remain as defence in depth.
+Status VerifyGIFDimensionsBeforeSlurp(Span<const uint8_t> bytes,
+                                      const SizeConstraints* constraints) {
+  size_t pos = 0;
+  auto take = [&](size_t n) -> const uint8_t* {
+    if (bytes.size() - pos < n) return nullptr;
+    const uint8_t* ptr = bytes.data() + pos;
+    pos += n;
+    return ptr;
+  };
+  auto skip_sub_blocks = [&]() -> bool {
+    while (true) {
+      const uint8_t* size = take(1);
+      if (size == nullptr) return false;
+      if (*size == 0) return true;
+      if (take(*size) == nullptr) return false;
+    }
+  };
+  auto color_table_size = [](uint8_t packed) -> size_t {
+    if ((packed & 0x80) == 0) return 0;
+    return 3u << ((packed & 0x07) + 1);
+  };
+
+  const uint8_t* header = take(6);
+  if (header == nullptr || memcmp(header, "GIF8", 4) != 0 ||
+      (memcmp(header + 4, "7a", 2) != 0 &&
+       memcmp(header + 4, "9a", 2) != 0)) {
+    return true;  // Not a GIF: DGifOpen() decides.
+  }
+  const uint8_t* screen = take(7);
+  if (screen == nullptr) return true;
+  const uint32_t screen_width = screen[0] | (screen[1] << 8);
+  const uint32_t screen_height = screen[2] | (screen[3] << 8);
+  JXL_RETURN_IF_ERROR(
+      VerifyDimensions<uint32_t>(constraints, screen_width, screen_height));
+  uint64_t total_pixel_count =
+      static_cast<uint64_t>(screen_width) * screen_height;
+  if (take(color_table_size(screen[4])) == nullptr) return true;
+
+  while (true) {
+    const uint8_t* block = take(1);
+    if (block == nullptr) return true;
+    if (*block == 0x3B) return true;  // Trailer.
+    if (*block == 0x21) {             // Extension: label, then sub-blocks.
+      if (take(1) == nullptr || !skip_sub_blocks()) return true;
+      continue;
+    }
+    if (*block != 0x2C) return true;  // Unknown block: let giflib decide.
+    const uint8_t* desc = take(9);
+    if (desc == nullptr) return true;
+    const uint32_t width = desc[4] | (desc[5] << 8);
+    const uint32_t height = desc[6] | (desc[7] << 8);
+    JXL_RETURN_IF_ERROR(
+        VerifyDimensions<uint32_t>(constraints, width, height));
+    const uint64_t pixel_count = static_cast<uint64_t>(width) * height;
+    if (total_pixel_count + pixel_count < total_pixel_count) {
+      return JXL_FAILURE("Image too big");
+    }
+    total_pixel_count += pixel_count;
+    if (constraints && total_pixel_count > constraints->dec_max_pixels) {
+      return JXL_FAILURE("Image too big");
+    }
+    // Local color table, LZW minimum code size, then data sub-blocks.
+    if (take(color_table_size(desc[8])) == nullptr || take(1) == nullptr ||
+        !skip_sub_blocks()) {
+      return true;
+    }
+  }
+}
+
 }  // namespace
 
 bool CanDecodeGIF() { return true; }
@@ -100,6 +178,7 @@ Status DecodeImageGIF(Span<const uint8_t> bytes, const ColorHints& color_hints,
     if (!state->bytes.remove_prefix(n)) return 0;
     return n;
   };
+  JXL_RETURN_IF_ERROR(VerifyGIFDimensionsBeforeSlurp(bytes, constraints));
   GifUniquePtr gif(DGifOpen(&state, ReadFromSpan, &error));
   if (gif == nullptr) {
     if (error == D_GIF_ERR_NOT_GIF_FILE) {
