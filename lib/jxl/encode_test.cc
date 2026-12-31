@@ -12,6 +12,9 @@
 #include <jxl/encode.h>
 #include <jxl/encode_cxx.h>
 #include <jxl/memory_manager.h>
+#include <jxl/stats.h>
+#include <jxl/thread_parallel_runner.h>
+#include <jxl/thread_parallel_runner_cxx.h>
 #include <jxl/types.h>
 
 #include <cstddef>
@@ -2738,4 +2741,86 @@ TEST(EncodeTest, LossyVarDCTExtremeFloat32Test) {
             try_encode(JXL_COLOR_SPACE_RGB, JXL_TRANSFER_FUNCTION_LINEAR,
                        lossless_pos, /*lossless=*/true, /*patches=*/1,
                        /*effort=*/7));
+}
+
+TEST(EncodeTest, TectonicPlateCollectStatsThreadSafeTest) {
+  constexpr size_t kSize = 16;
+  std::vector<uint8_t> pixels(kSize * kSize * 3);
+  for (size_t i = 0; i < pixels.size(); ++i) {
+    pixels[i] = static_cast<uint8_t>((i * 13 + 7) & 0xFF);
+  }
+
+  auto runner = JxlThreadParallelRunnerMake(nullptr, 4);
+  ASSERT_NE(nullptr, runner.get());
+
+  JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+  ASSERT_NE(nullptr, enc.get());
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderSetParallelRunner(enc.get(), JxlThreadParallelRunner,
+                                        runner.get()));
+  JxlEncoderAllowExpertOptions(enc.get());
+
+  JxlBasicInfo basic_info;
+  JxlEncoderInitBasicInfo(&basic_info);
+  basic_info.xsize = kSize;
+  basic_info.ysize = kSize;
+  basic_info.bits_per_sample = 8;
+  basic_info.num_color_channels = 3;
+  basic_info.uses_original_profile = JXL_TRUE;
+  EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetBasicInfo(enc.get(), &basic_info));
+
+  JxlColorEncoding color_encoding;
+  JxlColorEncodingSetToSRGB(&color_encoding, JXL_FALSE);
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderSetColorEncoding(enc.get(), &color_encoding));
+
+  JxlEncoderStats* stats = JxlEncoderStatsCreate();
+  ASSERT_NE(nullptr, stats);
+
+  JxlEncoderFrameSettings* frame_settings =
+      JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+  ASSERT_NE(nullptr, frame_settings);
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderSetFrameLossless(frame_settings, JXL_TRUE));
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderFrameSettingsSetOption(frame_settings,
+                                             JXL_ENC_FRAME_SETTING_EFFORT, 11));
+  JxlEncoderCollectStats(frame_settings, stats);
+
+  const JxlPixelFormat pixel_format{3, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderAddImageFrame(frame_settings, &pixel_format,
+                                    pixels.data(), pixels.size()));
+  JxlEncoderCloseInput(enc.get());
+
+  std::vector<uint8_t> compressed(65536);
+  uint8_t* next_out = compressed.data();
+  size_t avail_out = compressed.size();
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderProcessOutput(enc.get(), &next_out, &avail_out));
+  compressed.resize(next_out - compressed.data());
+  ASSERT_FALSE(compressed.empty());
+
+  // Stats must reflect only the final encoded frame, not the parallel trial
+  // encodes run during effort 11 (kTectonicPlate) search.
+  const size_t total_layer_bits =
+      JxlEncoderStatsGet(stats, JXL_ENC_STAT_HEADER_BITS) +
+      JxlEncoderStatsGet(stats, JXL_ENC_STAT_TOC_BITS) +
+      JxlEncoderStatsGet(stats, JXL_ENC_STAT_DICTIONARY_BITS) +
+      JxlEncoderStatsGet(stats, JXL_ENC_STAT_SPLINES_BITS) +
+      JxlEncoderStatsGet(stats, JXL_ENC_STAT_NOISE_BITS) +
+      JxlEncoderStatsGet(stats, JXL_ENC_STAT_QUANT_BITS) +
+      JxlEncoderStatsGet(stats, JXL_ENC_STAT_MODULAR_TREE_BITS) +
+      JxlEncoderStatsGet(stats, JXL_ENC_STAT_MODULAR_GLOBAL_BITS) +
+      JxlEncoderStatsGet(stats, JXL_ENC_STAT_DC_BITS) +
+      JxlEncoderStatsGet(stats, JXL_ENC_STAT_MODULAR_DC_GROUP_BITS) +
+      JxlEncoderStatsGet(stats, JXL_ENC_STAT_CONTROL_FIELDS_BITS) +
+      JxlEncoderStatsGet(stats, JXL_ENC_STAT_COEF_ORDER_BITS) +
+      JxlEncoderStatsGet(stats, JXL_ENC_STAT_AC_HISTOGRAM_BITS) +
+      JxlEncoderStatsGet(stats, JXL_ENC_STAT_AC_BITS) +
+      JxlEncoderStatsGet(stats, JXL_ENC_STAT_MODULAR_AC_GROUP_BITS);
+  EXPECT_GT(total_layer_bits, 0u);
+  EXPECT_LE(total_layer_bits, compressed.size() * 8);
+
+  JxlEncoderStatsDestroy(stats);
 }
