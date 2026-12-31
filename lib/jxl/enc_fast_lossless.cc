@@ -907,11 +907,22 @@ bool JxlFastLosslessOutputAlignedSection(
 
 bool JxlFastLosslessOutputHeaders(
     JxlFastLosslessFrameState* frame_state,
-    JxlEncoderOutputProcessorWrapper* output_processor) {
+    JxlEncoderOutputProcessorWrapper* output_processor,
+    size_t dc_global_padding) {
   JXL_RETURN_IF_ERROR(JxlFastLosslessOutputAlignedSection(frame_state->header,
                                                           output_processor));
   JXL_RETURN_IF_ERROR(JxlFastLosslessOutputAlignedSection(
       frame_state->group_data[0][0], output_processor));
+  size_t remaining_padding = dc_global_padding;
+  while (remaining_padding > 0) {
+    JXL_ASSIGN_OR_RETURN(auto buffer,
+                         output_processor->GetBuffer(1, remaining_padding));
+    size_t n = std::min(buffer.size(), remaining_padding);
+    if (n == 0) break;
+    memset(buffer.data(), 0, n);
+    JXL_RETURN_IF_ERROR(buffer.advance(n));
+    remaining_padding -= n;
+  }
   return true;
 }
 #endif
@@ -4141,18 +4152,15 @@ jxl::Status LLProcess(JxlFastLosslessFrameState* frame_state, bool is_last,
         frame_state->group_sizes, frame_state->ac_group_data_offset,
         frame_state->min_dc_global_size, have_alpha, is_last);
 
-    for (size_t i = 0; i < padding; ++i) {
-      frame_state->group_data[0][0].Write(8, 0);
-    }
     frame_state->group_sizes[0] += padding;
     if (!JxlFastLosslessPrepareHeader(frame_state, /*add_image_header=*/0,
                                       is_last)) {
       return JXL_FAILURE("Allocation failed");
     }
     assert(frame_state->ac_group_data_offset ==
-           JxlFastLosslessOutputSize(frame_state));
+           JxlFastLosslessOutputSize(frame_state) + padding);
     JXL_RETURN_IF_ERROR(
-        JxlFastLosslessOutputHeaders(frame_state, output_processor));
+        JxlFastLosslessOutputHeaders(frame_state, output_processor, padding));
     JXL_RETURN_IF_ERROR(output_processor->Seek(end_pos));
   } else if (output_processor) {
     assert(onegroup);

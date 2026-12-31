@@ -2739,3 +2739,130 @@ TEST(EncodeTest, LossyVarDCTExtremeFloat32Test) {
                        lossless_pos, /*lossless=*/true, /*patches=*/1,
                        /*effort=*/7));
 }
+
+TEST(EncodeTest, FastLosslessStreamingLargePaddingTest) {
+  // Streaming fast-lossless reserves space before the AC groups and pads the
+  // DC global section when writing headers. With >= ~8,000 groups, the
+  // required padding exceeds the fixed 100,000-bit DC global BitWriter buffer.
+  constexpr size_t kNumGroups = 8500;
+  constexpr size_t kXSize = 256 * kNumGroups;
+  constexpr size_t kYSize = 1;
+
+  struct ConstantRowSource {
+    JxlPixelFormat format{1, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
+    std::vector<uint8_t> tile;
+
+    ConstantRowSource() : tile(256, 42) {}
+
+    void GetColorFormat(JxlPixelFormat* pixel_format) {
+      *pixel_format = format;
+    }
+    const void* GetColorData(size_t /*xpos*/, size_t /*ypos*/, size_t xsize,
+                             size_t ysize, size_t* row_offset) {
+      EXPECT_LE(xsize, tile.size());
+      EXPECT_EQ(ysize, 1u);
+      *row_offset = xsize;
+      return tile.data();
+    }
+    void GetExtraFormat(size_t /*ec_index*/, JxlPixelFormat* pixel_format) {
+      *pixel_format = format;
+    }
+    const void* GetExtraData(size_t /*ec_index*/, size_t /*xpos*/,
+                             size_t /*ypos*/, size_t /*xsize*/,
+                             size_t /*ysize*/, size_t* /*row_offset*/) {
+      return nullptr;
+    }
+    void ReleaseBuffer(const void* /*buf*/) {}
+
+    JxlChunkedFrameInputSource GetInputSource() {
+      return JxlChunkedFrameInputSource{
+          this,
+          METHOD_TO_C_CALLBACK(&ConstantRowSource::GetColorFormat),
+          METHOD_TO_C_CALLBACK(&ConstantRowSource::GetColorData),
+          METHOD_TO_C_CALLBACK(&ConstantRowSource::GetExtraFormat),
+          METHOD_TO_C_CALLBACK(&ConstantRowSource::GetExtraData),
+          METHOD_TO_C_CALLBACK(&ConstantRowSource::ReleaseBuffer)};
+    }
+  };
+
+  JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+  ASSERT_NE(nullptr, enc.get());
+  JxlStreamingAdapter streaming_adapter(enc.get(),
+                                        /*return_large_buffers=*/true,
+                                        /*can_seek=*/true);
+
+  JxlBasicInfo basic_info;
+  JxlEncoderInitBasicInfo(&basic_info);
+  basic_info.xsize = kXSize;
+  basic_info.ysize = kYSize;
+  basic_info.bits_per_sample = 8;
+  basic_info.num_color_channels = 1;
+  basic_info.uses_original_profile = JXL_TRUE;
+  EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetBasicInfo(enc.get(), &basic_info));
+
+  JxlColorEncoding color_encoding;
+  JxlColorEncodingSetToSRGB(&color_encoding, JXL_TRUE);
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderSetColorEncoding(enc.get(), &color_encoding));
+
+  JxlEncoderFrameSettings* frame_settings =
+      JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+  ASSERT_NE(nullptr, frame_settings);
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderSetFrameLossless(frame_settings, JXL_TRUE));
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderFrameSettingsSetOption(frame_settings,
+                                             JXL_ENC_FRAME_SETTING_EFFORT, 1));
+
+  ConstantRowSource source;
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderAddChunkedFrame(frame_settings, JXL_TRUE,
+                                      source.GetInputSource()));
+
+  std::vector<uint8_t> compressed = std::move(streaming_adapter).output();
+  ASSERT_FALSE(compressed.empty());
+
+  // Verify the produced codestream decodes losslessly back to the input.
+  JxlDecoderPtr dec = JxlDecoderMake(nullptr);
+  ASSERT_NE(nullptr, dec.get());
+  EXPECT_EQ(JXL_DEC_SUCCESS,
+            JxlDecoderSubscribeEvents(dec.get(),
+                                      JXL_DEC_BASIC_INFO | JXL_DEC_FULL_IMAGE));
+  EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderSetInput(dec.get(), compressed.data(),
+                                                compressed.size()));
+  JxlDecoderCloseInput(dec.get());
+
+  JxlBasicInfo decoded_info = {};
+  std::vector<uint8_t> decoded;
+  const JxlPixelFormat dec_format{1, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
+  bool got_image = false;
+  for (;;) {
+    JxlDecoderStatus status = JxlDecoderProcessInput(dec.get());
+    if (status == JXL_DEC_BASIC_INFO) {
+      EXPECT_EQ(JXL_DEC_SUCCESS,
+                JxlDecoderGetBasicInfo(dec.get(), &decoded_info));
+      EXPECT_EQ(kXSize, decoded_info.xsize);
+      EXPECT_EQ(kYSize, decoded_info.ysize);
+    } else if (status == JXL_DEC_NEED_IMAGE_OUT_BUFFER) {
+      size_t buffer_size = 0;
+      EXPECT_EQ(JXL_DEC_SUCCESS, JxlDecoderImageOutBufferSize(
+                                     dec.get(), &dec_format, &buffer_size));
+      EXPECT_EQ(kXSize * kYSize, buffer_size);
+      decoded.resize(buffer_size, 0);
+      EXPECT_EQ(JXL_DEC_SUCCESS,
+                JxlDecoderSetImageOutBuffer(dec.get(), &dec_format,
+                                            decoded.data(), decoded.size()));
+    } else if (status == JXL_DEC_FULL_IMAGE) {
+      got_image = true;
+    } else if (status == JXL_DEC_SUCCESS) {
+      break;
+    } else {
+      FAIL() << "Unexpected decoder status: " << status;
+    }
+  }
+  EXPECT_TRUE(got_image);
+  ASSERT_EQ(kXSize * kYSize, decoded.size());
+  for (size_t x = 0; x < decoded.size(); ++x) {
+    ASSERT_EQ(42u, decoded[x]) << "mismatch at x=" << x;
+  }
+}
