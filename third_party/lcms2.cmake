@@ -12,7 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-add_library(lcms2 STATIC EXCLUDE_FROM_ALL
+# Include bundled Little CMS objects in the installed static libjxl_cms.
+if (BUILD_SHARED_LIBS)
+  set(LCMS2_LIBRARY_TYPE STATIC)
+else()
+  set(LCMS2_LIBRARY_TYPE OBJECT)
+endif()
+
+add_library(lcms2 ${LCMS2_LIBRARY_TYPE} EXCLUDE_FROM_ALL
   lcms/src/cmsalpha.c
   lcms/src/cmscam02.c
   lcms/src/cmscgats.c
