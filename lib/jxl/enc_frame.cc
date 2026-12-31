@@ -2660,7 +2660,7 @@ Status EncodeFrame(JxlMemoryManager* memory_manager,
       JxlEncoderOutputProcessorWrapper local_output(memory_manager);
       JXL_RETURN_IF_ERROR(EncodeFrame(
           memory_manager, all_params[task], frame_info, metadata, frame_data,
-          cms, nullptr, &local_output, aux_out, nullptr));
+          cms, nullptr, &local_output, /*aux_out=*/nullptr, nullptr));
       size[task] = local_output.CurrentPosition();
       return true;
     };
