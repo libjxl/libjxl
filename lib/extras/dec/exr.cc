@@ -283,23 +283,29 @@ Status DecodeImageEXR(Span<const uint8_t> bytes, const ColorHints& color_hints,
     return JXL_FAILURE("EXR: data_window too big");
   }
 
-  // https://www.openexr.com/documentation/ReadingAndWritingImageFiles.pdf
-  // recommends reading the whole file at once.
-  size_t num_pixels;
-  // Width must correspond to data scanlines in file.
-  // TODO(eustas): if projection of data_window on X axis is inside of
-  // projection of display_window, then we can avoid extra memcpy.
-  if (!SafeMul(image_height, data_width, num_pixels)) {
-    return JXL_FAILURE("EXR: image too big");
-  }
-
   // Intersect data and display window.
   const int x1 = std::max(data_window.min.x, display_window.min.x);
   const int x2 = std::min(data_window.max.x, display_window.max.x);
   const int y1 = std::max(data_window.min.y, display_window.min.y);
   const int y2 = std::min(data_window.max.y, display_window.max.y);
-  const int x_span = x2 - x1 + 1;
-  const int y_span = y2 - y1 + 1;
+  const int64_t x_span = static_cast<int64_t>(x2) - x1 + 1;
+  const int64_t y_span = static_cast<int64_t>(y2) - y1 + 1;
+
+  // https://www.openexr.com/documentation/ReadingAndWritingImageFiles.pdf
+  // recommends reading the whole file at once.
+  // Only the scanlines in the intersection of the two windows are read
+  // (readPixels(y1, y2) below), so size the buffers by that many rows.
+  // Using image_height here would let a tall display window combined
+  // with a wide data window force an allocation far larger than either
+  // window's pixel count, which VerifyDimensions has already bounded.
+  size_t num_pixels;
+  // Width must correspond to data scanlines in file.
+  // TODO(eustas): if projection of data_window on X axis is inside of
+  // projection of display_window, then we can avoid extra memcpy.
+  if (!SafeMul(static_cast<size_t>(y_span > 0 ? y_span : 0),
+              static_cast<size_t>(data_width), num_pixels)) {
+    return JXL_FAILURE("EXR: image too big");
+  }
 
   const auto get_pixel_type = [](OpenEXR::PixelType t) -> JxlDataType {
     return (t == OpenEXR::HALF) ? JXL_TYPE_FLOAT16 : JXL_TYPE_FLOAT;
