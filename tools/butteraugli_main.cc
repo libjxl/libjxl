@@ -131,12 +131,17 @@ Status RunButteraugli(const char* pathname1, const char* pathname2,
   if (!raw_distmap_filename.empty()) {
     FILE* out = fopen(raw_distmap_filename.c_str(), "wb");
     JXL_ENSURE(out != nullptr);
-    fprintf(out, "Pf\n%" PRIuS " %" PRIuS "\n-1.0\n", distmap.xsize(),
-            distmap.ysize());
+    bool ok = fprintf(out, "Pf\n%" PRIuS " %" PRIuS "\n-1.0\n",
+                      distmap.xsize(), distmap.ysize()) >= 0;
     for (size_t y = distmap.ysize(); y-- > 0;) {
-      fwrite(distmap.Row(y), 4, distmap.xsize(), out);
+      ok &= fwrite(distmap.Row(y), 4, distmap.xsize(), out) ==
+            distmap.xsize();
     }
-    fclose(out);
+    ok &= fclose(out) == 0;
+    if (!ok) {
+      return JXL_FAILURE("Failed to write raw distmap to %s",
+                         raw_distmap_filename.c_str());
+    }
   }
   return true;
 }
