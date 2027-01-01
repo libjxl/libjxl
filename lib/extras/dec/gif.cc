@@ -408,11 +408,21 @@ Status DecodeImageGIF(Span<const uint8_t> bytes, const ColorHints& color_hints,
         canvas.color = std::move(new_canvas_image);
         break;
 
-      case DISPOSE_BACKGROUND:
-        std::fill_n(static_cast<PackedRgba*>(canvas.color.pixels()),
-                    canvas.color.xsize * canvas.color.ysize, background_rgba);
+      case DISPOSE_BACKGROUND: {
+        // Only the disposed frame's rect is restored to the background;
+        // the rest of the canvas keeps the composited image.
+        canvas.color = std::move(new_canvas_image);
+        PackedRgba* canvas_pixels =
+            static_cast<PackedRgba*>(canvas.color.pixels());
+        for (size_t y = 0; y < image_rect.ysize(); ++y) {
+          std::fill_n(canvas_pixels +
+                          (y + image_rect.y0()) * canvas.color.xsize +
+                          image_rect.x0(),
+                      image_rect.xsize(), background_rgba);
+        }
         previous_rect_if_restore_to_background = image_rect;
         break;
+      }
 
       case DISPOSE_PREVIOUS:
         break;
