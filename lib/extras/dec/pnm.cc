@@ -204,34 +204,68 @@ class Parser {
   Status ParseHeaderPAM(HeaderPNM* header, const uint8_t** pos) {
     size_t depth = 3;
     size_t max_val = 255;
+    bool seen_width = false;
+    bool seen_height = false;
+    bool seen_depth = false;
+    bool seen_maxval = false;
+    bool seen_color_tupltype = false;
     JXL_RETURN_IF_ERROR(SkipWhitespace());
     while (!MatchString("ENDHDR", /*skipws=*/false)) {
       if (MatchString("WIDTH")) {
+        if (seen_width) {
+          return JXL_FAILURE("PAM: duplicate WIDTH");
+        }
+        seen_width = true;
         JXL_RETURN_IF_ERROR(ParseUnsigned(&header->xsize));
         JXL_RETURN_IF_ERROR(SkipWhitespace());
       } else if (MatchString("HEIGHT")) {
+        if (seen_height) {
+          return JXL_FAILURE("PAM: duplicate HEIGHT");
+        }
+        seen_height = true;
         JXL_RETURN_IF_ERROR(ParseUnsigned(&header->ysize));
         JXL_RETURN_IF_ERROR(SkipWhitespace());
       } else if (MatchString("DEPTH")) {
+        if (seen_depth) {
+          return JXL_FAILURE("PAM: duplicate DEPTH");
+        }
+        seen_depth = true;
         JXL_RETURN_IF_ERROR(ParseUnsigned(&depth));
         JXL_RETURN_IF_ERROR(SkipWhitespace());
       } else if (MatchString("MAXVAL")) {
+        if (seen_maxval) {
+          return JXL_FAILURE("PAM: duplicate MAXVAL");
+        }
+        seen_maxval = true;
         JXL_RETURN_IF_ERROR(ParseUnsigned(&max_val));
         JXL_RETURN_IF_ERROR(SkipWhitespace());
       } else if (MatchString("TUPLTYPE")) {
+        auto color_tupltype = [&]() -> Status {
+          if (seen_color_tupltype) {
+            return JXL_FAILURE("PAM: duplicate color TUPLTYPE");
+          }
+          seen_color_tupltype = true;
+          return true;
+        };
         if (MatchString("RGB_ALPHA")) {
+          JXL_RETURN_IF_ERROR(color_tupltype());
           header->has_alpha = true;
         } else if (MatchString("RGB")) {
+          JXL_RETURN_IF_ERROR(color_tupltype());
         } else if (MatchString("GRAYSCALE_ALPHA")) {
+          JXL_RETURN_IF_ERROR(color_tupltype());
           header->has_alpha = true;
           header->is_gray = true;
         } else if (MatchString("GRAYSCALE")) {
+          JXL_RETURN_IF_ERROR(color_tupltype());
           header->is_gray = true;
         } else if (MatchString("BLACKANDWHITE_ALPHA")) {
+          JXL_RETURN_IF_ERROR(color_tupltype());
           header->has_alpha = true;
           header->is_gray = true;
           max_val = 1;
         } else if (MatchString("BLACKANDWHITE")) {
+          JXL_RETURN_IF_ERROR(color_tupltype());
           header->is_gray = true;
           max_val = 1;
         } else if (MatchString("Alpha")) {
