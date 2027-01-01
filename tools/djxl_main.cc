@@ -9,6 +9,7 @@
 #include <jxl/types.h>
 
 #include <cassert>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -358,6 +359,11 @@ bool ParseBackgroundColor(const std::string& background_desc,
   if (background_desc.size() != 7 || background_desc[0] != '#') {
     return false;
   }
+  for (size_t i = 1; i < background_desc.size(); ++i) {
+    if (!std::isxdigit(static_cast<unsigned char>(background_desc[i]))) {
+      return false;
+    }
+  }
   uint32_t color = std::stoi(background_desc.substr(1), nullptr, 16);
   background[0] = ((color >> 16) & 0xff) * (1.0f / 255);
   background[1] = ((color >> 8) & 0xff) * (1.0f / 255);
@@ -623,6 +629,7 @@ int main(int argc, const char* argv[]) {
         if (!ParseBackgroundColor(args.background_spec, background)) {
           fprintf(stderr, "Invalid background color %s\n",
                   args.background_spec.c_str());
+          return EXIT_FAILURE;
         }
         if (!AlphaBlend(&ppf, background)) {
           fprintf(stderr, "AlphaBlend failed\n");
