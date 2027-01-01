@@ -347,6 +347,32 @@ class NumPyEncoder : public Encoder {
   Status Encode(const PackedPixelFile& ppf, EncodedImage* encoded_image,
                 ThreadPool* pool) const override {
     JXL_RETURN_IF_ERROR(VerifyBasicInfo(ppf.info));
+    if (ppf.frames.empty()) {
+      return JXL_FAILURE("No frames");
+    }
+    // The header always declares '<f4' with num_color_channels +
+    // extra_channels_info channels, and the payload is the raw frame
+    // bytes, so anything else would produce a corrupt .npy.
+    for (const auto& frame : ppf.frames) {
+      JXL_RETURN_IF_ERROR(VerifyPackedImage(frame.color, ppf.info));
+      if (frame.extra_channels.size() != ppf.extra_channels_info.size()) {
+        return JXL_FAILURE("Extra channel count does not match header");
+      }
+      for (const auto& ec : frame.extra_channels) {
+        if (ec.format.num_channels != 1 ||
+            ec.format.data_type != JXL_TYPE_FLOAT ||
+            ec.format.endianness != JXL_LITTLE_ENDIAN) {
+          return JXL_FAILURE("Extra channel is not float32");
+        }
+      }
+    }
+    if (ppf.preview_frame) {
+      JXL_RETURN_IF_ERROR(VerifyPackedImage(ppf.preview_frame->color,
+                                            ppf.info));
+      if (!ppf.preview_frame->extra_channels.empty()) {
+        return JXL_FAILURE("Preview extra channels are not written");
+      }
+    }
     GenerateMetadata(ppf, &encoded_image->metadata);
     encoded_image->bitstreams.emplace_back();
     if (!WriteNPYArray(ppf, &encoded_image->bitstreams.back())) {
