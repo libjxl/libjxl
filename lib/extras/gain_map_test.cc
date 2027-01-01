@@ -156,6 +156,26 @@ TEST_P(GainMapTest, GainMapRoundtrip) {
                          gain_map.begin()));
 }
 
+TEST(GainMapWriteBundleTest, AcceptsOversizedBuffer) {
+  JxlGainMapBundle bundle = {};
+  bundle.has_color_encoding = JXL_FALSE;
+
+  size_t bundle_size = 0;
+  ASSERT_TRUE(JxlGainMapGetBundleSize(&bundle, &bundle_size));
+
+  // A buffer larger than needed is documented as acceptable ("must be
+  // large enough"); bytes_written reports the actual serialized size.
+  std::vector<uint8_t> buffer(bundle_size + 16);
+  size_t bytes_written = 0;
+  EXPECT_TRUE(JxlGainMapWriteBundle(&bundle, buffer.data(), buffer.size(),
+                                    &bytes_written));
+  EXPECT_EQ(bytes_written, bundle_size);
+
+  // A buffer that is too small still fails.
+  EXPECT_FALSE(JxlGainMapWriteBundle(&bundle, buffer.data(), bundle_size - 1,
+                                     &bytes_written));
+}
+
 JXL_GTEST_INSTANTIATE_TEST_SUITE_P(
     GainMapTestCases, GainMapTest,
     ::testing::Values(
