@@ -3,6 +3,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -74,6 +75,15 @@ int main(int argc, const char** argv) {
   }
   if (!parser.GetOption(output_filename_option)->matched()) {
     fprintf(stderr, "Missing output filename.\nSee -h for help.\n");
+    return EXIT_FAILURE;
+  }
+  if (!std::isfinite(target_nits) || target_nits <= 0 ||
+      !std::isfinite(surround_nits) || surround_nits <= 0 ||
+      !std::isfinite(preserve_saturation) || preserve_saturation < 0 ||
+      preserve_saturation > 1) {
+    fprintf(stderr,
+            "--target_nits and --surround_nits must be positive and "
+            "--preserve_saturation must be in 0..1.\n");
     return EXIT_FAILURE;
   }
 
