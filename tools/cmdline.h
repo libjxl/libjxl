@@ -7,6 +7,7 @@
 #define TOOLS_CMDLINE_H_
 
 #include <cctype>
+#include <cmath>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -408,8 +409,9 @@ static inline bool ParseUnsigned(const char* arg, size_t* out) {
 
 static inline bool ParseInt64(const char* arg, int64_t* out) {
   char* end;
-  *out = strtol(arg, &end, 0);
-  if (end[0] != '\0') {
+  errno = 0;
+  *out = strtoll(arg, &end, 0);
+  if (errno == ERANGE || end == arg || end[0] != '\0') {
     fprintf(stderr, "Unable to interpret as signed integer: %s.\n", arg);
     return false;
   }
@@ -419,14 +421,21 @@ static inline bool ParseInt64(const char* arg, int64_t* out) {
 static inline bool ParseUint32(const char* arg, uint32_t* out) {
   size_t value = 0;
   bool ret = ParseUnsigned(arg, &value);
-  if (ret) *out = value;
+  if (ret && value > std::numeric_limits<uint32_t>::max()) {
+    fprintf(stderr, "Unable to interpret as unsigned integer: %s.\n", arg);
+    return false;
+  }
+  if (ret) *out = static_cast<uint32_t>(value);
   return ret;
 }
 
 static inline bool ParseFloat(const char* arg, float* out) {
   char* end;
-  *out = static_cast<float>(strtod(arg, &end));
-  if (end[0] != '\0') {
+  errno = 0;
+  double value = strtod(arg, &end);
+  *out = static_cast<float>(value);
+  if (errno == ERANGE || end == arg || end[0] != '\0' ||
+      !std::isfinite(value) || !std::isfinite(*out)) {
     fprintf(stderr, "Unable to interpret as float: %s.\n", arg);
     return false;
   }
@@ -435,8 +444,10 @@ static inline bool ParseFloat(const char* arg, float* out) {
 
 static inline bool ParseDouble(const char* arg, double* out) {
   char* end;
-  *out = static_cast<double>(strtod(arg, &end));
-  if (end[0] != '\0') {
+  errno = 0;
+  *out = strtod(arg, &end);
+  if (errno == ERANGE || end == arg || end[0] != '\0' ||
+      !std::isfinite(*out)) {
     fprintf(stderr, "Unable to interpret as double: %s.\n", arg);
     return false;
   }
