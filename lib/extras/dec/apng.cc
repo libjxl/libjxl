@@ -89,7 +89,7 @@ constexpr std::array<uint8_t, 8> kPngSignature = {137,  'P',  'N', 'G',
                                                   '\r', '\n', 26,  '\n'};
 
 // Returns floating-point value from the PNG encoding (times 10^5).
-double F64FromU32(const uint32_t x) { return static_cast<int32_t>(x) * 1E-5; }
+double F64FromU32(const uint32_t x) { return static_cast<double>(x) * 1E-5; }
 
 /** Extract information from 'sRGB' chunk. */
 Status DecodeSrgbChunk(const Bytes payload, JxlColorEncoding* color_encoding) {
