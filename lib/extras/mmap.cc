@@ -99,10 +99,17 @@ struct MemoryMappedFileImpl {
       return JXL_FAILURE("Cannot create memory mapping (%s)", path);
     }
     f->ptr = MapViewOfFile(f->handle_mapping.get(), FILE_MAP_READ, 0, 0, 0);
+    if (f->ptr == nullptr) {
+      return JXL_FAILURE("Cannot map view of file (%s)", path);
+    }
     return f;
   }
 
-  ~MemoryMappedFileImpl() { UnmapViewOfFile(ptr); }
+  ~MemoryMappedFileImpl() {
+    if (ptr != nullptr) {
+      UnmapViewOfFile(ptr);
+    }
+  }
 
   const uint8_t* data() const { return reinterpret_cast<const uint8_t*>(ptr); }
   size_t size() const { return fsize.QuadPart; }
