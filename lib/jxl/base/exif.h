@@ -50,7 +50,7 @@ JXL_INLINE size_t FindExifTagPosition(const std::vector<uint8_t>& exif,
   uint16_t nb_tags = (bigendian ? LoadBE16(t) : LoadLE16(t));
   t += 2;
   while (nb_tags > 0) {
-    if (t + 12 >= exif.data() + exif.size()) return 0;
+    if (t + 12 > exif.data() + exif.size()) return 0;
     uint16_t tag = (bigendian ? LoadBE16(t) : LoadLE16(t));
     t += 2;
     if (tag == tagname) return static_cast<size_t>(t - exif.data());
