@@ -39,4 +39,20 @@ TEST(ColorDescriptionTest, NanGamma) {
   EXPECT_FALSE(ParseDescription(description, &c));
 }
 
+TEST(ColorDescriptionTest, InfGamma) {
+  JxlColorEncoding c;
+  EXPECT_FALSE(ParseDescription("Gra_D65_Per_ginf", &c));
+}
+
+TEST(ColorDescriptionTest, TrailingJunkInGamma) {
+  JxlColorEncoding c;
+  EXPECT_FALSE(ParseDescription("Gra_D65_Per_g2.2junk", &c));
+}
+
+TEST(ColorDescriptionTest, TrailingToken) {
+  JxlColorEncoding c;
+  EXPECT_FALSE(ParseDescription("RGB_D65_SRG_Rel_SRG_EXTRA", &c));
+  EXPECT_TRUE(ParseDescription("RGB_D65_SRG_Rel_SRG", &c));
+}
+
 }  // namespace jxl

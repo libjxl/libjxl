@@ -93,6 +93,8 @@ class Tokenizer {
     return true;
   }
 
+  bool AtEnd() const { return start_ >= input_->size(); }
+
  private:
   const std::string* const input_;  // not owned
   const char separator_;
@@ -106,7 +108,7 @@ Status ParseDouble(const std::string& num, double* d) {
   if (*d == 0.0 && end == num.c_str()) {
     return JXL_FAILURE("Invalid double: %s", num.c_str());
   }
-  if (std::isnan(*d)) {
+  if (!std::isfinite(*d) || *end != '\0') {
     return JXL_FAILURE("Invalid double: %s", num.c_str());
   }
   if (errno == ERANGE) {
@@ -269,6 +271,10 @@ Status ParseDescription(const std::string& description, JxlColorEncoding* c) {
     JXL_RETURN_IF_ERROR(ParsePrimaries(&tokenizer, c));
     JXL_RETURN_IF_ERROR(ParseRenderingIntent(&tokenizer, c));
     JXL_RETURN_IF_ERROR(ParseTransferFunction(&tokenizer, c));
+    if (!tokenizer.AtEnd()) {
+      return JXL_FAILURE("Trailing tokens in color description: %s",
+                         description.c_str());
+    }
   }
   return true;
 }
