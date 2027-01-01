@@ -540,6 +540,10 @@ int main(int argc, const char* argv[]) {
   }
 
   size_t num_reps = args.num_reps;
+  if (num_reps == 0) {
+    fprintf(stderr, "--num_reps must be at least 1.\n");
+    return EXIT_FAILURE;
+  }
   if (!decode_to_pixels) {
     std::vector<uint8_t> bytes;
     for (size_t i = 0; i < num_reps; ++i) {
