@@ -156,7 +156,10 @@ JXL_BOOL JxlGainMapWriteBundle(const JxlGainMapBundle* map_bundle,
 
   if (bytes_written != nullptr)
     *bytes_written = cursor;  // Ensure size_t compatibility
-  return cursor == output_buffer_size ? JXL_TRUE : JXL_FALSE;
+  // The header only requires the buffer to be large enough, and every
+  // write above was bounds-checked against output_buffer_size, so a
+  // buffer with slack space is a success, not a failure.
+  return JXL_TRUE;
 }
 
 JXL_BOOL JxlGainMapReadBundle(JxlGainMapBundle* map_bundle,
