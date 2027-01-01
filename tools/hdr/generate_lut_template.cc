@@ -53,6 +53,11 @@ int main(int argc, const char** argv) {
     return EXIT_FAILURE;
   }
 
+  if (N < 2) {
+    fprintf(stderr, "LUT size must be at least 2.\n");
+    return EXIT_FAILURE;
+  }
+
   JXL_ASSIGN_OR_RETURN(
       Image3F image,
       Image3F::Create(jpegxl::tools::NoMemoryManager(), N * N, N));
