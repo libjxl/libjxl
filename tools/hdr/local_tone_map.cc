@@ -380,6 +380,12 @@ int main(int argc, const char** argv) {
         image->Main().TransformTo(p3pq, *JxlGetDefaultCms(), pool.get()));
     jxl::Image3F color = std::move(*image->Main().color());
     FILE* out = fopen(output_hdr_filename, "wb");
+    if (out == nullptr) {
+      fprintf(stderr, "Could not open %s for writing\n",
+              output_hdr_filename);
+      return EXIT_FAILURE;
+    }
+    bool write_ok = true;
     for (size_t y = 0; y < color.ysize(); y++) {
       float* const JXL_RESTRICT rows[3] = {
           color.PlaneRow(0, y), color.PlaneRow(1, y), color.PlaneRow(2, y)};
@@ -388,10 +394,14 @@ int main(int argc, const char** argv) {
         int G = std::max(0.f, std::min(1023.f, rows[1][x] * 1023.f + 0.5f));
         int B = std::max(0.f, std::min(1023.f, rows[2][x] * 1023.f + 0.5f));
         uint32_t RGB10 = (B << 20) | (G << 10) | R;
-        fwrite(&RGB10, 4, 1, out);
+        write_ok &= fwrite(&RGB10, 4, 1, out) == 1;
       }
     }
-    fclose(out);
+    write_ok &= fclose(out) == 0;
+    if (!write_ok) {
+      fprintf(stderr, "Could not write %s\n", output_hdr_filename);
+      return EXIT_FAILURE;
+    }
     printf("cjpegli %s input_sdr.jpg\n", output_filename);
     printf("ultrahdr_app -m 0 -a 5 -t 2 -C 1 -w %" PRIuS " -h %" PRIuS
            " -c 1 -R 1 -s 1 -Q 95 -M 1 -L 2000 -p %s -i input_sdr.jpg -z "
