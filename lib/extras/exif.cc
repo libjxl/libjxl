@@ -32,7 +32,7 @@ void ResetExifOrientation(std::vector<uint8_t>& exif) {
   uint16_t nb_tags = (bigendian ? LoadBE16(t) : LoadLE16(t));
   t += 2;
   while (nb_tags > 0) {
-    if (t + 12 >= exif.data() + exif.size()) return;
+    if (t + 12 > exif.data() + exif.size()) return;
     uint16_t tag = (bigendian ? LoadBE16(t) : LoadLE16(t));
     t += 2;
     if (tag == kExifOrientationTag) {
