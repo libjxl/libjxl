@@ -169,7 +169,11 @@ int main(int argc, const char** argv) {
   }
   image->metadata.m.SetIntensityTarget(white_luminance);
 
-  jxl::ScaleImage(1.f / max_value, image->Main().color());
+  if (max_value > 0.f) {
+    jxl::ScaleImage(1.f / max_value, image->Main().color());
+  }
+  // An all-black (or all-negative) image has max_value == 0; scaling by
+  // 1/0 would turn every sample into NaN. Leave it unscaled instead.
 
   if (needs_gamut_mapping) {
     JPEGXL_TOOLS_CHECK(jxl::GamutMap(image.get(), 0.f, pool.get()));
