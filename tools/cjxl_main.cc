@@ -1210,6 +1210,10 @@ int main(int argc, char** argv) {
     }
     params.output_processor = output_processor.GetOutputProcessor();
   }
+  if (args.num_reps == 0) {
+    fprintf(stderr, "--num_reps must be at least 1.\n");
+    return EXIT_FAILURE;
+  }
   std::vector<uint8_t> compressed;
   for (size_t num_rep = 0; num_rep < args.num_reps; ++num_rep) {
     if (args.streaming_output) {
