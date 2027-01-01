@@ -53,6 +53,9 @@ class BasePNMEncoder : public Encoder {
       encoded_image->extra_channel_bitstreams.emplace_back();
       auto& ec_bitstreams = encoded_image->extra_channel_bitstreams.back();
       for (const auto& frame : ppf.frames) {
+        JXL_RETURN_IF_ERROR(VerifyBitDepth(
+            frame.extra_channels[i].format.data_type,
+            ec_info.bits_per_sample, ec_info.exponent_bits_per_sample));
         ec_bitstreams.emplace_back();
         JXL_RETURN_IF_ERROR(EncodeExtraChannel(frame.extra_channels[i],
                                                ec_info.bits_per_sample,
@@ -91,6 +94,10 @@ class PNMEncoder : public BasePNMEncoder {
  private:
   static Status EncodeImage(const PackedImage& image, size_t bits_per_sample,
                             std::vector<uint8_t>* bytes) {
+    if (bits_per_sample == 0 || bits_per_sample > 16) {
+      return JXL_FAILURE("Invalid PNM bit depth %u",
+                         static_cast<unsigned>(bits_per_sample));
+    }
     uint32_t maxval = (1u << bits_per_sample) - 1;
     char type = image.format.num_channels == 1 ? '5' : '6';
     char header[kMaxHeaderSize];
