@@ -53,6 +53,17 @@ TEST(CodecPNMTest, RejectsSignatureOnly) {
   EXPECT_FALSE(DecodeImagePNM(MakeSpan(pnm.c_str()), ColorHints(), &ppf));
 }
 
+// A second color TUPLTYPE used to merge into sticky has_alpha/is_gray
+// flags instead of being rejected, so RGB_ALPHA followed by RGB still
+// decoded as RGB+alpha.
+TEST(CodecPNMTest, RejectsDuplicateColorTupltype) {
+  PackedPixelFile ppf;
+  const std::string pam =
+      "P7\nWIDTH 1\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\n"
+      "TUPLTYPE RGB_ALPHA\nTUPLTYPE RGB\nENDHDR\n\x01\x02\x03\x04";
+  EXPECT_FALSE(DecodeImagePNM(MakeSpan(pam.c_str()), ColorHints(), &ppf));
+}
+
 }  // namespace
 }  // namespace extras
 }  // namespace jxl
