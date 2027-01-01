@@ -24,6 +24,11 @@ Status AlphaBlend(PackedFrame* frame, const float background[3]) {
   if (format.num_channels != 2 && format.num_channels != 4) {
     return true;
   }
+  if (format.data_type == JXL_TYPE_FLOAT16) {
+    // GetPixelValue/SetPixelValue do not handle float16, so blending
+    // would copy uninitialized storage over the frame.
+    return JXL_FAILURE("AlphaBlend: float16 not supported");
+  }
   const bool is_gray_alpha = (format.num_channels == 2);
   --format.num_channels;
   JXL_ASSIGN_OR_RETURN(PackedImage blended,
@@ -60,11 +65,11 @@ Status AlphaBlend(PackedPixelFile* ppf, const float background[3]) {
   if (!ppf || ppf->info.alpha_bits == 0) {
     return true;
   }
-  ppf->info.alpha_bits = 0;
   JXL_RETURN_IF_ERROR(AlphaBlend(ppf->preview_frame.get(), background));
   for (auto& frame : ppf->frames) {
     JXL_RETURN_IF_ERROR(AlphaBlend(&frame, background));
   }
+  ppf->info.alpha_bits = 0;
   return true;
 }
 
