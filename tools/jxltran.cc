@@ -65,6 +65,11 @@ bool validateArgs(Args const& args) {
     return false;
   }
 
+  if (!args.pack && !args.extract) {
+    fprintf(stderr, "One of --pack or --extract must be specified\n");
+    return false;
+  }
+
   return true;
 }
 
