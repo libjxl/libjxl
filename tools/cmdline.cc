@@ -65,16 +65,18 @@ bool CommandLineParser::Parse(int argc, const char* argv[]) {
   // if false, stop matching options and take only positional arguments
   bool parse_options = true;
   while (i < argc) {
-    if (!strcmp("-h", argv[i]) || !strcmp("--help", argv[i])) {
+    if (parse_options &&
+        (!strcmp("-h", argv[i]) || !strcmp("--help", argv[i]))) {
       help_ = true;
       i++;
       continue;
     }
-    if (!strcmp("-v", argv[i]) || !strcmp("--verbose", argv[i])) {
+    if (parse_options &&
+        (!strcmp("-v", argv[i]) || !strcmp("--verbose", argv[i]))) {
       verbosity++;
     }
     // after "--", filenames starting with "-" can be used
-    if (!strcmp("--", argv[i])) {
+    if (parse_options && !strcmp("--", argv[i])) {
       parse_options = false;
       i++;
       continue;
