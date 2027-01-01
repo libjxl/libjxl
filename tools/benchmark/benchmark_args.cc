@@ -7,6 +7,7 @@
 
 #include <jxl/color_encoding.h>
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -50,8 +51,13 @@ std::vector<std::string> SplitString(const std::string& s, char c) {
 
 Status ParseIntParam(const std::string& param, int lower_bound, int upper_bound,
                      int& val) {
-  val = strtol(param.substr(1).c_str(), nullptr, 10);
-  JXL_ENSURE(val >= lower_bound && val <= upper_bound);
+  const std::string num = param.substr(1);
+  char* end = nullptr;
+  errno = 0;
+  const long parsed = strtol(num.c_str(), &end, 10);
+  JXL_ENSURE(errno == 0 && end != num.c_str() && *end == '\0' &&
+             parsed >= lower_bound && parsed <= upper_bound);
+  val = static_cast<int>(parsed);
   return true;
 }
 
