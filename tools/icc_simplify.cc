@@ -80,6 +80,11 @@ int main(int argc, const char** argv) {
     }
   } else if (jxl::ParseDescription(input_filename, &c_descr)) {
     JPEGXL_TOOLS_CHECK(io->metadata.m.color_encoding.FromExternal(c_descr));
+  } else {
+    fprintf(stderr,
+            "Could not read %s and it is not a valid description.\n",
+            input_filename);
+    return EXIT_FAILURE;
   }
 
   jxl::ColorEncoding c_out = io->metadata.m.color_encoding;
