@@ -30,11 +30,11 @@ using ::jxl::Status;
 Status PrintXybRange() {
   JxlMemoryManager* memory_manager = jpegxl::tools::NoMemoryManager();
   JXL_ASSIGN_OR_RETURN(Image3F linear,
-                       Image3F::Create(memory_manager, 1u << 16, 257));
+                       Image3F::Create(memory_manager, 1u << 16, 256));
   for (int b = 0; b < 256; ++b) {
-    float* JXL_RESTRICT row0 = linear.PlaneRow(0, b + 1);
-    float* JXL_RESTRICT row1 = linear.PlaneRow(1, b + 1);
-    float* JXL_RESTRICT row2 = linear.PlaneRow(2, b + 1);
+    float* JXL_RESTRICT row0 = linear.PlaneRow(0, b);
+    float* JXL_RESTRICT row1 = linear.PlaneRow(1, b);
+    float* JXL_RESTRICT row2 = linear.PlaneRow(2, b);
     for (int r = 0; r < 256; ++r) {
       for (int g = 0; g < 256; ++g) {
         const int x = (r << 8) + g;
