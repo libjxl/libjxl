@@ -157,7 +157,7 @@ class Parser {
     return true;
   }
 
-  bool MatchString(const char* keyword) {
+  bool MatchString(const char* keyword, bool skipws = true) {
     const uint8_t* ppos = pos_;
     const uint8_t* kw = reinterpret_cast<const uint8_t*>(keyword);
     while (*kw) {
@@ -167,14 +167,20 @@ class Parser {
       kw++;
     }
     pos_ = ppos;
-    return_on_error(SkipWhitespace());
+    if (skipws) {
+      return_on_error(SkipWhitespace());
+    } else {
+      // The raster starts after a single whitespace character; skipping
+      // more would eat leading pixel bytes that happen to be whitespace.
+      return_on_error(SkipSingleWhitespace());
+    }
     return true;
   }
 
   bool ParseHeaderPAM(HeaderPNM* header, const uint8_t** pos) {
     size_t num_channels = 3;
     size_t max_val = 255;
-    while (!MatchString("ENDHDR")) {
+    while (!MatchString("ENDHDR", /*skipws=*/false)) {
       return_on_error(SkipWhitespace());
       if (MatchString("WIDTH")) {
         return_on_error(ParseUnsigned(&header->xsize));
@@ -215,6 +221,9 @@ class Parser {
       return error_msg("PAM: bad MAXVAL");
     }
     header->bits_per_sample = Log2(max_val + 1);
+    if ((size_t{1} << header->bits_per_sample) - 1 != max_val) {
+      return error_msg("PNM: unsupported MaxVal (expected 2^n - 1)");
+    }
 
     *pos = pos_;
     return true;
@@ -234,6 +243,9 @@ class Parser {
       return error_msg("PNM: bad MaxVal");
     }
     header->bits_per_sample = Log2(max_val + 1);
+    if ((size_t{1} << header->bits_per_sample) - 1 != max_val) {
+      return error_msg("PNM: unsupported MaxVal (expected 2^n - 1)");
+    }
 
     return_on_error(SkipSingleWhitespace());
 
