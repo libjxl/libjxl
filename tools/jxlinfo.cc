@@ -260,7 +260,7 @@ static int PrintBasicInfo(FILE* file, int verbose) {
 
       if (info.intensity_target != 255.f || info.min_nits != 0.f ||
           info.relative_to_max_display != 0 ||
-          info.relative_to_max_display != 0.f) {
+          info.linear_below != 0.f) {
         printf("Intensity target: %f nits\n", info.intensity_target);
         printf("Min nits: %f\n", info.min_nits);
         printf("Relative to max display: %d\n", info.relative_to_max_display);
