@@ -11,6 +11,7 @@
 #include <jxl/types.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -234,10 +235,15 @@ class JxlCodec : public ImageCodec {
                          0);
       cparams_.AddOption(JXL_ENC_FRAME_SETTING_CHANNEL_COLORS_GROUP_PERCENT, 0);
     } else if (param.substr(0, 3) == "epf") {
-      val = strtol(param.substr(3).c_str(), nullptr, 10);
-      if (val > 3) {
+      const std::string value = param.substr(3);
+      char* end = nullptr;
+      errno = 0;
+      const long parsed = strtol(value.c_str(), &end, 10);
+      if (errno != 0 || end == value.c_str() || *end != '\0' || parsed < 0 ||
+          parsed > 3) {
         return JXL_FAILURE("Invalid epf value");
       }
+      val = static_cast<int>(parsed);
       cparams_.AddOption(JXL_ENC_FRAME_SETTING_EPF, val);
     } else if (param.substr(0, 2) == "fi") {
       val = strtol(param.substr(2).c_str(), nullptr, 10);
@@ -246,10 +252,15 @@ class JxlCodec : public ImageCodec {
       }
       cparams_.AddOption(JXL_ENC_FRAME_SETTING_USE_FULL_IMAGE_HEURISTICS, val);
     } else if (param.substr(0, 3) == "buf") {
-      val = strtol(param.substr(3).c_str(), nullptr, 10);
-      if (val > 3) {
+      const std::string value = param.substr(3);
+      char* end = nullptr;
+      errno = 0;
+      const long parsed = strtol(value.c_str(), &end, 10);
+      if (errno != 0 || end == value.c_str() || *end != '\0' || parsed < 0 ||
+          parsed > 3) {
         return JXL_FAILURE("Invalid buffering value");
       }
+      val = static_cast<int>(parsed);
       cparams_.AddOption(JXL_ENC_FRAME_SETTING_BUFFERING, val);
     } else if (param.substr(0, 16) == "faster_decoding=") {
       val = strtol(param.substr(16).c_str(), nullptr, 10);
