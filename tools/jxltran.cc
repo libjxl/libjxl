@@ -178,6 +178,10 @@ JxlDecoderStatus apply_file_format_options(
           size_t remaining = JxlDecoderReleaseBoxBuffer(dec.get());
           codestream.resize(codestream.size() - remaining);
           if (box == jxlp) {
+            if (codestream.size() - start_of_last_codestream_box < 4) {
+              fprintf(stderr, "jxlp box too small for its index\n");
+              return JXL_DEC_ERROR;
+            }
             // Remove jxlp's indices from the codestream
             // TODO: Warn about malformed files, like missing or unordered jxlp
             //       or even mixed jxlp and jxlc boxes.
