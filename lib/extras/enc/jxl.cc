@@ -341,7 +341,7 @@ bool EncodeImageJXL(const JXLCompressParams& params, const PackedPixelFile& ppf,
         const std::vector<uint8_t>& bytes;
       } boxes[] = {
           {"Exif", exif_with_offset},   {"xml ", ppf.metadata.xmp},
-          {"jumb", ppf.metadata.jumbf}, {"xml ", ppf.metadata.iptc},
+          {"jumb", ppf.metadata.jumbf}, {"iptc", ppf.metadata.iptc},
           {"jhgm", ppf.metadata.jhgm},
       };
       for (auto box : boxes) {
