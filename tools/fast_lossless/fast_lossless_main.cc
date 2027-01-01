@@ -25,9 +25,30 @@ int main(int argc, char** argv) {
 
   const char* in = argv[1];
   const char* out = argv[2];
-  int effort = argc >= 4 ? atoi(argv[3]) : 2;
-  size_t num_reps = argc >= 5 ? atoi(argv[4]) : 1;
-  size_t num_threads = argc >= 6 ? atoi(argv[5]) : 0;
+  auto parse_nonnegative = [](const char* arg, long* value) {
+    char* end;
+    errno = 0;
+    *value = strtol(arg, &end, 10);
+    return errno != ERANGE && end != arg && end[0] == '\0' && *value >= 0;
+  };
+  long effort_value = 2;
+  long num_reps_value = 1;
+  long num_threads_value = 0;
+  if ((argc >= 4 && !parse_nonnegative(argv[3], &effort_value)) ||
+      (argc >= 5 && !parse_nonnegative(argv[4], &num_reps_value)) ||
+      (argc >= 6 && !parse_nonnegative(argv[5], &num_threads_value))) {
+    fprintf(stderr,
+            "effort, num_reps and num_threads must be non-negative "
+            "integers\n");
+    return 1;
+  }
+  int effort = static_cast<int>(effort_value);
+  size_t num_reps = static_cast<size_t>(num_reps_value);
+  size_t num_threads = static_cast<size_t>(num_threads_value);
+  if (num_reps == 0) {
+    fprintf(stderr, "num_reps must be at least 1\n");
+    return 1;
+  }
 
   if (effort < 0 || effort > 127) {
     fprintf(
@@ -112,6 +133,12 @@ int main(int argc, char** argv) {
   }
   if (fwrite(encoded, 1, encoded_size, o) != encoded_size) {
     fprintf(stderr, "error writing to %s: %s\n", out, strerror(errno));
+    fclose(o);
+    return 1;
   }
-  fclose(o);
+  if (fclose(o) != 0) {
+    fprintf(stderr, "error writing to %s: %s\n", out, strerror(errno));
+    return 1;
+  }
+  return 0;
 }
