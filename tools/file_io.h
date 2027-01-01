@@ -149,6 +149,13 @@ static inline bool WriteFile(const std::string& filename,
             strerror(errno));
     return false;
   }
+  if (fflush(file) != 0) {
+    fprintf(stderr,
+            "Could not flush file\n"
+            "Error: %s",
+            strerror(errno));
+    return false;
+  }
   return true;
 }
 
