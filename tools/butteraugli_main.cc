@@ -8,6 +8,7 @@
 #include <jxl/memory_manager.h>
 #include <jxl/types.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -173,11 +174,19 @@ int main(int argc, char** argv) {
     } else if (std::string(argv[i]) == "--colorspace" && i + 1 < argc) {
       colorspace = argv[++i];
     } else if (std::string(argv[i]) == "--intensity_target" && i + 1 < argc) {
-      intensity_target = std::stof(std::string(argv[++i]));
+      char* end;
+      intensity_target = strtof(argv[++i], &end);
+      if (end == argv[i] || *end != '\0' ||
+          !std::isfinite(intensity_target)) {
+        fprintf(stderr, "Failed to parse intensity_target \"%s\".\n",
+                argv[i]);
+        return 1;
+      }
     } else if (std::string(argv[i]) == "--pnorm" && i + 1 < argc) {
       char* end;
       p = strtod(argv[++i], &end);
-      if (end == argv[i]) {
+      if (end == argv[i] || *end != '\0' || !std::isfinite(p) ||
+          !(p > 0)) {
         fprintf(stderr, "Failed to parse pnorm \"%s\".\n", argv[i]);
         return 1;
       }
