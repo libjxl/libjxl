@@ -49,7 +49,7 @@ T PredictValue(T p1, T p2, T p3, int order) {
 }  // namespace
 
 uint32_t DecodeUint32(const uint8_t* data, size_t size, size_t pos) {
-  return pos + 4 > size ? 0 : LoadBE32(data + pos);
+  return (pos > size || size - pos < 4) ? 0 : LoadBE32(data + pos);
 }
 
 Status AppendUint32(uint32_t value, PaddedBytes* data) {
@@ -60,12 +60,12 @@ Status AppendUint32(uint32_t value, PaddedBytes* data) {
 }
 
 Tag DecodeKeyword(const uint8_t* data, size_t size, size_t pos) {
-  if (pos + 4 > size) return {{' ', ' ', ' ', ' '}};
+  if (pos > size || size - pos < 4) return {{' ', ' ', ' ', ' '}};
   return {{data[pos], data[pos + 1], data[pos + 2], data[pos + 3]}};
 }
 
 void EncodeKeyword(const Tag& keyword, uint8_t* data, size_t size, size_t pos) {
-  if (keyword.size() != 4 || pos + 3 >= size) return;
+  if (keyword.size() != 4 || pos > size || size - pos < 4) return;
   for (size_t i = 0; i < 4; ++i) data[pos + i] = keyword[i];
 }
 

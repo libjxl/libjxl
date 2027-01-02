@@ -5,40 +5,48 @@
 
 #include "lib/jxl/huffman_table.h"
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
-#include <cstring> /* for memcpy */
+#include <limits>
 #include <vector>
 
 #include "lib/jxl/ans_params.h"
+#include "lib/jxl/base/span.h"
 
 namespace jxl {
 
 /* Returns reverse(reverse(key, len) + 1, len), where reverse(key, len) is the
    bit-wise reversal of the len least significant bits of key. */
-static inline int GetNextKey(int key, int len) {
-  int step = 1u << (len - 1);
+static inline size_t GetNextKey(size_t key, size_t len) {
+  size_t step = size_t{1} << (len - 1);
   while (key & step) {
     step >>= 1;
   }
   return (key & (step - 1)) + step;
 }
 
-/* Stores code in table[0], table[step], table[2*step], ..., table[end] */
-/* Assumes that end is an integer multiple of step */
-static inline void ReplicateValue(HuffmanCode* table, int step, int end,
+/* Stores code in table[start], table[start + step], ... while index <
+ * table_end. */
+static inline bool ReplicateValue(Span<HuffmanCode> table, size_t start,
+                                  size_t step, size_t table_end,
                                   HuffmanCode code) {
-  do {
-    end -= step;
-    table[end] = code;
-  } while (end > 0);
+  if (step == 0 || start >= table_end || table_end > table.size()) return false;
+  for (size_t idx = start; idx < table_end;) {
+    table[idx] = code;
+    if (step > table_end - idx) break;
+    idx += step;
+  }
+  return true;
 }
 
 /* Returns the table width of the next 2nd level table. count is the histogram
    of bit lengths for the remaining symbols, len is the code length of the next
    processed symbol */
-static inline size_t NextTableBitSize(const uint16_t* const count, size_t len,
-                                      int root_bits) {
-  size_t left = 1u << (len - root_bits);
+static inline size_t NextTableBitSize(Span<const uint16_t> count, size_t len,
+                                      size_t root_bits) {
+  size_t left = size_t{1} << (len - root_bits);
   while (len < PREFIX_MAX_BITS) {
     if (left <= count[len]) break;
     left -= count[len];
@@ -48,79 +56,91 @@ static inline size_t NextTableBitSize(const uint16_t* const count, size_t len,
   return len - root_bits;
 }
 
-uint32_t BuildHuffmanTable(HuffmanCode* root_table, int root_bits,
-                           const uint8_t* const code_lengths,
-                           size_t code_lengths_size, uint16_t* count) {
-  HuffmanCode code;   /* current table entry */
-  HuffmanCode* table; /* next available space in table */
-  size_t len;         /* current code length */
-  size_t symbol;      /* symbol index in original or sorted table */
-  int key;            /* reversed prefix code */
-  int step;           /* step size to replicate values in current table */
-  int low;            /* low bits for current root entry */
-  int mask;           /* mask for low bits */
-  size_t table_bits;  /* key length of current table */
-  int table_size;     /* size of current table */
-  int total_size;     /* sum of root table size and 2nd level table sizes */
+uint32_t BuildHuffmanTable(Span<HuffmanCode> root_table, int root_bits,
+                           Span<const uint8_t> code_lengths,
+                           Span<uint16_t> count) {
+  if (root_bits < 1 || root_bits > PREFIX_MAX_BITS) return 0;
+  const size_t root_bits_u = static_cast<size_t>(root_bits);
+  if (code_lengths.size() > (size_t{1} << PREFIX_MAX_BITS)) return 0;
+  if (count.size() <= PREFIX_MAX_BITS) return 0;
+
+  const size_t root_size = size_t{1} << root_bits_u;
+  if (root_table.size() < root_size) return 0;
+
   /* offsets in sorted table for each length */
-  uint16_t offset[PREFIX_MAX_BITS + 1];
+  std::array<uint16_t, PREFIX_MAX_BITS + 1> offset = {};
+  std::array<uint16_t, PREFIX_MAX_BITS + 1> bucket_end = {};
   size_t max_length = 1;
-
-  if (code_lengths_size > 1u << PREFIX_MAX_BITS) return 0;
-
-  /* symbols sorted by code length */
-  std::vector<uint16_t> sorted_storage(code_lengths_size);
-  uint16_t* sorted = sorted_storage.data();
 
   /* generate offsets into sorted symbol table by code length */
   {
-    uint16_t sum = 0;
-    for (len = 1; len <= PREFIX_MAX_BITS; len++) {
-      offset[len] = sum;
+    size_t sum = 0;
+    size_t left = 1;
+    for (size_t len = 1; len <= PREFIX_MAX_BITS; ++len) {
+      left <<= 1;
+      if (count[len] > left) return 0;
+      left -= count[len];
+      if (sum > code_lengths.size()) return 0;
+      offset[len] = static_cast<uint16_t>(sum);
       if (count[len]) {
-        sum = static_cast<uint16_t>(sum + count[len]);
+        if (count[len] > code_lengths.size() - sum) return 0;
+        sum += count[len];
         max_length = len;
       }
+      bucket_end[len] = static_cast<uint16_t>(sum);
     }
+    if (sum == 0 || (sum > 1 && left != 0)) return 0;
   }
+
+  /* symbols sorted by code length */
+  std::vector<uint16_t> sorted(code_lengths.size());
 
   /* sort symbols by length, by symbol order within each length */
-  for (symbol = 0; symbol < code_lengths_size; symbol++) {
-    if (code_lengths[symbol] != 0) {
-      sorted[offset[code_lengths[symbol]]++] = symbol;
+  for (size_t symbol = 0; symbol < code_lengths.size(); ++symbol) {
+    const uint8_t len = code_lengths[symbol];
+    if (len != 0) {
+      if (len > PREFIX_MAX_BITS || offset[len] >= bucket_end[len]) return 0;
+      sorted[offset[len]++] = static_cast<uint16_t>(symbol);
     }
   }
+  for (size_t len = 1; len <= PREFIX_MAX_BITS; ++len) {
+    if (offset[len] != bucket_end[len]) return 0;
+  }
 
-  table = root_table;
-  table_bits = root_bits;
-  table_size = 1u << table_bits;
-  total_size = table_size;
+  size_t table_offset = 0;
+  size_t table_bits = root_bits_u;
+  size_t table_size = size_t{1} << table_bits;
+  size_t total_size = table_size;
 
   /* special case code with only one value */
   if (offset[PREFIX_MAX_BITS] == 1) {
+    if (sorted.empty()) return 0;
+    HuffmanCode code = {};
     code.bits = 0;
-    code.value = static_cast<uint16_t>(sorted[0]);
-    for (key = 0; key < total_size; ++key) {
-      table[key] = code;
+    code.value = sorted[0];
+    for (size_t key = 0; key < total_size; ++key) {
+      root_table[key] = code;
     }
-    return total_size;
+    return static_cast<uint32_t>(total_size);
   }
 
   /* fill in root table */
   /* let's reduce the table size to a smaller size if possible, and */
-  /* create the repetitions by memcpy if possible in the coming loop */
+  /* create the repetitions by copying if possible in the coming loop */
   if (table_bits > max_length) {
     table_bits = max_length;
-    table_size = 1u << table_bits;
+    table_size = size_t{1} << table_bits;
   }
-  key = 0;
-  symbol = 0;
+  size_t key = 0;
+  size_t symbol = 0;
+  HuffmanCode code = {};
   code.bits = 1;
-  step = 2;
+  size_t step = 2;
   do {
     for (; count[code.bits] != 0; --count[code.bits]) {
-      code.value = static_cast<uint16_t>(sorted[symbol++]);
-      ReplicateValue(&table[key], step, table_size, code);
+      if (symbol >= sorted.size()) return 0;
+      code.value = sorted[symbol++];
+      if (!ReplicateValue(root_table, key, step, table_size, code)) return 0;
       key = GetNextKey(key, code.bits);
     }
     step <<= 1;
@@ -129,33 +149,49 @@ uint32_t BuildHuffmanTable(HuffmanCode* root_table, int root_bits,
   /* if root_bits != table_bits we only created one fraction of the */
   /* table, and we need to replicate it now. */
   while (total_size != table_size) {
-    memcpy(&table[table_size], &table[0], table_size * sizeof(table[0]));
+    if (table_size > total_size - table_size) return 0;
+    std::copy_n(root_table.begin(), table_size,
+                root_table.begin() + table_size);
     table_size <<= 1;
   }
 
   /* fill in 2nd level tables and add pointers to root table */
-  mask = total_size - 1;
-  low = -1;
-  for (len = root_bits + 1, step = 2; len <= max_length; ++len, step <<= 1) {
+  const size_t mask = total_size - 1;
+  size_t low = std::numeric_limits<size_t>::max();
+  for (size_t len = root_bits_u + 1, sub_step = 2; len <= max_length;
+       ++len, sub_step <<= 1) {
     for (; count[len] != 0; --count[len]) {
       if ((key & mask) != low) {
-        table += table_size;
-        table_bits = NextTableBitSize(count, len, root_bits);
-        table_size = 1u << table_bits;
-        total_size += table_size;
+        if (table_size > root_table.size() - table_offset) return 0;
+        table_offset += table_size;
+        table_bits = NextTableBitSize(
+            Span<const uint16_t>(count.data(), count.size()), len, root_bits_u);
+        if (table_bits > PREFIX_MAX_BITS - root_bits_u) return 0;
+        table_size = size_t{1} << table_bits;
+        if (table_size > root_table.size() - table_offset) return 0;
+        total_size = table_offset + table_size;
         low = key & mask;
-        root_table[low].bits = static_cast<uint8_t>(table_bits + root_bits);
-        root_table[low].value =
-            static_cast<uint16_t>((table - root_table) - low);
+        if (table_offset < low ||
+            table_offset - low > std::numeric_limits<uint16_t>::max()) {
+          return 0;
+        }
+        root_table[low].bits = static_cast<uint8_t>(table_bits + root_bits_u);
+        root_table[low].value = static_cast<uint16_t>(table_offset - low);
       }
-      code.bits = static_cast<uint8_t>(len - root_bits);
-      code.value = static_cast<uint16_t>(sorted[symbol++]);
-      ReplicateValue(&table[key >> root_bits], step, table_size, code);
+      if (symbol >= sorted.size()) return 0;
+      code.bits = static_cast<uint8_t>(len - root_bits_u);
+      code.value = sorted[symbol++];
+      const size_t sub_key = key >> root_bits_u;
+      if (sub_key >= table_size) return 0;
+      if (!ReplicateValue(root_table, table_offset + sub_key, sub_step,
+                          table_offset + table_size, code)) {
+        return 0;
+      }
       key = GetNextKey(key, len);
     }
   }
 
-  return total_size;
+  return static_cast<uint32_t>(total_size);
 }
 
 }  // namespace jxl

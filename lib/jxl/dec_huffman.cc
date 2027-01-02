@@ -7,51 +7,74 @@
 
 #include <jxl/types.h>
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
-#include <cstring> /* for memset */
 #include <vector>
 
 #include "lib/jxl/ans_params.h"
 #include "lib/jxl/base/bits.h"
 #include "lib/jxl/base/compiler_specific.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/dec_bit_reader.h"
 #include "lib/jxl/huffman_table.h"
 
 namespace jxl {
 
-static const int kCodeLengthCodes = 18;
-static const uint8_t kCodeLengthCodeOrder[kCodeLengthCodes] = {
-    1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-};
+static const size_t kCodeLengthCodes = 18;
+static const std::array<uint8_t, kCodeLengthCodes> kCodeLengthCodeOrder = {{
+    1,
+    2,
+    3,
+    4,
+    0,
+    5,
+    17,
+    6,
+    16,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+}};
 static const uint8_t kDefaultCodeLength = 8;
 static const uint8_t kCodeLengthRepeatCode = 16;
 
-JXL_BOOL ReadHuffmanCodeLengths(const uint8_t* code_length_code_lengths,
-                                int num_symbols, uint8_t* code_lengths,
-                                BitReader* br) {
-  int symbol = 0;
+namespace {
+
+JXL_BOOL ReadHuffmanCodeLengths(Span<const uint8_t> code_length_code_lengths,
+                                Span<uint8_t> code_lengths, BitReader* br) {
+  size_t symbol = 0;
   uint8_t prev_code_len = kDefaultCodeLength;
   int repeat = 0;
   uint8_t repeat_code_len = 0;
   int space = 32768;
-  HuffmanCode table[32];
+  std::array<HuffmanCode, 32> table = {};
 
-  uint16_t counts[16] = {0};
-  for (int i = 0; i < kCodeLengthCodes; ++i) {
+  std::array<uint16_t, PREFIX_MAX_BITS + 1> counts = {};
+  for (size_t i = 0; i < code_length_code_lengths.size(); ++i) {
+    if (code_length_code_lengths[i] >= counts.size()) {
+      return JXL_FALSE;
+    }
     ++counts[code_length_code_lengths[i]];
   }
-  if (!BuildHuffmanTable(table, 5, code_length_code_lengths, kCodeLengthCodes,
-                         &counts[0])) {
+  if (!BuildHuffmanTable(Span<HuffmanCode>(table.data(), table.size()), 5,
+                         code_length_code_lengths,
+                         Span<uint16_t>(counts.data(), counts.size()))) {
     return JXL_FALSE;
   }
 
-  while (symbol < num_symbols && space > 0) {
-    const HuffmanCode* p = table;
-    uint8_t code_len;
+  while (symbol < code_lengths.size() && space > 0) {
     br->Refill();
-    p += br->PeekFixedBits<5>();
-    br->Consume(p->bits);
-    code_len = static_cast<uint8_t>(p->value);
+    const HuffmanCode& entry = table[br->PeekFixedBits<5>()];
+    br->Consume(entry.bits);
+    const uint8_t code_len = static_cast<uint8_t>(entry.value);
     if (code_len < kCodeLengthRepeatCode) {
       repeat = 0;
       code_lengths[symbol++] = code_len;
@@ -78,12 +101,13 @@ JXL_BOOL ReadHuffmanCodeLengths(const uint8_t* code_length_code_lengths,
       }
       repeat += static_cast<int>(br->ReadBits(extra_bits) + 3);
       repeat_delta = repeat - old_repeat;
-      if (symbol + repeat_delta > num_symbols) {
-        return 0;
+      if (repeat_delta < 0 ||
+          static_cast<size_t>(repeat_delta) > code_lengths.size() - symbol) {
+        return JXL_FALSE;
       }
-      memset(&code_lengths[symbol], repeat_code_len,
-             static_cast<size_t>(repeat_delta));
-      symbol += repeat_delta;
+      std::fill_n(code_lengths.begin() + symbol,
+                  static_cast<size_t>(repeat_delta), repeat_code_len);
+      symbol += static_cast<size_t>(repeat_delta);
       if (repeat_code_len != 0) {
         space -= repeat_delta << (15 - repeat_code_len);
       }
@@ -92,20 +116,23 @@ JXL_BOOL ReadHuffmanCodeLengths(const uint8_t* code_length_code_lengths,
   if (space != 0) {
     return JXL_FALSE;
   }
-  memset(&code_lengths[symbol], 0, static_cast<size_t>(num_symbols - symbol));
+  std::fill(code_lengths.begin() + symbol, code_lengths.end(), 0);
   return JXL_TRUE;
 }
 
-static JXL_INLINE bool ReadSimpleCode(size_t alphabet_size, BitReader* br,
-                                      HuffmanCode* table) {
+JXL_INLINE bool ReadSimpleCode(size_t alphabet_size, BitReader* br,
+                               Span<HuffmanCode> table) {
+  const size_t goal_size = size_t{1} << kHuffmanTableBits;
+  if (table.size() < goal_size) return false;
+
   size_t max_bits =
       (alphabet_size > 1u) ? FloorLog2Nonzero(alphabet_size - 1u) + 1 : 0;
 
   size_t num_symbols = br->ReadFixedBits<2>() + 1;
 
-  uint16_t symbols[4] = {0};
+  std::array<uint16_t, 4> symbols = {};
   for (size_t i = 0; i < num_symbols; ++i) {
-    uint16_t symbol = br->ReadBits(max_bits);
+    uint16_t symbol = static_cast<uint16_t>(br->ReadBits(max_bits));
     if (symbol >= alphabet_size) {
       return false;
     }
@@ -118,7 +145,7 @@ static JXL_INLINE bool ReadSimpleCode(size_t alphabet_size, BitReader* br,
     }
   }
 
-  // 4 symbols have to option to encode.
+  // 4 symbols have an option to encode.
   if (num_symbols == 4) num_symbols += br->ReadFixedBits<1>();
 
   const auto swap_symbols = [&symbols](size_t i, size_t j) {
@@ -178,66 +205,83 @@ static JXL_INLINE bool ReadSimpleCode(size_t alphabet_size, BitReader* br,
     }
   }
 
-  const uint32_t goal_size = 1u << kHuffmanTableBits;
   while (table_size != goal_size) {
-    memcpy(&table[table_size], &table[0],
-           static_cast<size_t>(table_size) * sizeof(table[0]));
+    std::copy_n(table.begin(), table_size, table.begin() + table_size);
     table_size <<= 1;
   }
 
   return true;
 }
 
+}  // namespace
+
 bool HuffmanDecodingData::ReadFromBitStream(size_t alphabet_size,
                                             BitReader* br) {
-  if (alphabet_size > (1 << PREFIX_MAX_BITS)) return false;
+  if (alphabet_size == 0 || alphabet_size > (size_t{1} << PREFIX_MAX_BITS)) {
+    return false;
+  }
 
   /* simple_code_or_skip is used as follows:
      1 for simple code;
      0 for no skipping, 2 skips 2 code lengths, 3 skips 3 code lengths */
-  uint32_t simple_code_or_skip = br->ReadFixedBits<2>();
+  uint32_t simple_code_or_skip = static_cast<uint32_t>(br->ReadFixedBits<2>());
   if (simple_code_or_skip == 1u) {
-    table_.resize(1u << kHuffmanTableBits);
-    return ReadSimpleCode(alphabet_size, br, table_.data());
+    table_.resize(size_t{1} << kHuffmanTableBits);
+    return ReadSimpleCode(alphabet_size, br,
+                          Span<HuffmanCode>(table_.data(), table_.size()));
   }
 
   std::vector<uint8_t> code_lengths(alphabet_size, 0);
-  uint8_t code_length_code_lengths[kCodeLengthCodes] = {0};
+  std::array<uint8_t, kCodeLengthCodes> code_length_code_lengths = {};
   int space = 32;
   int num_codes = 0;
   /* Static Huffman code for the code length code lengths */
-  static const HuffmanCode huff[16] = {
-      {2, 0}, {2, 4}, {2, 3}, {3, 2}, {2, 0}, {2, 4}, {2, 3}, {4, 1},
-      {2, 0}, {2, 4}, {2, 3}, {3, 2}, {2, 0}, {2, 4}, {2, 3}, {4, 5},
-  };
+  static const std::array<HuffmanCode, 16> huff = {{
+      {2, 0},
+      {2, 4},
+      {2, 3},
+      {3, 2},
+      {2, 0},
+      {2, 4},
+      {2, 3},
+      {4, 1},
+      {2, 0},
+      {2, 4},
+      {2, 3},
+      {3, 2},
+      {2, 0},
+      {2, 4},
+      {2, 3},
+      {4, 5},
+  }};
   for (size_t i = simple_code_or_skip; i < kCodeLengthCodes && space > 0; ++i) {
-    const int code_len_idx = kCodeLengthCodeOrder[i];
-    const HuffmanCode* p = huff;
-    uint8_t v;
+    const size_t code_len_idx = kCodeLengthCodeOrder[i];
     br->Refill();
-    p += br->PeekFixedBits<4>();
-    br->Consume(p->bits);
-    v = static_cast<uint8_t>(p->value);
+    const HuffmanCode& entry = huff[br->PeekFixedBits<4>()];
+    br->Consume(entry.bits);
+    const uint8_t v = static_cast<uint8_t>(entry.value);
     code_length_code_lengths[code_len_idx] = v;
     if (v != 0) {
       space -= (32u >> v);
       ++num_codes;
     }
   }
-  bool ok =
-      (num_codes == 1 || space == 0) &&
-      FROM_JXL_BOOL(ReadHuffmanCodeLengths(
-          code_length_code_lengths, alphabet_size, code_lengths.data(), br));
+  bool ok = (num_codes == 1 || space == 0) &&
+            FROM_JXL_BOOL(ReadHuffmanCodeLengths(
+                Span<const uint8_t>(code_length_code_lengths),
+                Span<uint8_t>(code_lengths.data(), code_lengths.size()), br));
 
   if (!ok) return false;
-  uint16_t counts[16] = {0};
+  std::array<uint16_t, PREFIX_MAX_BITS + 1> counts = {};
   for (size_t i = 0; i < alphabet_size; ++i) {
+    if (code_lengths[i] >= counts.size()) return false;
     ++counts[code_lengths[i]];
   }
   table_.resize(alphabet_size + 376);
   uint32_t table_size =
-      BuildHuffmanTable(table_.data(), kHuffmanTableBits, code_lengths.data(),
-                        alphabet_size, &counts[0]);
+      BuildHuffmanTable(Span<HuffmanCode>(table_.data(), table_.size()),
+                        kHuffmanTableBits, Span<const uint8_t>(code_lengths),
+                        Span<uint16_t>(counts.data(), counts.size()));
   table_.resize(table_size);
   return (table_size > 0);
 }

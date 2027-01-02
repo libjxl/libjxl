@@ -106,11 +106,13 @@ Status DecodeFrame(PassesDecoderState* dec_state, ThreadPool* JXL_RESTRICT pool,
     std::vector<std::unique_ptr<BitReaderScopedCloser>> section_closers;
     std::vector<FrameDecoder::SectionInfo> section_info;
     std::vector<FrameDecoder::SectionStatus> section_status;
+    const Bytes input(next_in, avail_in);
     size_t pos = header_bytes;
     size_t index = 0;
     for (auto toc_entry : frame_decoder.Toc()) {
-      JXL_RETURN_IF_ERROR(pos + toc_entry.size <= avail_in);
-      auto br = make_unique<BitReader>(Bytes(next_in + pos, toc_entry.size));
+      JXL_ASSIGN_OR_RETURN(Bytes section_bytes,
+                           input.subspan(pos, toc_entry.size));
+      auto br = make_unique<BitReader>(section_bytes);
       section_info.emplace_back(
           FrameDecoder::SectionInfo{br.get(), toc_entry.id, index++});
       section_closers.emplace_back(
