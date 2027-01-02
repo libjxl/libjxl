@@ -6,34 +6,192 @@
 #include "lib/jxl/enc_huffman_tree.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #include "lib/jxl/base/compiler_specific.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 
 namespace jxl {
 
-void SetDepth(const HuffmanTree& p, HuffmanTree* pool, uint8_t* depth,
-              uint8_t level) {
+namespace {
+
+void SetDepth(const HuffmanTree& p, Span<const HuffmanTree> pool,
+              Span<uint8_t> depth, uint8_t level) {
   if (p.index_left >= 0) {
+    const size_t left_idx = static_cast<size_t>(p.index_left);
+    if (left_idx >= pool.size() || p.index_right_or_value < 0) {
+      return;
+    }
+    const size_t right_idx = static_cast<size_t>(p.index_right_or_value);
+    if (right_idx >= pool.size()) {
+      return;
+    }
     ++level;
-    SetDepth(pool[p.index_left], pool, depth, level);
-    SetDepth(pool[p.index_right_or_value], pool, depth, level);
-  } else {
-    depth[p.index_right_or_value] = level;
+    SetDepth(pool[left_idx], pool, depth, level);
+    SetDepth(pool[right_idx], pool, depth, level);
+  } else if (p.index_right_or_value >= 0) {
+    const size_t sym_idx = static_cast<size_t>(p.index_right_or_value);
+    if (sym_idx < depth.size()) {
+      depth[sym_idx] = level;
+    }
   }
 }
 
 // Compare the root nodes, least popular first; indices are in decreasing order
 // before sorting is applied.
-static JXL_INLINE bool Compare(const HuffmanTree& v0, const HuffmanTree& v1) {
+JXL_INLINE bool Compare(const HuffmanTree& v0, const HuffmanTree& v1) {
   return v0.total_count != v1.total_count
              ? v0.total_count < v1.total_count
              : v0.index_right_or_value > v1.index_right_or_value;
 }
+
+void Reverse(Span<uint8_t> v, size_t start, size_t end) {
+  if (start >= end || end > v.size()) {
+    return;
+  }
+  --end;
+  while (start < end) {
+    std::swap(v[start], v[end]);
+    ++start;
+    --end;
+  }
+}
+
+bool AppendTreeEntry(uint8_t sym, uint8_t extra, size_t* tree_size,
+                     Span<uint8_t> tree, Span<uint8_t> extra_bits_data) {
+  if (*tree_size >= tree.size() || *tree_size >= extra_bits_data.size()) {
+    return false;
+  }
+  tree[*tree_size] = sym;
+  extra_bits_data[*tree_size] = extra;
+  ++(*tree_size);
+  return true;
+}
+
+void WriteHuffmanTreeRepetitions(const uint8_t previous_value,
+                                 const uint8_t value, size_t repetitions,
+                                 size_t* tree_size, Span<uint8_t> tree,
+                                 Span<uint8_t> extra_bits_data) {
+  JXL_DASSERT(repetitions > 0);
+  if (previous_value != value) {
+    if (!AppendTreeEntry(value, 0, tree_size, tree, extra_bits_data)) {
+      return;
+    }
+    --repetitions;
+  }
+  if (repetitions == 7) {
+    if (!AppendTreeEntry(value, 0, tree_size, tree, extra_bits_data)) {
+      return;
+    }
+    --repetitions;
+  }
+  if (repetitions < 3) {
+    for (size_t i = 0; i < repetitions; ++i) {
+      if (!AppendTreeEntry(value, 0, tree_size, tree, extra_bits_data)) {
+        return;
+      }
+    }
+  } else {
+    repetitions -= 3;
+    size_t start = *tree_size;
+    while (true) {
+      if (!AppendTreeEntry(16, static_cast<uint8_t>(repetitions & 0x3),
+                           tree_size, tree, extra_bits_data)) {
+        return;
+      }
+      repetitions >>= 2;
+      if (repetitions == 0) {
+        break;
+      }
+      --repetitions;
+    }
+    Reverse(tree, start, *tree_size);
+    Reverse(extra_bits_data, start, *tree_size);
+  }
+}
+
+void WriteHuffmanTreeRepetitionsZeros(size_t repetitions, size_t* tree_size,
+                                      Span<uint8_t> tree,
+                                      Span<uint8_t> extra_bits_data) {
+  if (repetitions == 11) {
+    if (!AppendTreeEntry(0, 0, tree_size, tree, extra_bits_data)) {
+      return;
+    }
+    --repetitions;
+  }
+  if (repetitions < 3) {
+    for (size_t i = 0; i < repetitions; ++i) {
+      if (!AppendTreeEntry(0, 0, tree_size, tree, extra_bits_data)) {
+        return;
+      }
+    }
+  } else {
+    repetitions -= 3;
+    size_t start = *tree_size;
+    while (true) {
+      if (!AppendTreeEntry(17, static_cast<uint8_t>(repetitions & 0x7),
+                           tree_size, tree, extra_bits_data)) {
+        return;
+      }
+      repetitions >>= 3;
+      if (repetitions == 0) {
+        break;
+      }
+      --repetitions;
+    }
+    Reverse(tree, start, *tree_size);
+    Reverse(extra_bits_data, start, *tree_size);
+  }
+}
+
+void DecideOverRleUse(Span<const uint8_t> depth, bool* use_rle_for_non_zero,
+                      bool* use_rle_for_zero) {
+  size_t total_reps_zero = 0;
+  size_t total_reps_non_zero = 0;
+  size_t count_reps_zero = 1;
+  size_t count_reps_non_zero = 1;
+  for (size_t i = 0; i < depth.size();) {
+    const uint8_t value = depth[i];
+    size_t reps = 1;
+    for (size_t k = i + 1; k < depth.size() && depth[k] == value; ++k) {
+      ++reps;
+    }
+    if (reps >= 3 && value == 0) {
+      total_reps_zero += reps;
+      ++count_reps_zero;
+    }
+    if (reps >= 4 && value != 0) {
+      total_reps_non_zero += reps;
+      ++count_reps_non_zero;
+    }
+    i += reps;
+  }
+  *use_rle_for_non_zero = total_reps_non_zero > count_reps_non_zero * 2;
+  *use_rle_for_zero = total_reps_zero > count_reps_zero * 2;
+}
+
+uint16_t ReverseBits(int num_bits, uint16_t bits) {
+  static constexpr std::array<size_t, 16> kLut = {
+      // Pre-reversed 4-bit values.
+      0x0, 0x8, 0x4, 0xc, 0x2, 0xa, 0x6, 0xe,
+      0x1, 0x9, 0x5, 0xd, 0x3, 0xb, 0x7, 0xf};
+  size_t retval = kLut[bits & 0xf];
+  for (int i = 4; i < num_bits; i += 4) {
+    retval <<= 4;
+    bits = static_cast<uint16_t>(bits >> 4);
+    retval |= kLut[bits & 0xf];
+  }
+  retval >>= (4 - (num_bits & 0x3)) & 0x3;
+  return static_cast<uint16_t>(retval);
+}
+
+}  // namespace
 
 // This function will create a Huffman tree.
 //
@@ -50,8 +208,17 @@ static JXL_INLINE bool Compare(const HuffmanTree& v0, const HuffmanTree& v1) {
 // we are not planning to use this with extremely long blocks.
 //
 // See http://en.wikipedia.org/wiki/Huffman_coding
-void CreateHuffmanTree(const uint32_t* data, const size_t length,
-                       const int tree_limit, uint8_t* depth) {
+void CreateHuffmanTree(Span<const uint32_t> data, const int tree_limit,
+                       Span<uint8_t> depth) {
+  const size_t length = std::min(data.size(), depth.size());
+  if (length == 0 || tree_limit <= 0) {
+    return;
+  }
+  if (length > static_cast<size_t>(std::numeric_limits<int16_t>::max()) + 1) {
+    return;
+  }
+  Span<uint8_t> depth_slice(depth.data(), length);
+
   // For block sizes below 64 kB, we never need to do a second iteration
   // of this loop. Probably all of our block sizes will be smaller than
   // that, so this loop is mostly of academic interest. If we actually
@@ -69,9 +236,15 @@ void CreateHuffmanTree(const uint32_t* data, const size_t length,
     }
 
     const size_t n = tree.size();
+    // Internal node indices reach up to 2 * n - 2 and are stored in int16_t.
+    constexpr size_t kMaxActiveSymbols =
+        (static_cast<size_t>(std::numeric_limits<int16_t>::max()) + 1) / 2;
+    if (n == 0 || n > kMaxActiveSymbols) {
+      break;
+    }
     if (n == 1) {
       // Fake value; will be fixed on upper level.
-      depth[tree[0].index_right_or_value] = 1;
+      depth_slice[static_cast<size_t>(tree[0].index_right_or_value)] = 1;
       break;
     }
 
@@ -110,8 +283,12 @@ void CreateHuffmanTree(const uint32_t* data, const size_t length,
 
       // The sentinel node becomes the parent node.
       size_t j_end = tree.size() - 1;
+      const uint64_t sum = static_cast<uint64_t>(tree[left].total_count) +
+                           tree[right].total_count;
       tree[j_end].total_count =
-          tree[left].total_count + tree[right].total_count;
+          sum >= std::numeric_limits<uint32_t>::max()
+              ? std::numeric_limits<uint32_t>::max() - 1
+              : static_cast<uint32_t>(sum);
       tree[j_end].index_left = static_cast<int16_t>(left);
       tree[j_end].index_right_or_value = static_cast<int16_t>(right);
 
@@ -119,133 +296,31 @@ void CreateHuffmanTree(const uint32_t* data, const size_t length,
       tree.push_back(sentinel);
     }
     JXL_DASSERT(tree.size() == 2 * n + 1);
-    SetDepth(tree[2 * n - 1], tree.data(), depth, 0);
+    SetDepth(tree[2 * n - 1],
+             Span<const HuffmanTree>(tree.data(), tree.size()), depth_slice, 0);
 
     // We need to pack the Huffman tree in tree_limit bits.
     // If this was not successful, add fake entities to the lowest values
     // and retry.
-    if (*std::max_element(&depth[0], &depth[length]) <= tree_limit) {
+    if (*std::max_element(depth_slice.begin(), depth_slice.end()) <=
+        tree_limit) {
+      break;
+    }
+    if (count_limit >= (uint32_t{1} << 31)) {
       break;
     }
   }
 }
 
-void Reverse(uint8_t* v, size_t start, size_t end) {
-  --end;
-  while (start < end) {
-    uint8_t tmp = v[start];
-    v[start] = v[end];
-    v[end] = tmp;
-    ++start;
-    --end;
+void WriteHuffmanTree(Span<const uint8_t> depth, size_t* tree_size,
+                      Span<uint8_t> tree, Span<uint8_t> extra_bits_data) {
+  if (tree_size == nullptr) {
+    return;
   }
-}
-
-void WriteHuffmanTreeRepetitions(const uint8_t previous_value,
-                                 const uint8_t value, size_t repetitions,
-                                 size_t* tree_size, uint8_t* tree,
-                                 uint8_t* extra_bits_data) {
-  JXL_DASSERT(repetitions > 0);
-  if (previous_value != value) {
-    tree[*tree_size] = value;
-    extra_bits_data[*tree_size] = 0;
-    ++(*tree_size);
-    --repetitions;
-  }
-  if (repetitions == 7) {
-    tree[*tree_size] = value;
-    extra_bits_data[*tree_size] = 0;
-    ++(*tree_size);
-    --repetitions;
-  }
-  if (repetitions < 3) {
-    for (size_t i = 0; i < repetitions; ++i) {
-      tree[*tree_size] = value;
-      extra_bits_data[*tree_size] = 0;
-      ++(*tree_size);
-    }
-  } else {
-    repetitions -= 3;
-    size_t start = *tree_size;
-    while (true) {
-      tree[*tree_size] = 16;
-      extra_bits_data[*tree_size] = repetitions & 0x3;
-      ++(*tree_size);
-      repetitions >>= 2;
-      if (repetitions == 0) {
-        break;
-      }
-      --repetitions;
-    }
-    Reverse(tree, start, *tree_size);
-    Reverse(extra_bits_data, start, *tree_size);
-  }
-}
-
-void WriteHuffmanTreeRepetitionsZeros(size_t repetitions, size_t* tree_size,
-                                      uint8_t* tree, uint8_t* extra_bits_data) {
-  if (repetitions == 11) {
-    tree[*tree_size] = 0;
-    extra_bits_data[*tree_size] = 0;
-    ++(*tree_size);
-    --repetitions;
-  }
-  if (repetitions < 3) {
-    for (size_t i = 0; i < repetitions; ++i) {
-      tree[*tree_size] = 0;
-      extra_bits_data[*tree_size] = 0;
-      ++(*tree_size);
-    }
-  } else {
-    repetitions -= 3;
-    size_t start = *tree_size;
-    while (true) {
-      tree[*tree_size] = 17;
-      extra_bits_data[*tree_size] = repetitions & 0x7;
-      ++(*tree_size);
-      repetitions >>= 3;
-      if (repetitions == 0) {
-        break;
-      }
-      --repetitions;
-    }
-    Reverse(tree, start, *tree_size);
-    Reverse(extra_bits_data, start, *tree_size);
-  }
-}
-
-static void DecideOverRleUse(const uint8_t* depth, const size_t length,
-                             bool* use_rle_for_non_zero,
-                             bool* use_rle_for_zero) {
-  size_t total_reps_zero = 0;
-  size_t total_reps_non_zero = 0;
-  size_t count_reps_zero = 1;
-  size_t count_reps_non_zero = 1;
-  for (size_t i = 0; i < length;) {
-    const uint8_t value = depth[i];
-    size_t reps = 1;
-    for (size_t k = i + 1; k < length && depth[k] == value; ++k) {
-      ++reps;
-    }
-    if (reps >= 3 && value == 0) {
-      total_reps_zero += reps;
-      ++count_reps_zero;
-    }
-    if (reps >= 4 && value != 0) {
-      total_reps_non_zero += reps;
-      ++count_reps_non_zero;
-    }
-    i += reps;
-  }
-  *use_rle_for_non_zero = total_reps_non_zero > count_reps_non_zero * 2;
-  *use_rle_for_zero = total_reps_zero > count_reps_zero * 2;
-}
-
-void WriteHuffmanTree(const uint8_t* depth, size_t length, size_t* tree_size,
-                      uint8_t* tree, uint8_t* extra_bits_data) {
   uint8_t previous_value = 8;
 
   // Throw away trailing zeros.
+  const size_t length = depth.size();
   size_t new_length = length;
   for (size_t i = 0; i < length; ++i) {
     if (depth[length - i - 1] == 0) {
@@ -254,6 +329,7 @@ void WriteHuffmanTree(const uint8_t* depth, size_t length, size_t* tree_size,
       break;
     }
   }
+  Span<const uint8_t> active_depth(depth.data(), new_length);
 
   // First gather statistics on if it is a good idea to do rle.
   bool use_rle_for_non_zero = false;
@@ -261,17 +337,17 @@ void WriteHuffmanTree(const uint8_t* depth, size_t length, size_t* tree_size,
   if (length > 50) {
     // Find rle coding for longer codes.
     // Shorter codes seem not to benefit from rle.
-    DecideOverRleUse(depth, new_length, &use_rle_for_non_zero,
-                     &use_rle_for_zero);
+    DecideOverRleUse(active_depth, &use_rle_for_non_zero, &use_rle_for_zero);
   }
 
   // Actual rle coding.
-  for (size_t i = 0; i < new_length;) {
-    const uint8_t value = depth[i];
+  for (size_t i = 0; i < active_depth.size();) {
+    const uint8_t value = active_depth[i];
     size_t reps = 1;
     if ((value != 0 && use_rle_for_non_zero) ||
         (value == 0 && use_rle_for_zero)) {
-      for (size_t k = i + 1; k < new_length && depth[k] == value; ++k) {
+      for (size_t k = i + 1;
+           k < active_depth.size() && active_depth[k] == value; ++k) {
         ++reps;
       }
     }
@@ -286,37 +362,23 @@ void WriteHuffmanTree(const uint8_t* depth, size_t length, size_t* tree_size,
   }
 }
 
-namespace {
-
-uint16_t ReverseBits(int num_bits, uint16_t bits) {
-  static const size_t kLut[16] = {// Pre-reversed 4-bit values.
-                                  0x0, 0x8, 0x4, 0xc, 0x2, 0xa, 0x6, 0xe,
-                                  0x1, 0x9, 0x5, 0xd, 0x3, 0xb, 0x7, 0xf};
-  size_t retval = kLut[bits & 0xf];
-  for (int i = 4; i < num_bits; i += 4) {
-    retval <<= 4;
-    bits = static_cast<uint16_t>(bits >> 4);
-    retval |= kLut[bits & 0xf];
-  }
-  retval >>= (-num_bits & 0x3);
-  return static_cast<uint16_t>(retval);
-}
-
-}  // namespace
-
-void ConvertBitDepthsToSymbols(const uint8_t* depth, size_t len,
-                               uint16_t* bits) {
+void ConvertBitDepthsToSymbols(Span<const uint8_t> depth, Span<uint16_t> bits) {
+  const size_t len = std::min(depth.size(), bits.size());
   // In Brotli, all bit depths are [1..15]
   // 0 bit depth means that the symbol does not exist.
-  const int kMaxBits = 16;  // 0..15 are values for bits
-  uint16_t bl_count[kMaxBits] = {0};
+  constexpr size_t kMaxBits = 16;  // 0..15 are values for bits
+  std::array<uint16_t, kMaxBits> bl_count = {};
   {
     for (size_t i = 0; i < len; ++i) {
-      ++bl_count[depth[i]];
+      const uint8_t d = depth[i];
+      JXL_DASSERT(d < kMaxBits);
+      if (d < kMaxBits) {
+        ++bl_count[d];
+      }
     }
     bl_count[0] = 0;
   }
-  uint16_t next_code[kMaxBits];
+  std::array<uint16_t, kMaxBits> next_code = {};
   next_code[0] = 0;
   {
     int code = 0;
@@ -326,8 +388,9 @@ void ConvertBitDepthsToSymbols(const uint8_t* depth, size_t len,
     }
   }
   for (size_t i = 0; i < len; ++i) {
-    if (depth[i]) {
-      bits[i] = ReverseBits(depth[i], next_code[depth[i]]++);
+    const uint8_t d = depth[i];
+    if (d > 0 && d < kMaxBits) {
+      bits[i] = ReverseBits(d, next_code[d]++);
     }
   }
 }

@@ -5,13 +5,12 @@
 
 #include "lib/jxl/enc_bit_writer.h"
 
+#include <algorithm>
 #include <cstdint>
-#include <cstring>  // memcpy
 #include <functional>
 #include <memory>
 #include <vector>
 
-#include "lib/jxl/base/byte_order.h"
 #include "lib/jxl/base/common.h"
 #include "lib/jxl/base/compiler_specific.h"
 #include "lib/jxl/base/span.h"
@@ -37,8 +36,18 @@ BitWriter::Allotment::Allotment(size_t max_bits) : max_bits_(max_bits) {}
 Status BitWriter::Allotment::Init(BitWriter* JXL_RESTRICT writer) {
   prev_bits_written_ = writer->BitsWritten();
   const size_t prev_bytes = writer->storage_.size();
-  const size_t next_bytes = DivCeil(max_bits_, kBitsPerByte);
-  if (!writer->storage_.resize(prev_bytes + next_bytes)) {
+  size_t padded_bits = 0;
+  if (!SafeAdd(max_bits_, kBitsPerByte - 1, padded_bits)) {
+    called_ = true;
+    return JXL_FAILURE("BitWriter allotment bits overflow");
+  }
+  const size_t next_bytes = padded_bits / kBitsPerByte;
+  size_t total_bytes = 0;
+  if (!SafeAdd(prev_bytes, next_bytes, total_bytes)) {
+    called_ = true;
+    return JXL_FAILURE("BitWriter allotment size overflow");
+  }
+  if (!writer->storage_.resize(total_bytes)) {
     called_ = true;
     return false;
   }
@@ -110,17 +119,33 @@ Status BitWriter::Allotment::PrivateReclaim(BitWriter* JXL_RESTRICT writer,
 
 Status BitWriter::AppendByteAligned(const Span<const uint8_t>& span) {
   if (span.empty()) return true;
-  JXL_RETURN_IF_ERROR(storage_.resize(storage_.size() + span.size() +
-                                      1));  // extra zero padding
+  JXL_ENSURE(BitsWritten() % kBitsPerByte == 0);
+
+  size_t new_size = 0;
+  if (!SafeAdd(storage_.size(), span.size(), new_size) ||
+      !SafeAdd(new_size, static_cast<size_t>(1), new_size)) {
+    return JXL_FAILURE("BitWriter storage size overflow");
+  }
+  size_t added_bits = 0;
+  size_t new_bits_written = 0;
+  if (!SafeMul(span.size(), kBitsPerByte, added_bits) ||
+      !SafeAdd(bits_written_, added_bits, new_bits_written)) {
+    return JXL_FAILURE("BitWriter bit count overflow");
+  }
+
+  // Extra zero padding byte for the next Write.
+  JXL_RETURN_IF_ERROR(storage_.resize(new_size));
 
   // Concatenate by copying bytes because both source and destination are bytes.
-  JXL_ENSURE(BitsWritten() % kBitsPerByte == 0);
   size_t pos = BitsWritten() / kBitsPerByte;
-  memcpy(storage_.data() + pos, span.data(), span.size());
+  Span<uint8_t> storage_span(storage_.data(), storage_.size());
+  JXL_ASSIGN_OR_RETURN(Span<uint8_t> dst,
+                       storage_span.subspan(pos, span.size()));
+  std::copy(span.begin(), span.end(), dst.begin());
   pos += span.size();
   JXL_ENSURE(pos < storage_.size());
   storage_[pos++] = 0;  // for next Write
-  bits_written_ += span.size() * kBitsPerByte;
+  bits_written_ = new_bits_written;
   return true;
 }
 
@@ -145,8 +170,12 @@ Status BitWriter::AppendByteAligned(
   // Total size to add so we can preallocate
   size_t other_bytes = 0;
   for (const auto& writer : others) {
+    JXL_ENSURE(writer != nullptr);
     JXL_ENSURE(writer->BitsWritten() % kBitsPerByte == 0);
-    other_bytes += DivCeil(writer->BitsWritten(), kBitsPerByte);
+    const size_t writer_bytes = writer->BitsWritten() / kBitsPerByte;
+    if (!SafeAdd(other_bytes, writer_bytes, other_bytes)) {
+      return JXL_FAILURE("BitWriter combined size overflow");
+    }
   }
   if (other_bytes == 0) {
     // No bytes to append: this happens for example when creating per-group
@@ -154,20 +183,37 @@ Status BitWriter::AppendByteAligned(
     // images with no alpha. Do nothing.
     return true;
   }
-  JXL_RETURN_IF_ERROR(storage_.resize(storage_.size() + other_bytes +
-                                      1));  // extra zero padding
+  JXL_ENSURE(BitsWritten() % kBitsPerByte == 0);
+
+  size_t new_size = 0;
+  if (!SafeAdd(storage_.size(), other_bytes, new_size) ||
+      !SafeAdd(new_size, static_cast<size_t>(1), new_size)) {
+    return JXL_FAILURE("BitWriter storage size overflow");
+  }
+  size_t added_bits = 0;
+  size_t new_bits_written = 0;
+  if (!SafeMul(other_bytes, kBitsPerByte, added_bits) ||
+      !SafeAdd(bits_written_, added_bits, new_bits_written)) {
+    return JXL_FAILURE("BitWriter bit count overflow");
+  }
+
+  // Extra zero padding byte for the next Write.
+  JXL_RETURN_IF_ERROR(storage_.resize(new_size));
 
   // Concatenate by copying bytes because both source and destination are bytes.
-  JXL_ENSURE(BitsWritten() % kBitsPerByte == 0);
-  size_t pos = DivCeil(BitsWritten(), kBitsPerByte);
+  size_t pos = BitsWritten() / kBitsPerByte;
+  Span<uint8_t> storage_span(storage_.data(), storage_.size());
   for (const auto& writer : others) {
     const Span<const uint8_t> span = writer->GetSpan();
-    memcpy(storage_.data() + pos, span.data(), span.size());
+    if (span.empty()) continue;
+    JXL_ASSIGN_OR_RETURN(Span<uint8_t> dst,
+                         storage_span.subspan(pos, span.size()));
+    std::copy(span.begin(), span.end(), dst.begin());
     pos += span.size();
   }
   JXL_ENSURE(pos < storage_.size());
   storage_[pos++] = 0;  // for next Write
-  bits_written_ += other_bytes * kBitsPerByte;
+  bits_written_ = new_bits_written;
   return true;
 }
 
@@ -181,28 +227,24 @@ Status BitWriter::AppendByteAligned(
 // For n > 5 bits, we write the lowest 5 bits as above, then write the next
 // lowest bits into BYTE+1 starting from its lower bits and so on.
 void BitWriter::Write(size_t n_bits, uint64_t bits) {
-  JXL_DASSERT((bits >> n_bits) == 0);
+  if (n_bits == 0) return;
   JXL_DASSERT(n_bits <= kMaxBitsPerCall);
+  JXL_DASSERT((bits >> n_bits) == 0);
   size_t bytes_written = bits_written_ / kBitsPerByte;
-  uint8_t* p = &storage_[bytes_written];
   const size_t bits_in_first_byte = bits_written_ % kBitsPerByte;
   bits <<= bits_in_first_byte;
-#if JXL_BYTE_ORDER_LITTLE
-  uint64_t v = *p;
+  // PaddedBytes allocates 8 bytes of padding beyond capacity_ (>= size_).
+  Span<uint8_t> storage_span(storage_.data(),
+                             storage_.size() + sizeof(uint64_t));
+  uint64_t v = storage_span[bytes_written];
   // Last (partial) or next byte to write must be zero-initialized!
   // PaddedBytes initializes the first, and Write/Append maintain this.
-  JXL_DASSERT(v >> bits_in_first_byte == 0);
+  JXL_DASSERT((v >> bits_in_first_byte) == 0);
   v |= bits;
-  memcpy(p, &v, sizeof(v));  // Write bytes: possibly more than n_bits/8
-#else
-  *p++ |= static_cast<uint8_t>(bits & 0xFF);
-  for (size_t bits_left_to_write = n_bits + bits_in_first_byte;
-       bits_left_to_write >= 9; bits_left_to_write -= 8) {
-    bits >>= 8;
-    *p++ = static_cast<uint8_t>(bits & 0xFF);
+  for (size_t i = 0; i < sizeof(uint64_t); ++i) {
+    storage_span[bytes_written + i] =
+        static_cast<uint8_t>((v >> (i * kBitsPerByte)) & 0xFFu);
   }
-  *p = 0;
-#endif
   bits_written_ += n_bits;
 }
 }  // namespace jxl
