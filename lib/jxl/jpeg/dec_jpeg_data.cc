@@ -23,20 +23,26 @@ namespace jxl {
 namespace jpeg {
 Status DecodeJPEGData(Span<const uint8_t> encoded, JPEGData* jpeg_data) {
   Status ret = true;
-  const uint8_t* in = encoded.data();
-  size_t available_in = encoded.size();
+  size_t consumed_bytes = 0;
   {
     BitReader br(encoded);
     BitReaderScopedCloser br_closer(br, ret);
     JXL_RETURN_IF_ERROR(Bundle::Read(&br, jpeg_data));
     JXL_RETURN_IF_ERROR(br.JumpToByteBoundary());
-    in += br.TotalBitsConsumed() / 8;
-    available_in -= br.TotalBitsConsumed() / 8;
+    JXL_RETURN_IF_ERROR(br.AllReadsWithinBounds());
+    consumed_bytes = br.TotalBitsConsumed() / 8;
   }
   JXL_RETURN_IF_ERROR(ret);
 
+  JXL_ASSIGN_OR_RETURN(Bytes compressed, encoded.subspan(consumed_bytes));
+  const uint8_t* in = compressed.data();
+  size_t available_in = compressed.size();
+
   BrotliDecoderState* brotli_dec =
       BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
+  if (!brotli_dec) {
+    return JXL_FAILURE("Failed to allocate Brotli decoder");
+  }
 
   struct BrotliDecDeleter {
     BrotliDecoderState* brotli_dec;

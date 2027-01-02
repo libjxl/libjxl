@@ -47,6 +47,7 @@
 #include "lib/jxl/common.h"  // SpeedTier
 #include "lib/jxl/dec_bit_reader.h"
 #include "lib/jxl/dec_external_image.h"
+#include "lib/jxl/decode_to_jpeg.h"
 #include "lib/jxl/enc_aux_out.h"
 #include "lib/jxl/enc_external_image.h"
 #include "lib/jxl/enc_fields.h"
@@ -5988,3 +5989,38 @@ TEST(DecodeTest, Non444AdaptiveDCSmoothing) {
                                         pixels.size()));
   EXPECT_EQ(JXL_DEC_ERROR, JxlDecoderProcessInput(dec.get()));
 }
+
+#if JPEGXL_ENABLE_TRANSCODE_JPEG
+TEST(DecodeTest, JxlToJpegSetExifAndXmpBounds) {
+  jxl::jpeg::JPEGData jpeg_data;
+  constexpr size_t kExifHeader = 3 + sizeof(jxl::jpeg::kExifTag);
+  constexpr size_t kXmpHeader = 3 + sizeof(jxl::jpeg::kXMPTag);
+
+  // SetExif must reject inputs shorter than the 4-byte TIFF header offset.
+  jpeg_data.app_marker_type = {jxl::jpeg::AppMarkerType::kExif};
+  jpeg_data.app_data = {std::vector<uint8_t>(kExifHeader, 0)};
+  const uint8_t tiny[4] = {0, 0, 0, 0};
+  for (size_t sz = 0; sz < 4; ++sz) {
+    EXPECT_EQ(JXL_DEC_ERROR,
+              jxl::JxlToJpegDecoder::SetExif(tiny, sz, &jpeg_data));
+  }
+  // Exact 4-byte Exif box (0-byte payload) succeeds cleanly.
+  EXPECT_EQ(JXL_DEC_SUCCESS,
+            jxl::JxlToJpegDecoder::SetExif(tiny, 4, &jpeg_data));
+  // Undersized app_data marker (smaller than header) must fail without
+  // underflowing app_data[i].size() - kHeaderSize.
+  jpeg_data.app_data[0].resize(kExifHeader - 1);
+  EXPECT_EQ(JXL_DEC_ERROR, jxl::JxlToJpegDecoder::SetExif(tiny, 4, &jpeg_data));
+
+  // SetXmp rejects undersized app_data and accepts 0-byte payload with nullptr.
+  jpeg_data.app_marker_type = {jxl::jpeg::AppMarkerType::kXMP};
+  jpeg_data.app_data = {std::vector<uint8_t>(kXmpHeader - 1, 0)};
+  EXPECT_EQ(JXL_DEC_ERROR,
+            jxl::JxlToJpegDecoder::SetXmp(nullptr, 0, &jpeg_data));
+  jpeg_data.app_data[0].resize(kXmpHeader);
+  EXPECT_EQ(JXL_DEC_SUCCESS,
+            jxl::JxlToJpegDecoder::SetXmp(nullptr, 0, &jpeg_data));
+  EXPECT_EQ(JXL_DEC_ERROR,
+            jxl::JxlToJpegDecoder::SetXmp(nullptr, 1, &jpeg_data));
+}
+#endif  // JPEGXL_ENABLE_TRANSCODE_JPEG

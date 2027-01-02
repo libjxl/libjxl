@@ -7,6 +7,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -16,6 +18,7 @@
 #include "lib/jxl/enc_aux_out.h"
 #include "lib/jxl/enc_bit_writer.h"
 #include "lib/jxl/enc_icc_codec.h"
+#include "lib/jxl/icc_codec_common.h"
 #include "lib/jxl/test_memory_manager.h"
 #include "lib/jxl/test_utils.h"
 #include "lib/jxl/testing.h"
@@ -211,6 +214,23 @@ TEST(IccCodecTest, EncodedIccProfile) {
       if (kTestProfile[i] != dec[i]) break;  // One output is enough
     }
   }
+}
+
+TEST(IccCodecTest, CommonHelpersRejectOverflowingPos) {
+  uint8_t buf[8] = {'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'};
+  const uint8_t orig[8] = {'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'};
+  const Tag kSpaces = {{' ', ' ', ' ', ' '}};
+  for (size_t pos : {size_t{5}, size_t{8}, std::numeric_limits<size_t>::max(),
+                     std::numeric_limits<size_t>::max() - 1,
+                     std::numeric_limits<size_t>::max() - 3}) {
+    EXPECT_EQ(0u, DecodeUint32(buf, sizeof(buf), pos));
+    EXPECT_EQ(kSpaces, DecodeKeyword(buf, sizeof(buf), pos));
+    EncodeKeyword(kAcspTag, buf, sizeof(buf), pos);
+    EXPECT_EQ(0, std::memcmp(buf, orig, sizeof(buf)));
+  }
+  // pos == 4 is the last valid 4-byte slot in an 8-byte buffer.
+  EncodeKeyword(kAcspTag, buf, sizeof(buf), 4);
+  EXPECT_EQ(kAcspTag, DecodeKeyword(buf, sizeof(buf), 4));
 }
 
 }  // namespace jxl

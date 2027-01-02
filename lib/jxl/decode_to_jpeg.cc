@@ -142,11 +142,16 @@ JxlDecoderStatus JxlToJpegDecoder::XmlBoxContentSize(
 
 JxlDecoderStatus JxlToJpegDecoder::SetExif(const uint8_t* data, size_t size,
                                            jpeg::JPEGData* jpeg_data) {
+  if (size < 4 || jpeg_data == nullptr) return JXL_DEC_ERROR;
+  const size_t payload_size = size - 4;
+  if (payload_size > 0 && data == nullptr) return JXL_DEC_ERROR;
+  constexpr size_t kHeaderSize = 3 + sizeof(jpeg::kExifTag);
   for (size_t i = 0; i < jpeg_data->app_data.size(); ++i) {
     if (jpeg_data->app_marker_type[i] == jxl::jpeg::AppMarkerType::kExif) {
-      if (jpeg_data->app_data[i].size() !=
-          size + 3 + sizeof(jpeg::kExifTag) - 4)
+      if (jpeg_data->app_data[i].size() < kHeaderSize ||
+          jpeg_data->app_data[i].size() - kHeaderSize != payload_size) {
         return JXL_DEC_ERROR;
+      }
       // The first 9 bytes are used for JPEG marker header.
       jpeg_data->app_data[i][0] = 0xE1;
       // The second and third byte are already filled in correctly
@@ -154,8 +159,10 @@ JxlDecoderStatus JxlToJpegDecoder::SetExif(const uint8_t* data, size_t size,
              sizeof(jpeg::kExifTag));
       // The first 4 bytes are the TIFF header from the box contents, and are
       // not included in the JPEG
-      memcpy(jpeg_data->app_data[i].data() + 3 + sizeof(jpeg::kExifTag),
-             data + 4, size - 4);
+      if (payload_size > 0) {
+        memcpy(jpeg_data->app_data[i].data() + kHeaderSize, data + 4,
+               payload_size);
+      }
       return JXL_DEC_SUCCESS;
     }
   }
@@ -163,17 +170,24 @@ JxlDecoderStatus JxlToJpegDecoder::SetExif(const uint8_t* data, size_t size,
 }
 JxlDecoderStatus JxlToJpegDecoder::SetXmp(const uint8_t* data, size_t size,
                                           jpeg::JPEGData* jpeg_data) {
+  if (jpeg_data == nullptr || (size > 0 && data == nullptr)) {
+    return JXL_DEC_ERROR;
+  }
+  constexpr size_t kHeaderSize = 3 + sizeof(jpeg::kXMPTag);
   for (size_t i = 0; i < jpeg_data->app_data.size(); ++i) {
     if (jpeg_data->app_marker_type[i] == jxl::jpeg::AppMarkerType::kXMP) {
-      if (jpeg_data->app_data[i].size() != size + 3 + sizeof(jpeg::kXMPTag))
+      if (jpeg_data->app_data[i].size() < kHeaderSize ||
+          jpeg_data->app_data[i].size() - kHeaderSize != size) {
         return JXL_DEC_ERROR;
+      }
       // The first 9 bytes are used for JPEG marker header.
       jpeg_data->app_data[i][0] = 0xE1;
       // The second and third byte are already filled in correctly
       memcpy(jpeg_data->app_data[i].data() + 3, jpeg::kXMPTag,
              sizeof(jpeg::kXMPTag));
-      memcpy(jpeg_data->app_data[i].data() + 3 + sizeof(jpeg::kXMPTag), data,
-             size);
+      if (size > 0) {
+        memcpy(jpeg_data->app_data[i].data() + kHeaderSize, data, size);
+      }
       return JXL_DEC_SUCCESS;
     }
   }
