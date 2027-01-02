@@ -8,12 +8,14 @@
 #include <jxl/memory_manager.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <utility>
 
 #include "lib/jxl/base/bits.h"
 #include "lib/jxl/base/compiler_specific.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/coeff_order_fwd.h"
 #include "lib/jxl/frame_dimensions.h"
@@ -26,10 +28,15 @@ namespace jxl {
 // same. For historical reasons, consecutive diagonals are traversed
 // in alternating directions - so called "zig-zag" (or "snake") order.
 template <bool is_lut>
-static void CoeffOrderAndLut(AcStrategy acs, coeff_order_t* out) {
+static void CoeffOrderAndLut(AcStrategy acs, Span<coeff_order_t> out) {
   size_t cx = acs.covered_blocks_x();
   size_t cy = acs.covered_blocks_y();
   CoefficientLayout(&cy, &cx);
+
+  const size_t area = cx * cy * kDCTBlockSize;
+  if (out.size() < area) {
+    return;
+  }
 
   // CoefficientLayout ensures cx >= cy.
   // We compute the zigzag order for a cx x cx block, then discard all the
@@ -52,10 +59,11 @@ static void CoeffOrderAndLut(AcStrategy acs, coeff_order_t* out) {
       } else {
         val = cur++;
       }
+      const size_t pos = y * cx * kBlockDim + x;
       if (is_lut) {
-        out[y * cx * kBlockDim + x] = val;
+        out[pos] = static_cast<coeff_order_t>(val);
       } else {
-        out[val] = y * cx * kBlockDim + x;
+        out[val] = static_cast<coeff_order_t>(pos);
       }
     }
   }
@@ -69,20 +77,25 @@ static void CoeffOrderAndLut(AcStrategy acs, coeff_order_t* out) {
       if ((y & xsm) != 0) continue;
       y >>= xss;
       size_t val = cur++;
+      const size_t pos = y * cx * kBlockDim + x;
       if (is_lut) {
-        out[y * cx * kBlockDim + x] = val;
+        out[pos] = static_cast<coeff_order_t>(val);
       } else {
-        out[val] = y * cx * kBlockDim + x;
+        out[val] = static_cast<coeff_order_t>(pos);
       }
     }
   }
 }
 
 void AcStrategy::ComputeNaturalCoeffOrder(coeff_order_t* order) const {
-  CoeffOrderAndLut</*is_lut=*/false>(*this, order);
+  if (order == nullptr) return;
+  const size_t area = covered_blocks_x() * covered_blocks_y() * kDCTBlockSize;
+  CoeffOrderAndLut</*is_lut=*/false>(*this, Span<coeff_order_t>(order, area));
 }
 void AcStrategy::ComputeNaturalCoeffOrderLut(coeff_order_t* lut) const {
-  CoeffOrderAndLut</*is_lut=*/true>(*this, lut);
+  if (lut == nullptr) return;
+  const size_t area = covered_blocks_x() * covered_blocks_y() * kDCTBlockSize;
+  CoeffOrderAndLut</*is_lut=*/true>(*this, Span<coeff_order_t>(lut, area));
 }
 
 #if JXL_CXX_LANG < JXL_CXX_17
@@ -104,8 +117,8 @@ StatusOr<AcStrategyImage> AcStrategyImage::Create(
 size_t AcStrategyImage::CountBlocks(AcStrategyType type) const {
   size_t ret = 0;
   for (size_t y = 0; y < layers_.ysize(); y++) {
-    const uint8_t* JXL_RESTRICT row = layers_.ConstRow(y);
-    for (size_t x = 0; x < layers_.xsize(); x++) {
+    const Span<const uint8_t> row(layers_.ConstRow(y), layers_.xsize());
+    for (size_t x = 0; x < row.size(); x++) {
       if (row[x] == ((static_cast<uint8_t>(type) << 1) | 1)) ret++;
     }
   }

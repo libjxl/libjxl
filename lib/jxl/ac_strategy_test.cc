@@ -11,6 +11,7 @@
 #include <cstring>
 #include <hwy/base.h>  // HWY_ALIGN_MAX
 #include <hwy/tests/hwy_gtest.h>
+#include <vector>
 
 #include "lib/jxl/base/random.h"
 #include "lib/jxl/coeff_order_fwd.h"
@@ -265,6 +266,28 @@ TEST_P(AcStrategyTargetTest, BenchmarkAFVDCT) {
     AFVIDCT4x4(coeffs, pixels);
   }
   EXPECT_NEAR(pixels[0], 1.0, 1E-6);
+}
+
+TEST(AcStrategyOrderTest, NaturalOrderAndLutAreInverses) {
+  for (size_t raw = 0; raw < AcStrategy::kNumValidStrategies; ++raw) {
+    const AcStrategy acs =
+        AcStrategy::FromRawStrategy(static_cast<AcStrategyType>(raw));
+    const size_t area =
+        acs.covered_blocks_x() * acs.covered_blocks_y() * kDCTBlockSize;
+    std::vector<coeff_order_t> order(area);
+    std::vector<coeff_order_t> lut(area);
+    acs.ComputeNaturalCoeffOrder(order.data());
+    acs.ComputeNaturalCoeffOrderLut(lut.data());
+    for (size_t i = 0; i < area; ++i) {
+      ASSERT_LT(order[i], area);
+      ASSERT_LT(lut[i], area);
+      EXPECT_EQ(lut[order[i]], i);
+      EXPECT_EQ(order[lut[i]], i);
+    }
+    // Null output pointers must be ignored safely.
+    acs.ComputeNaturalCoeffOrder(nullptr);
+    acs.ComputeNaturalCoeffOrderLut(nullptr);
+  }
 }
 
 }  // namespace

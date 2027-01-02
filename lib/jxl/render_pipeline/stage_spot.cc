@@ -5,19 +5,19 @@
 
 #include "lib/jxl/render_pipeline/stage_spot.h"
 
+#include <array>
 #include <cstddef>
-#include <cstdio>
 #include <memory>
 
 #include "lib/jxl/base/common.h"
-#include "lib/jxl/base/compiler_specific.h"
+#include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/render_pipeline/render_pipeline_stage.h"
 
 namespace jxl {
 class SpotColorStage : public RenderPipelineStage {
  public:
-  explicit SpotColorStage(size_t spot_c_offset, const float* spot_color)
+  explicit SpotColorStage(size_t spot_c_offset, std::array<float, 4> spot_color)
       : RenderPipelineStage(RenderPipelineStage::Settings()),
         spot_c_(3 + spot_c_offset),
         spot_color_(spot_color) {}
@@ -27,13 +27,14 @@ class SpotColorStage : public RenderPipelineStage {
                     size_t xpos, size_t ypos, size_t thread_id) const final {
     JXL_ENSURE(xextra_left == 0 && xextra_right == 0);
     // TODO(veluca): add SIMD.
-    float scale = spot_color_[3];
+    const float scale = spot_color_[3];
+    const Span<const float> s(GetInputRow(input_rows, spot_c_, 0), xsize);
     for (size_t c = 0; c < 3; c++) {
-      float* JXL_RESTRICT p = GetInputRow(input_rows, c, 0);
-      const float* JXL_RESTRICT s = GetInputRow(input_rows, spot_c_, 0);
+      Span<float> p(GetInputRow(input_rows, c, 0), xsize);
+      const float color_c = spot_color_[c];
       for (size_t x = 0; x < xsize; x++) {
         float mix = scale * s[x];
-        p[x] = mix * spot_color_[c] + (1.0f - mix) * p[x];
+        p[x] = mix * color_c + (1.0f - mix) * p[x];
       }
     }
     return true;
@@ -49,12 +50,18 @@ class SpotColorStage : public RenderPipelineStage {
 
  private:
   size_t spot_c_;
-  const float* spot_color_;
+  std::array<float, 4> spot_color_;
 };
 
 std::unique_ptr<RenderPipelineStage> GetSpotColorStage(
     size_t spot_c_offset, const float* spot_color) {
-  return jxl::make_unique<SpotColorStage>(spot_c_offset, spot_color);
+  if (spot_color == nullptr) {
+    return nullptr;
+  }
+  const Span<const float> color_span(spot_color, 4);
+  std::array<float, 4> color = {color_span[0], color_span[1], color_span[2],
+                                color_span[3]};
+  return jxl::make_unique<SpotColorStage>(spot_c_offset, color);
 }
 
 }  // namespace jxl
